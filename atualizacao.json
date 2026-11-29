@@ -1,8 +1,8 @@
 {
-    "versao":  "4.6.0",
+    "versao":  "4.7.0",
     "data":  "2026-11-29",
-    "notas":  "Versao 4.6.0.",
-    "url":  "https://github.com/farragonilucas-creator/conectfood-releases/releases/download/v4.6.0/ConectFOOD-Servidor-4.6.0.msi",
-    "sha256":  "64ca44016ced9c51617e4301f478a727697d11feb3d4b7e295607134909d2559",
-    "tamanho":  43018887
+    "notas":  "NOVOS RECURSOS ",
+    "url":  "https://github.com/farragonilucas-creator/conectfood-releases/releases/download/v4.7.0/ConectFOOD-Servidor-4.7.0.msi",
+    "sha256":  "8d2fd6ae5be6440917e7123a333c3b331fe6fd80038a17369cbc5318b435a0f8",
+    "tamanho":  43014927
 }
