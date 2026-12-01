@@ -1,0 +1,230 @@
+"use strict";
+
+/**
+ * FILA DE IMPRESSÃO PARA O AGENTE DA COZINHA.
+ *
+ * O problema que isso resolve: quando o sistema está publicado no Firebase, o
+ * servidor roda na nuvem do Google. Nuvem nenhuma alcança uma impressora ligada num
+ * computador da cozinha — não é limitação nossa, é como redes funcionam. Sem uma
+ * ponte, "imprimir na cozinha" simplesmente não existe na versão publicada, e a
+ * pessoa acaba tendo que abrir cada etiqueta e imprimir uma por uma.
+ *
+ * A ponte é ao contrário do que parece intuitivo: NÃO é a nuvem que fala com a
+ * cozinha, é a cozinha que pergunta à nuvem. Um programinha (`agente.bat`) roda no
+ * computador que tem a impressora e pergunta a cada poucos segundos "tem etiqueta
+ * esperando?". Se tem, ele pega o lote INTEIRO — 32 etiquetas são 32 páginas de um
+ * único trabalho de impressão — imprime e avisa que terminou.
+ *
+ * Isso funciona sem abrir porta nenhuma na cozinha, sem IP fixo e sem VPN, porque
+ * quem inicia a conversa é sempre o lado de dentro.
+ *
+ * A fila não é uma coleção nova: é o campo `impressaoPendente` na própria etiqueta.
+ * Ver o comentário em src/dados/arquivo.js.
+ */
+
+const crypto = require("crypto");
+const express = require("express");
+const impressora = require("../impressora");
+const pareamento = require("../pareamento");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { agora, texto } = require("../util");
+
+const router = express.Router();
+
+/* ------------------------------ Pareamento ------------------------------ */
+
+/**
+ * O INSTALADOR TROCA SEIS DÍGITOS PELA CHAVE.
+ *
+ * Esta é a única rota do sistema que responde sem login e sem chave — e é
+ * proposital: é o instalador rodando num computador que ainda não sabe nada.
+ * Toda a proteção está no código ser curto de vida, de uso único e morrer em
+ * cinco erros. Ver src/pareamento.js para por que isso basta.
+ *
+ * A mensagem de recusa é SEMPRE A MESMA, seja o código errado, expirado ou já
+ * usado. Distinguir ajudaria quem está adivinhando: "já foi usado" entrega que o
+ * palpite estava certo. O motivo real vai para o log do servidor.
+ */
+router.post(
+  "/parear",
+  rota(async (req, res) => {
+    const dados = usar();
+    const cfg = await dados.config.ler();
+    const atual = cfg.pareamento || null;
+
+    const conferencia = pareamento.conferir(atual, (req.body || {}).codigo);
+
+    if (conferencia.erro) {
+      if (conferencia.contaErro && atual) {
+        /**
+         * Grava o erro ANTES de responder. Se a contagem ficasse só na memória,
+         * reiniciar a função na nuvem zeraria as tentativas — e na nuvem as
+         * instâncias sobem e descem o tempo todo.
+         */
+        await dados.config.salvar({
+          pareamento: { ...atual, erros: Number(atual.erros || 0) + 1 },
+        });
+      }
+      console.warn(`[tag.go] pareamento recusado: ${conferencia.motivo}`);
+      return res.status(401).json({
+        error: "Código não confere ou venceu. Peça um código novo no sistema.",
+      });
+    }
+
+    /**
+     * Uso único: marcado no mesmo instante em que a chave sai. Se duas
+     * instalações tentarem o mesmo código ao mesmo tempo, a segunda cai no
+     * "já usado" — que é o comportamento certo.
+     */
+    await dados.config.salvar({
+      pareamento: { ...atual, usadoEm: agora(), usadoPor: texto((req.body || {}).maquina).slice(0, 60) },
+    });
+
+    console.log(`[tag.go] agente pareado: ${texto((req.body || {}).maquina) || "sem nome"}`);
+
+    res.json({
+      ok: true,
+      chave: cfg.agenteChave,
+      /** O agente já recebe o rolo e a impressora configurados — nada a escolher na cozinha. */
+      rolo: impressora.acharRolo(cfg.rolo).id,
+      impressora: cfg.impressora || "",
+      nomeSistema: cfg.nomeSistema || "Tag.go",
+    });
+  })
+);
+
+/** Teto por rodada. Mais que isso o agente busca na próxima volta. */
+const POR_RODADA = 100;
+
+/**
+ * De quanto em quanto tempo o "estou vivo" do agente é realmente gravado.
+ *
+ * Um minuto: a tela só precisa responder "a cozinha está ouvindo?", e ela
+ * considera o agente presente se apareceu nos últimos dois minutos. Gravar mais
+ * miúdo que isso não muda nada na tela e multiplica a conta do Firestore.
+ */
+const INTERVALO_DO_BATIMENTO = 60 * 1000;
+
+/**
+ * O agente se identifica por CHAVE, não por sessão.
+ *
+ * Sessão de pessoa expira, e o agente precisa funcionar às três da manhã sem
+ * ninguém logado. A comparação é em tempo constante: comparar segredo com `===`
+ * vaza, pelo tempo da comparação, quantos caracteres iniciais estão certos.
+ */
+async function exigirChave(req, res, proximo) {
+  const enviada = texto(req.get("x-taggo-agente"));
+  const cfg = await usar().config.ler();
+  const esperada = texto(cfg.agenteChave);
+
+  if (!esperada) {
+    return res.status(503).json({
+      error: "O agente de impressão não foi habilitado. O administrador gera a chave em Configurações.",
+    });
+  }
+  const a = Buffer.from(enviada);
+  const b = Buffer.from(esperada);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: "Chave do agente inválida." });
+  }
+
+  /**
+   * Registra que a cozinha está ouvindo, E QUAL VERSÃO ela tem.
+   *
+   * A versão parece detalhe e é o que torna a manutenção possível. Sem ela,
+   * "atualizei o desenho da etiqueta" vira uma pergunta sem resposta: quais
+   * clientes já pegaram? Quem ainda está com o antigo?
+   *
+   * O agente informa por cabeçalho. Não precisa de rota nova nem de ele lembrar
+   * de avisar: já fala com o servidor o tempo todo, e a informação pega carona.
+   *
+   * ------------------------------------------------------------------
+   * MAS A GRAVAÇÃO É ESPAÇADA, e essa linha vale dinheiro de verdade.
+   *
+   * O agente pergunta de poucos em poucos segundos. Gravar "estou vivo" em toda
+   * pergunta dava 17 mil escritas por dia — contra 20 mil que o Firestore não
+   * cobra. Ou seja: o batimento do agente sozinho consumia 86% da cota gratuita
+   * de um cliente, antes de a equipe etiquetar qualquer coisa.
+   *
+   * Ninguém precisa dessa precisão. A tela pergunta "a cozinha está ouvindo?", e
+   * um minuto de defasagem responde igualzinho. Gravando de minuto em minuto, a
+   * conta cai doze vezes — e a resposta na tela continua a mesma.
+   * ------------------------------------------------------------------
+   */
+  const versao = texto(req.get("x-taggo-agente-versao")).slice(0, 20) || null;
+  const maquina = texto(req.get("x-taggo-agente-maquina")).slice(0, 60) || null;
+
+  const ultimoVisto = cfg.agenteVistoEm ? new Date(cfg.agenteVistoEm).getTime() : 0;
+  const passouUmMinuto = Date.now() - ultimoVisto >= INTERVALO_DO_BATIMENTO;
+  /** Versão nova precisa aparecer na hora: é a informação que muda decisão. */
+  const mudouAlgo = versao !== (cfg.agenteVersao || null) || maquina !== (cfg.agenteMaquina || null);
+
+  if (passouUmMinuto || mudouAlgo) {
+    await usar().config.salvar({
+      agenteVistoEm: agora(),
+      agenteVersao: versao,
+      agenteMaquina: maquina,
+    });
+  }
+  proximo();
+}
+
+/**
+ * O que está esperando impressão.
+ *
+ * Devolve as etiquetas E a medida de desenho junto. O agente não decide nada sobre
+ * leiaute nem sobre rolo: se ele decidisse, haveria duas fontes de verdade sobre a
+ * medida da etiqueta, e uma delas ficaria velha.
+ */
+router.get(
+  "/fila",
+  exigirChave,
+  rota(async (req, res) => {
+    const dados = usar();
+    const [cfg, pendentes] = await Promise.all([
+      dados.config.ler(),
+      dados.etiquetas.pendentesDeImpressao({ limite: POR_RODADA }),
+    ]);
+
+    res.json({
+      etiquetas: pendentes,
+      quantidade: pendentes.length,
+      rolo: impressora.acharRolo(cfg.rolo).id,
+      modo: impressora.acharRolo(cfg.rolo).modo,
+      medida: impressora.medidaDeImpressao(cfg),
+      impressora: cfg.impressora || "",
+      /** O QR resolvido em módulos, pronto para o agente desenhar. */
+      paginas: pendentes.map((e) => impressora.paginaParaGdi(e, impressora.medidaDeImpressao(cfg))),
+    });
+  })
+);
+
+/**
+ * O agente terminou (ou falhou) com aquelas etiquetas.
+ *
+ * Falha NÃO devolve a etiqueta para a fila automaticamente. Se devolvesse, uma
+ * impressora com problema entraria em laço infinito imprimindo a mesma coisa e
+ * queimando rolo. O erro fica gravado na etiqueta, aparece na tela, e a pessoa
+ * manda imprimir de novo quando tiver resolvido.
+ */
+router.post(
+  "/fila/concluir",
+  exigirChave,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const ids = Array.isArray(corpo.ids) ? corpo.ids.map((i) => texto(i)).filter(Boolean) : [];
+    if (ids.length === 0) return res.status(400).json({ error: "Nenhuma etiqueta informada." });
+
+    const erro = texto(corpo.erro);
+    const quantos = await usar().etiquetas.marcarImpressao(ids, {
+      impressaoPendente: false,
+      impressaoEm: agora(),
+      impressaoErro: erro || null,
+      impressaoPor: "agente",
+    });
+    res.json({ ok: true, atualizadas: quantos, comErro: Boolean(erro) });
+  })
+);
+
+module.exports = router;

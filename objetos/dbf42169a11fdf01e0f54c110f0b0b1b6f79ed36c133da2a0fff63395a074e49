@@ -1,0 +1,154 @@
+"use strict";
+
+/**
+ * Zerar o sistema para entrar no operacional. Ver src/zerar.js para o que cada
+ * escopo leva e o que nunca é apagado.
+ *
+ * As travas desta rota não são burocracia. Esta é a única operação do sistema que
+ * destrói dados de propósito e sem desfazer, então ela pede TRÊS coisas ao mesmo
+ * tempo:
+ *
+ *   1. ser administrador          — permissão
+ *   2. o código do administrador  — prova de que é a pessoa, e não um tablet
+ *                                   destravado na bancada
+ *   3. a palavra ZERAR digitada   — prova de que a pessoa leu o que vai acontecer
+ *
+ * E antes de apagar qualquer coisa, um backup completo é gravado. Não é opcional:
+ * a diferença entre um susto e um desastre é ter para onde voltar.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const senha = require("../senha");
+const backup = require("../backup");
+const zerar = require("../zerar");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { texto } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin, auth.exigir("config.gerenciar"));
+
+/**
+ * O que existe hoje e o que cada escopo levaria.
+ *
+ * A tela mostra isso ANTES de perguntar qualquer coisa. Ninguém deveria decidir
+ * apagar sem ver o tamanho do que está apagando — "1.240 movimentações" pesa
+ * diferente de "tudo".
+ */
+router.get(
+  "/",
+  rota(async (req, res) => {
+    const dados = usar();
+    const saude = await dados.saude();
+    const contagens = saude.contagens || {};
+
+    /**
+     * Os nomes vêm da saúde do sistema, que fala em "etiquetas"/"produtos", enquanto
+     * o zerar fala nas coleções ("labels"/"products"). A tradução fica aqui, num
+     * lugar só, em vez de espalhada pelos dois lados.
+     */
+    const porColecao = {
+      labels: contagens.etiquetas,
+      recebimentos: contagens.recebimentos,
+      contagens: contagens.contagens,
+      movimentacoes: contagens.movimentacoes,
+      products: contagens.produtos,
+      categorias: contagens.categorias,
+      fornecedores: contagens.fornecedores,
+      faturamentos: contagens.faturamentos,
+    };
+
+    res.json({
+      confirmacao: zerar.CONFIRMACAO,
+      escopos: Object.values(zerar.ESCOPOS).map((e) => ({
+        id: e.id,
+        nome: e.nome,
+        descricao: e.descricao,
+        vaiSumir: zerar.resumoDoQueVaiSumir(porColecao, e),
+      })),
+      /** O que sobrevive aos dois escopos — a tela precisa dizer isso em voz alta. */
+      preservado: [
+        "O código do administrador e os acessos da equipe",
+        "Os perfis de permissão",
+        "A impressora, o rolo e a chave do agente",
+        "Os backups já gravados",
+      ],
+      backupAntes: true,
+    });
+  })
+);
+
+router.post(
+  "/",
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const dados = usar();
+
+    const escopo = zerar.acharEscopo(corpo.escopo);
+    if (!escopo) {
+      return res.status(400).json({ error: "Escolha o que zerar: o movimento ou tudo." });
+    }
+
+    if (!zerar.conferirConfirmacao(corpo.confirmacao)) {
+      return res.status(400).json({
+        error: `Para confirmar, digite ${zerar.CONFIRMACAO} exatamente como está escrito.`,
+      });
+    }
+
+    /**
+     * O código do administrador é pedido de novo, mesmo já estando logado.
+     *
+     * A sessão dura horas e o tablet fica na bancada: quem passar por ele está logado
+     * como administrador sem ter digitado nada. Para uma operação sem volta, valer a
+     * sessão não basta — tem que ser a pessoa, agora.
+     */
+    const cfg = await dados.config.ler();
+    if (!senha.conferir(String(corpo.pin || ""), cfg.adminPinHash)) {
+      return res.status(403).json({ error: "Código do administrador incorreto." });
+    }
+
+    /**
+     * BACKUP PRIMEIRO, e se ele falhar, nada é apagado.
+     *
+     * Esta é a regra que transforma um erro em contratempo. O backup vai com motivo
+     * próprio no nome do arquivo, então é fácil de achar depois: é o último antes do
+     * sistema ficar vazio.
+     */
+    const copia = await backup.executar({ motivo: `antes-de-zerar-${escopo.id}` });
+    if (!copia.ok) {
+      return res.status(500).json({
+        error:
+          "Não consegui gravar o backup de segurança, então NÃO apaguei nada. " +
+          `Motivo: ${copia.erro || "desconhecido"}`,
+      });
+    }
+
+    const resultado = await dados.operacoes.zerar({ escopo });
+
+    /**
+     * As sessões NÃO são derrubadas.
+     *
+     * A primeira versão derrubava as do administrador para os outros aparelhos não
+     * ficarem com a tela cheia de produtos que não existem mais — e derrubava a da
+     * própria pessoa que acabou de zerar, que era jogada para a tela de login sem
+     * entender por quê, logo depois da operação mais tensa do sistema.
+     *
+     * As telas se resolvem sozinhas: elas recarregam os dados a cada mudança, e uma
+     * lista vazia é exatamente o que devem mostrar depois de zerar.
+     */
+
+    res.json({
+      ok: true,
+      escopo: escopo.id,
+      nome: escopo.nome,
+      apagado: resultado.antes,
+      backup: {
+        arquivo: copia.registro ? copia.registro.arquivo : null,
+        destinos: copia.registro ? copia.registro.destinos : [],
+      },
+    });
+  })
+);
+
+module.exports = router;

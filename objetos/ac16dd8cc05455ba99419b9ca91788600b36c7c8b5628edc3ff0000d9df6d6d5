@@ -1,0 +1,187 @@
+/**
+ * COMPRAS — o preço de cada produto, ao longo do tempo.
+ *
+ * Isto é leitura, não lançamento: quem compra já lança tudo em Recebimento,
+ * e esta tela só reorganiza o mesmo livro por produto — total comprado,
+ * preço médio pago, menor e último preço (com o fornecedor de cada um) e as
+ * marcas que já passaram por aqui. É a pergunta "onde está mais barato,
+ * comprando de quem" respondida pelo que já está lançado, sem planilha à
+ * parte para manter em dia.
+ *
+ * A conta é toda do servidor (ver src/routes/compras.js) — a tela só mostra.
+ */
+import { api } from "../api.js";
+import { estado } from "../state.js";
+import { el, esc, brl, qtdBR, formatBR, toast, debounce } from "../util.js";
+
+let linhas = [];
+let carregado = false;
+let carregando = false;
+let versaoCarregada = -1;
+let busca = "";
+let categoriaFiltro = "";
+let mostrarInativos = false;
+/** productId -> histórico detalhado, buscado só quando a linha é aberta. */
+const historico = {};
+let abertoId = null;
+
+export async function render() {
+  const alvo = el("tab-compras");
+
+  const desatualizado = !carregado || versaoCarregada !== estado.versao;
+  if (desatualizado && !carregando) await buscar();
+
+  if (carregando && !carregado) {
+    alvo.innerHTML = `<div class="empty">Carregando compras…</div>`;
+    return;
+  }
+
+  const lista = linhas
+    .filter((r) => (categoriaFiltro ? r.categoriaId === categoriaFiltro : true))
+    .filter((r) => r.productNome.toLowerCase().includes(busca.toLowerCase()));
+
+  alvo.innerHTML = `
+    <h2 class="section">🛒 Compras</h2>
+    <div class="subtle" style="margin:-6px 0 16px;">
+      O preço médio pago, o menor e o último preço de cada produto — a partir do que já foi
+      lançado em Recebimento. Preço médio pago ≠ custo médio em estoque: este é só a média do
+      que entrou, sem descontar o que já saiu.
+    </div>
+
+    <div class="toolbar">
+      <div class="search">🔎 <input id="cp_busca" placeholder="Buscar produto…" value="${esc(busca)}"/></div>
+      <select id="cp_cat" class="chip" style="max-width:200px;">
+        <option value="">Todas as categorias</option>
+        ${estado.categorias.map((c) =>
+          `<option value="${c.id}" ${categoriaFiltro === c.id ? "selected" : ""}>${esc(c.nome)}</option>`
+        ).join("")}
+      </select>
+      <button type="button" class="chip ${mostrarInativos ? "active" : ""}" id="cp_inativos">
+        ${mostrarInativos ? "✓ " : ""}incluir desativados
+      </button>
+    </div>
+
+    <div id="listaCompras">
+      ${lista.length === 0
+        ? `<div class="empty">${
+            linhas.length === 0
+              ? "Nenhuma compra lançada ainda. Lance um recebimento para este relatório começar a preencher."
+              : "Nenhum produto nesse filtro."
+          }</div>`
+        : lista.map(linhaProduto).join("")}
+    </div>
+  `;
+
+  el("cp_busca").addEventListener("input", debounce((e) => {
+    busca = e.target.value;
+    render();
+    const campo = el("cp_busca");
+    if (campo) { campo.focus(); campo.setSelectionRange(campo.value.length, campo.value.length); }
+  }));
+  el("cp_cat").addEventListener("change", (e) => { categoriaFiltro = e.target.value; render(); });
+  el("cp_inativos").addEventListener("click", async () => {
+    mostrarInativos = !mostrarInativos;
+    carregado = false;
+    await render();
+  });
+
+  alvo.querySelectorAll("[data-abrir]").forEach((b) =>
+    b.addEventListener("click", () => abrirHistorico(b.dataset.abrir))
+  );
+}
+
+function linhaProduto(r) {
+  const aberto = abertoId === r.productId;
+  const hist = historico[r.productId];
+
+  return `<div class="card" style="margin-bottom:10px;">
+    <div class="plain-row" style="cursor:pointer;" data-abrir="${r.productId}">
+      <div>
+        <div class="name">${esc(r.productNome)}
+          ${r.ativo === false ? `<span class="badge badge-off">desativado</span>` : ""}
+          ${r.categoria ? `<span class="subtle">· ${esc(r.categoria)}</span>` : ""}
+        </div>
+        <div class="meta">
+          ${qtdBR(r.quantidadeTotal)} ${esc(r.unidade)} comprados · ${brl(r.valorTotal)} ·
+          <span title="Média de tudo que já entrou, sem descontar o que saiu">
+            médio ${brl(r.precoMedioPago)}/${esc(r.unidade)}</span>
+          ${r.custoMedioAtual > 0
+            ? ` · <span class="subtle" title="Custo médio ponderado em estoque agora">em estoque ${brl(r.custoMedioAtual)}/${esc(r.unidade)}</span>`
+            : ""}
+        </div>
+        <div class="meta" style="margin-top:4px;">
+          ${r.menorPreco ? `<span class="badge" style="background:var(--cappuccino-fundo);color:var(--cappuccino-texto);"
+              title="${r.menorPreco.data ? formatBR(r.menorPreco.data) : ""}">
+              menor ${brl(r.menorPreco.preco)} · ${esc(r.menorPreco.fornecedor || "—")}</span>` : ""}
+          ${r.ultimoPreco ? `<span class="badge" style="background:var(--nevoa);color:var(--muted2);"
+              title="${r.ultimoPreco.data ? formatBR(r.ultimoPreco.data) : ""}">
+              último ${brl(r.ultimoPreco.preco)} · ${esc(r.ultimoPreco.fornecedor || "—")}</span>` : ""}
+          ${r.numeroCompras ? `<span class="subtle">${r.numeroCompras} compra${r.numeroCompras > 1 ? "s" : ""}</span>` : ""}
+        </div>
+        ${r.marcas.length ? `<div class="meta" style="margin-top:4px;">marca(s): ${r.marcas.map(esc).join(", ")}</div>` : ""}
+        ${r.fornecedores.length > 1
+          ? `<div class="meta">fornecedores: ${r.fornecedores.map(esc).join(", ")}</div>`
+          : ""}
+      </div>
+      <div class="icon-btn" style="font-size:11px;">${aberto ? "▲ fechar" : "▼ histórico"}</div>
+    </div>
+    ${aberto ? `<div style="margin-top:10px;border-top:1px solid var(--line-suave);padding-top:10px;overflow-x:auto;">
+      ${!hist
+        ? `<div class="subtle">Carregando histórico…</div>`
+        : hist.itens.length === 0
+          ? `<div class="subtle">Sem compras lançadas.</div>`
+          : `<table class="simple">
+              <thead><tr>
+                <th>Data</th><th>Fornecedor</th><th>Marca</th><th>Embalagem</th>
+                <th class="num">Qtd.</th><th class="num">Valor NF</th><th class="num">Unitário</th><th>NF</th>
+              </tr></thead>
+              <tbody>
+                ${hist.itens.map((i) => `<tr>
+                  <td>${i.data ? formatBR(i.data) : "—"}</td>
+                  <td>${esc(i.fornecedor || "—")}</td>
+                  <td>${esc(i.marca || "—")}</td>
+                  <td>${esc(i.embalagem || "—")}</td>
+                  <td class="num">${qtdBR(i.quantidade)} ${esc(i.unidade)}</td>
+                  <td class="num">${brl(i.valorNF)}</td>
+                  <td class="num">${brl(i.custoUnitario)}</td>
+                  <td>${esc(i.numeroNF || "—")}</td>
+                </tr>`).join("")}
+              </tbody>
+            </table>`}
+    </div>` : ""}
+  </div>`;
+}
+
+async function buscar() {
+  carregando = true;
+  try {
+    const query = mostrarInativos ? "?inativos=1" : "";
+    linhas = await api.get(`/api/relatorios/compras${query}`);
+    versaoCarregada = estado.versao;
+    carregado = true;
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    carregando = false;
+  }
+}
+
+async function abrirHistorico(productId) {
+  if (abertoId === productId) {
+    abertoId = null;
+    render();
+    return;
+  }
+  abertoId = productId;
+  render();
+  if (!historico[productId]) {
+    try {
+      historico[productId] = await api.get(`/api/relatorios/compras/${productId}`);
+      render();
+    } catch (err) {
+      toast(err.message, "error");
+      abertoId = null;
+      render();
+    }
+  }
+}

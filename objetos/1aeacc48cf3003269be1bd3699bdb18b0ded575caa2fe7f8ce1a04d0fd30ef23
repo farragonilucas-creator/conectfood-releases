@@ -1,0 +1,191 @@
+"use strict";
+
+/**
+ * Etiquetas em PDF, no tamanho exato.
+ *
+ * POR QUE ISSO EXISTE. Imprimir HTML pela caixa de diálogo do navegador saía
+ * pequeno: o `@page size: 60mm 60mm` é uma sugestão, e quando o papel selecionado
+ * no driver é outro (A4, quase sempre), o Chrome encaixa a página inteira dentro da
+ * área imprimível — e encaixar significa REDUZIR. Não há CSS que impeça isso,
+ * porque a decisão é do diálogo, não da página.
+ *
+ * PDF resolve na origem: o tamanho da página faz parte do arquivo. O leitor de PDF
+ * imprime em "tamanho real" e o driver recebe uma página de 60 × 60 mm, não uma A4
+ * com um desenho no canto. É por isso que gráfica trabalha com PDF e não com HTML.
+ *
+ * O arquivo é escrito à mão, sem biblioteca: um PDF de texto e retângulos é simples
+ * o bastante para não valer uma dependência de 2 MB, e assim nada quebra quando o
+ * `npm install` da cozinha não roda.
+ *
+ * Unidade do PDF é o PONTO TIPOGRÁFICO: 1 pt = 1/72", então 1 mm = 72/25,4 pt.
+ */
+
+const QRCode = require("qrcode");
+const { montarLayout, medir, faixasDoBitmap } = require("./etiqueta");
+
+const PT_POR_MM = 72 / 25.4; // 2,8346…
+
+/** Só as fontes padrão do PDF, que todo leitor tem — nada para embutir. */
+const FONTE_NORMAL = "F1"; // Helvetica
+const FONTE_NEGRITO = "F2"; // Helvetica-Bold
+
+function mm(v) {
+  return Number((v * PT_POR_MM).toFixed(3));
+}
+
+/**
+ * Texto dentro de um PDF não pode ter `(`, `)` nem `\` soltos, e as fontes padrão
+ * usam WinAnsi — acento passa, mas caractere fora da tabela viraria lixo.
+ */
+function textoPdf(v) {
+  return String(v ?? "")
+    .replace(/[\\()]/g, " ")
+    .replace(/[^\x20-\xFF]/g, "");
+}
+
+/* ------------------------- Desenho de uma etiqueta ------------------------- */
+
+/**
+ * Traduz a lista de itens de `src/etiqueta.js` para operadores PDF.
+ *
+ * Aqui não há decisão de leiaute — só conversão de unidade e de sistema de
+ * coordenadas: no PDF a origem é o canto INFERIOR esquerdo e o y cresce para cima,
+ * o contrário da tela. Toda a régua de posições vem pronta do módulo do desenho,
+ * que é o mesmo usado pelo TSPL e pelo driver.
+ */
+function paginaDaEtiqueta(etiqueta, medida) {
+  const layout = montarLayout(etiqueta, medida);
+  const largura = mm(layout.largura);
+  const altura = mm(layout.altura);
+  const ops = [];
+
+  for (const item of layout.itens) {
+    if (item.tipo === "texto") {
+      const fonte = item.peso === "negrito" ? FONTE_NEGRITO : FONTE_NORMAL;
+      const corpo = mm(item.corpo);
+      ops.push("BT");
+      ops.push(`/${fonte} ${corpo.toFixed(2)} Tf`);
+      ops.push(`1 0 0 1 ${mm(item.x).toFixed(2)} ${(altura - mm(item.y)).toFixed(2)} Tm`);
+      ops.push(`(${textoPdf(item.texto)}) Tj`);
+      ops.push("ET");
+      continue;
+    }
+
+    if (item.tipo === "caixa") {
+      // No PDF o y do retângulo é a BASE dele
+      const y = altura - mm(item.y) - mm(item.altura);
+      ops.push(
+        `${mm(item.x).toFixed(2)} ${y.toFixed(2)} ${mm(item.largura).toFixed(2)} ${mm(item.altura).toFixed(2)} re f`
+      );
+      continue;
+    }
+
+    /**
+     * A logo da loja. Faixas horizontais, não ponto a ponto — ver
+     * `faixasDoBitmap` em src/etiqueta.js para a conta que justifica isso.
+     */
+    if (item.tipo === "bitmap") {
+      const passoX = mm(item.largura) / item.colunas;
+      const passoY = mm(item.altura) / item.linhas;
+      const x0 = mm(item.x);
+      const yTopo = altura - mm(item.y);
+      for (const faixa of faixasDoBitmap(item)) {
+        const x = x0 + faixa.de * passoX;
+        const y = yTopo - (faixa.linha + 1) * passoY;
+        /** A mesma sobreposição do QR, pelo mesmo motivo: fio branco entre as linhas. */
+        ops.push(
+          `${x.toFixed(3)} ${y.toFixed(3)} ` +
+            `${((faixa.ate - faixa.de) * passoX + 0.15).toFixed(3)} ${(passoY + 0.15).toFixed(3)} re f`
+        );
+      }
+      continue;
+    }
+
+    if (item.tipo === "qr") {
+      const qr = QRCode.create(item.conteudo, { errorCorrectionLevel: "M" });
+      const lado = qr.modules.size;
+      const ladoPt = mm(item.lado);
+      const passo = ladoPt / lado;
+      const x0 = mm(item.x);
+      const yTopo = altura - mm(item.y);
+      for (let linha = 0; linha < lado; linha += 1) {
+        for (let coluna = 0; coluna < lado; coluna += 1) {
+          if (!qr.modules.data[linha * lado + coluna]) continue;
+          const x = x0 + coluna * passo;
+          const y = yTopo - (linha + 1) * passo;
+          // +0,3 pt de sobreposição: sem isso aparecem fios brancos entre os módulos
+          ops.push(
+            `${x.toFixed(3)} ${y.toFixed(3)} ${(passo + 0.3).toFixed(3)} ${(passo + 0.3).toFixed(3)} re f`
+          );
+        }
+      }
+    }
+  }
+
+  return { largura, altura, conteudo: ops.join("\n") };
+}
+
+/* --------------------------- Montagem do arquivo --------------------------- */
+
+/**
+ * Escreve o PDF. A tabela de referência cruzada (xref) exige o deslocamento em
+ * bytes de cada objeto, então o arquivo é montado medindo à medida que cresce.
+ */
+function montar(paginas) {
+  const objetos = [];
+  const empurrar = (corpo) => {
+    objetos.push(corpo);
+    return objetos.length; // número do objeto (1-based)
+  };
+
+  // 1 = catálogo, 2 = árvore de páginas: reservados, escritos no fim
+  objetos.push(null);
+  objetos.push(null);
+
+  const fonteNormal = empurrar("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  const fonteNegrito = empurrar("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+
+  const idsDePagina = [];
+  for (const pagina of paginas) {
+    const fluxo = pagina.conteudo;
+    const idFluxo = empurrar(`<< /Length ${Buffer.byteLength(fluxo, "latin1")} >>\nstream\n${fluxo}\nendstream`);
+    const idPagina = empurrar(
+      `<< /Type /Page /Parent 2 0 R ` +
+        `/MediaBox [0 0 ${pagina.largura.toFixed(3)} ${pagina.altura.toFixed(3)}] ` +
+        `/Resources << /Font << /${FONTE_NORMAL} ${fonteNormal} 0 R /${FONTE_NEGRITO} ${fonteNegrito} 0 R >> >> ` +
+        `/Contents ${idFluxo} 0 R >>`
+    );
+    idsDePagina.push(idPagina);
+  }
+
+  objetos[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+  objetos[1] =
+    `<< /Type /Pages /Kids [${idsDePagina.map((i) => `${i} 0 R`).join(" ")}] /Count ${idsDePagina.length} >>`;
+
+  let saida = "%PDF-1.4\n";
+  const deslocamentos = [];
+  for (let i = 0; i < objetos.length; i += 1) {
+    deslocamentos.push(Buffer.byteLength(saida, "latin1"));
+    saida += `${i + 1} 0 obj\n${objetos[i]}\nendobj\n`;
+  }
+
+  const inicioXref = Buffer.byteLength(saida, "latin1");
+  saida += `xref\n0 ${objetos.length + 1}\n0000000000 65535 f \n`;
+  for (const deslocamento of deslocamentos) {
+    saida += `${String(deslocamento).padStart(10, "0")} 00000 n \n`;
+  }
+  saida += `trailer\n<< /Size ${objetos.length + 1} /Root 1 0 R >>\nstartxref\n${inicioXref}\n%%EOF\n`;
+
+  return Buffer.from(saida, "latin1");
+}
+
+/**
+ * PDF com uma etiqueta por página, no tamanho exato do rolo.
+ * `medida` vem de `src/impressora.js` para não haver duas verdades sobre o tamanho.
+ */
+function folhaDeEtiquetas(etiquetas, medida) {
+  const paginas = etiquetas.map((e) => paginaDaEtiqueta(e, medida));
+  return montar(paginas);
+}
+
+module.exports = { folhaDeEtiquetas, PT_POR_MM, mm, medir };

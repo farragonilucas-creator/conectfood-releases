@@ -1,0 +1,72 @@
+"use strict";
+
+/**
+ * Camada de dados do Tag.go.
+ *
+ * Existem dois backends, com exatamente a mesma interface:
+ *
+ *   DB=arquivo    (padrão) → grava no data.json, na pasta do projeto.
+ *                            É o modo da cozinha: roda sem internet, sem conta
+ *                            em nuvem, sem custo.
+ *   DB=firestore           → grava no Firestore do Firebase.
+ *                            É o modo do servidor online: vários aparelhos ao
+ *                            mesmo tempo, backup do Google, escala sozinho.
+ *
+ * A regra que mantém os dois no mesmo lugar: nenhuma rota fala com banco
+ * diretamente. Tudo passa por aqui. As cinco operações que mexem em estoque
+ * (`operacoes`) são atômicas nos dois backends — no arquivo porque o processo é
+ * único e a gravação é enfileirada, no Firestore porque usam transação.
+ *
+ * Interface:
+ *
+ *   config          ler() · salvar(patch)
+ *   sessoes         criar(s) · ler(token) · apagar(token) · apagarDoUsuario(id)
+ *   funcionarios    listar() · achar(id) · criar(f) · atualizar(id, patch)
+ *   produtos        listar({incluirInativos}) · achar(id) · criar(p) · atualizar(id, patch)
+ *   etiquetas       listar({limite}) · achar(id) · atualizar(id, patch) · excluir(id)
+ *   recebimentos    listar({limite})
+ *   contagens       listar({limite})
+ *   movimentacoes   consultar({productId, tipo, desde, ate, limite})
+ *   fichas          listar({cardapio}) · achar(id) · criar(f) · atualizar(id, patch)
+ *                   fichas técnicas do Spec.go — nunca guarda custo calculado,
+ *                   só a receita; custo é recalculado na hora a partir de
+ *                   `produtos` (ver servico/custoFicha.js do Spec.go)
+ *   operacoes       receber() · criarEtiqueta() · excluirEtiqueta() ·
+ *                   registrarPerda() · contar()
+ *   resumo()        números do painel inicial
+ *   saude()         estado do armazenamento
+ */
+
+const config = require("../config");
+
+let backend = null;
+
+function iniciar() {
+  if (backend) return backend;
+  if (config.db === "firestore") {
+    backend = require("./firestore").criar();
+    console.log("[tag.go] dados: Firestore");
+  } else {
+    backend = require("./arquivo").criar();
+    console.log(`[tag.go] dados: arquivo (${config.dataFile})`);
+  }
+  return backend;
+}
+
+/** Usada dentro das rotas. Inicializa na primeira chamada. */
+function usar() {
+  return backend || iniciar();
+}
+
+/** Só para os testes: força um backend novo. */
+function reiniciar() {
+  backend = null;
+}
+
+/** Só para os testes: usa um backend já montado (ex: Firestore de mentira). */
+function definir(novo) {
+  backend = novo;
+  return backend;
+}
+
+module.exports = { iniciar, usar, reiniciar, definir };

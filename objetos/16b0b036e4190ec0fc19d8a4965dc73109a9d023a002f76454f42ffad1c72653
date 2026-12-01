@@ -1,0 +1,37 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  SPEC.GO — fichas técnicas, declaradas para o ConectFOOD
+ * ============================================================
+ *
+ * Mesma forma de src/modulos/estoque.js: este arquivo só declara. A regra de
+ * negócio mora em src/routes/fichas.js e src/servico/*.js.
+ *
+ * O custo do insumo vem de `dados.produtos`/`dados.movimentacoes` — o mesmo
+ * banco do estoque, dentro do mesmo processo (ver nucleo/modulos.js: "um
+ * login, um banco"). Não existe chamada HTTP entre Spec.go e Tag.go porque
+ * não existem "dois sistemas": é um módulo a mais no mesmo servidor.
+ */
+
+module.exports = {
+  id: "fichas",
+  nome: "Spec.go",
+  descricao:
+    "Fichas técnicas: receita, rendimento e custo do prato a partir do que o Tag.go sabe do insumo.",
+  versao: require("../../package.json").version,
+
+  permissoes: [
+    {
+      grupo: "Fichas técnicas",
+      itens: [
+        { chave: "fichas.ver", nome: "Ver fichas técnicas" },
+        { chave: "fichas.editar", nome: "Criar e editar fichas técnicas" },
+      ],
+    },
+  ],
+
+  abas: [{ id: "fichas", label: "Fichas", icone: "📐", permissao: "fichas.ver" }],
+
+  rotas: [{ caminho: "/api/fichas", router: require("../routes/fichas") }],
+};

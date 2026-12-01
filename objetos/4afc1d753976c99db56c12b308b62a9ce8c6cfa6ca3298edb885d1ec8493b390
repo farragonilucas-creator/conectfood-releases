@@ -1,0 +1,78 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  COMPARAR VERSÕES
+ * ============================================================
+ *
+ * Uma função só, e ela decide se aparece ou não o aviso de atualização na
+ * cozinha. Erra aqui e o sistema ou nunca atualiza, ou oferece eternamente uma
+ * versão que já está instalada.
+ *
+ * A ARMADILHA É COMPARAR COMO TEXTO. `"4.10.0" < "4.9.0"` é VERDADE em
+ * JavaScript, porque a comparação de texto para no "1" contra o "9". Quer
+ * dizer: ao passar da 4.9 para a 4.10, o sistema inteiro para de ver
+ * atualização — e para em silêncio, numa versão que ninguém mais acompanha.
+ *
+ * Por isso a comparação é número a número. Não vale puxar uma biblioteca de
+ * semver: são quatro linhas de conta e o sistema tem quatro dependências de
+ * propósito.
+ */
+
+/** "4.1.0" → [4, 1, 0]. Pedaço que não for número vira 0. */
+function partes(versao) {
+  const limpa = String(versao || "")
+    .trim()
+    .replace(/^v/i, "") // "v4.1.0" das etiquetas do GitHub
+    .split("-")[0]; // "4.1.0-beta.2" → compara como 4.1.0
+
+  const n = limpa.split(".").map((p) => {
+    const v = Number.parseInt(p, 10);
+    return Number.isFinite(v) && v >= 0 ? v : 0;
+  });
+
+  while (n.length < 3) n.push(0);
+  return n.slice(0, 3);
+}
+
+/**
+ * Devolve 1 se `a` é mais nova, -1 se é mais velha, 0 se são a mesma.
+ */
+function comparar(a, b) {
+  const x = partes(a);
+  const y = partes(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (x[i] > y[i]) return 1;
+    if (x[i] < y[i]) return -1;
+  }
+  return 0;
+}
+
+/**
+ * `candidata` vale a pena instalar por cima de `instalada`?
+ *
+ * SÓ PARA FRENTE. Versão igual ou mais velha devolve false, e isso é
+ * deliberado: o Windows Installer recusa instalar por cima de uma versão mais
+ * nova (`DowngradeErrorMessage` no wxs), então oferecer o retrocesso daria um
+ * botão que só sabe falhar. Voltar versão é trabalho de quem está na máquina,
+ * à mão, sabendo o que está fazendo.
+ */
+function maisNova(candidata, instalada) {
+  if (!ehVersao(candidata) || !ehVersao(instalada)) return false;
+  return comparar(candidata, instalada) > 0;
+}
+
+/**
+ * Tem cara de versão?
+ *
+ * Checagem de FORMA, antes de qualquer conta. O manifesto vem da internet, e
+ * `partes()` é generoso de propósito — ele transforma lixo em zero. Sem esta
+ * guarda, um manifesto com `versao: "sei lá"` viraria [0,0,0] e seria lido
+ * como uma versão legítima, só que velha. Pior: `versao: null` viraria 0.0.0 e
+ * a tela diria "atualizado" para sempre.
+ */
+function ehVersao(valor) {
+  return typeof valor === "string" && /^v?\d+(\.\d+){0,2}(-[0-9A-Za-z.-]+)?$/.test(valor.trim());
+}
+
+module.exports = { comparar, maisNova, ehVersao, partes };

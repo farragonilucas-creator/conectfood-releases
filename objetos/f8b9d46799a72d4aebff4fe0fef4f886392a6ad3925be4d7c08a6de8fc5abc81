@@ -1,0 +1,143 @@
+/**
+ * ============================================================
+ *  REGISTRO DE ACESSOS — só para o mestre
+ * ============================================================
+ *
+ * Quem entrou, quando, de onde, e o que fez. A aba só existe para quem é o
+ * mestre (ver `estado.usuario.mestre`); o servidor recusa os demais de qualquer
+ * jeito — esconder aqui é só para não oferecer um caminho que termina em recusa.
+ */
+
+import { api } from "../api.js";
+import { el, esc } from "../util.js";
+
+let filtros = { pessoa: "", acao: "", resultado: "", de: "", ate: "" };
+let linhas = null;
+let erro = "";
+let carregando = false;
+
+const RESULTADO_ROTULO = { ok: "ok", recusado: "recusado", erro: "erro" };
+
+function hojeISO(deslocamentoDias = 0) {
+  const d = new Date(Date.now() + deslocamentoDias * 86400000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function formatarQuando(iso) {
+  const d = new Date(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+async function carregar() {
+  carregando = true;
+  erro = "";
+  render();
+  const qs = new URLSearchParams({ limite: "500" });
+  for (const [k, v] of Object.entries(filtros)) if (v) qs.set(k, v);
+  try {
+    const r = await api.get(`/api/registro?${qs.toString()}`);
+    linhas = r.linhas;
+  } catch (err) {
+    erro = err.message;
+    linhas = null;
+  } finally {
+    carregando = false;
+    render();
+  }
+}
+
+export function render() {
+  const alvo = el("pessoas-corpo");
+  if (!alvo) return;
+
+  alvo.innerHTML = `
+    <div class="pe-intro">
+      Registro de acessos. Mostra quem entrou, quem cadastrou ou mudou alguém, e o que
+      foi feito. Só o administrador da casa vê esta tela.
+    </div>
+    <div class="reg-filtros">
+      <label>Pessoa<input id="rg_pessoa" type="text" value="${esc(filtros.pessoa)}" placeholder="nome" /></label>
+      <label>Ação<input id="rg_acao" type="text" value="${esc(filtros.acao)}" placeholder="ex.: entrou" /></label>
+      <label>Resultado
+        <select id="rg_resultado">
+          <option value="">todos</option>
+          ${Object.keys(RESULTADO_ROTULO)
+            .map((r) => `<option value="${r}" ${filtros.resultado === r ? "selected" : ""}>${RESULTADO_ROTULO[r]}</option>`)
+            .join("")}
+        </select>
+      </label>
+      <label>De<input id="rg_de" type="date" value="${esc(filtros.de)}" /></label>
+      <label>Até<input id="rg_ate" type="date" value="${esc(filtros.ate)}" /></label>
+      <div class="reg-acoes">
+        <button type="button" class="btn btn-primary btn-sm" id="rg_buscar">buscar</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rg_hoje">hoje</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rg_limpar">limpar</button>
+      </div>
+    </div>
+    ${conteudo()}`;
+
+  el("rg_buscar").onclick = lerFiltros;
+  el("rg_hoje").onclick = () => {
+    filtros = { ...filtros, de: hojeISO(), ate: hojeISO() };
+    carregar();
+  };
+  el("rg_limpar").onclick = () => {
+    filtros = { pessoa: "", acao: "", resultado: "", de: "", ate: "" };
+    carregar();
+  };
+  const denovo = el("rg_denovo");
+  if (denovo) denovo.onclick = carregar;
+}
+
+function lerFiltros() {
+  filtros = {
+    pessoa: el("rg_pessoa").value.trim(),
+    acao: el("rg_acao").value.trim(),
+    resultado: el("rg_resultado").value,
+    de: el("rg_de").value,
+    ate: el("rg_ate").value,
+  };
+  carregar();
+}
+
+function conteudo() {
+  if (carregando) return `<div class="pe-vazio">carregando…</div>`;
+  if (erro)
+    return `<div class="launch-erro"><b>Não consegui ler o registro.</b><span>${esc(erro)}</span>
+            <button type="button" class="btn btn-outline" id="rg_denovo">Tentar de novo</button></div>`;
+  if (!linhas) return `<div class="pe-vazio">Use os filtros e clique em buscar.</div>`;
+  if (linhas.length === 0) return `<div class="pe-vazio">Nada encontrado com esses filtros.</div>`;
+
+  return `
+    <div class="subtle" style="margin:8px 0;">${linhas.length} registro(s), do mais recente para o mais antigo</div>
+    <div class="reg-tabela-wrap">
+      <table class="simple reg-tabela">
+        <thead><tr><th>Quando</th><th>Quem</th><th>O que fez</th><th>Resultado</th><th>De onde</th></tr></thead>
+        <tbody>
+          ${linhas
+            .map(
+              (l) => `<tr class="reg-${esc(l.resultado)}">
+                <td>${esc(formatarQuando(l.quando))}</td>
+                <td>${esc(l.pessoaNome || "—")}</td>
+                <td>${esc(l.acao)}</td>
+                <td>${esc(RESULTADO_ROTULO[l.resultado] || l.resultado)}${l.status ? ` <span class="subtle">(${esc(l.status)})</span>` : ""}</td>
+                <td class="subtle">${esc(l.ip || "")}</td>
+              </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+/** Chamado pela plataforma ao abrir a aba. Carrega os últimos de hoje por padrão. */
+export function abrir() {
+  if (linhas === null && !carregando) {
+    filtros = { ...filtros, de: filtros.de || hojeISO(-7) };
+    carregar();
+    return;
+  }
+  render();
+}

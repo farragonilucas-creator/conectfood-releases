@@ -1,0 +1,518 @@
+"use strict";
+
+/**
+ * IMPORTAÇÃO E MODELO DE PLANILHA — cadastros em massa.
+ *
+ * Existe porque cadastrar item por item na tela não aguenta a rotina de uma
+ * casa com centenas de insumos e pré-preparos. A planilha resolve, mas uma
+ * planilha sem trava vira duplicata, referência quebrada e relatório furado.
+ *
+ * O FLUXO TEM DOIS PASSOS, e o segundo só existe se o primeiro estiver limpo:
+ *
+ *   1. PRÉVIA — lê o arquivo, valida linha a linha e diz o que entraria:
+ *      novos, já existentes, erros (com aba, linha e motivo). Não grava nada.
+ *   2. IMPORTAR — refaz a mesma análise do zero (nunca confia na prévia de
+ *      antes) e só então grava. Recusa se houver qualquer erro.
+ *
+ * AS TRAVAS, todas aqui ou nas rotas:
+ *
+ *   - tudo ou nada: um erro em qualquer linha e nada entra;
+ *   - nome igual (sem acento e sem caixa) não entra duas vezes, nem dentro do
+ *     mesmo arquivo nem contra o que já está cadastrado;
+ *   - local, categoria e fornecedor citados precisam existir, ou ser criados
+ *     nas abas do próprio arquivo (que são gravadas antes dos itens);
+ *   - o mesmo arquivo (mesmo conteúdo, pelo hash) não é importado duas vezes;
+ *   - backup antes de gravar: se o backup falhar, a importação não acontece;
+ *   - atualizar itens existentes é opção explícita, desligada por padrão.
+ *
+ * A linha de EXEMPLO do modelo começa com "EXEMPLO" e é ignorada com aviso,
+ * para quem esquecer de apagá-la não cadastrar um item de mentira.
+ */
+
+const crypto = require("crypto");
+const xlsx = require("./xlsx");
+const { uid, agora, texto, chave } = require("./util");
+
+const UNIDADES = ["kg", "g", "un", "l", "ml"];
+const CONSERVACOES = ["refrigerado", "congelado", "seco"];
+
+/** A ordem importa: categorias, locais e fornecedores antes dos itens que os citam. */
+const ORDEM = ["categorias", "locais", "fornecedores", "itens"];
+
+const CADASTROS = {
+  categorias: {
+    aba: "Categorias",
+    campos: [{ chave: "nome", titulo: "Nome *", obrigatorio: true, largura: 30 }],
+  },
+  locais: {
+    aba: "Locais",
+    campos: [{ chave: "nome", titulo: "Nome *", obrigatorio: true, largura: 30 }],
+  },
+  fornecedores: {
+    aba: "Fornecedores",
+    campos: [
+      { chave: "nome", titulo: "Nome *", obrigatorio: true, largura: 30 },
+      { chave: "contato", titulo: "Contato", largura: 22 },
+      { chave: "telefone", titulo: "Telefone", largura: 16 },
+      { chave: "email", titulo: "E-mail", largura: 26 },
+      { chave: "observacoes", titulo: "Observações", largura: 36 },
+    ],
+  },
+  itens: {
+    aba: "Itens",
+    campos: [
+      { chave: "nome", titulo: "Nome *", obrigatorio: true, largura: 32 },
+      { chave: "unidade", titulo: "Unidade *", obrigatorio: true, lista: UNIDADES, largura: 11 },
+      { chave: "conservacao", titulo: "Conservação *", obrigatorio: true, lista: CONSERVACOES, largura: 15 },
+      { chave: "categoria", titulo: "Categoria", referencia: "categorias", largura: 22 },
+      { chave: "fornecedor", titulo: "Fornecedor", referencia: "fornecedores", largura: 26 },
+      { chave: "localNome", titulo: "Local padrão", referencia: "locais", largura: 22 },
+      { chave: "sif", titulo: "SIF", largura: 12 },
+      { chave: "validadeOriginalDias", titulo: "Validade original (dias)", numero: true, padrao: 7, largura: 20 },
+      { chave: "validadeManipuladaDias", titulo: "Validade manipulada (dias)", numero: true, padrao: 3, largura: 22 },
+      { chave: "estoqueMinimo", titulo: "Estoque mínimo", numero: true, padrao: 0, largura: 16 },
+    ],
+  },
+};
+
+const INSTRUCOES = [
+  "COMO PREENCHER ESTE MODELO",
+  "",
+  "1. Cada aba é um cadastro. Preencha só o que for usar; abas vazias não mudam nada.",
+  "2. Os campos com * são obrigatórios. Nome igual ao que já existe não é cadastrado de novo.",
+  "3. Em Itens, Unidade, Conservação, Categoria, Fornecedor e Local padrão têm lista suspensa.",
+  "   Categoria, fornecedor e local que ainda não existem precisam estar nas abas do próprio arquivo.",
+  "4. Validade e estoque mínimo são números (use vírgula ou ponto nos decimais).",
+  "5. Apague a linha EXEMPLO antes de importar, ou ela será ignorada com aviso.",
+  "6. Antes de gravar, o sistema mostra a prévia: novos, já existentes e erros com número da linha.",
+  "   Se houver qualquer erro, nada é importado.",
+  "7. Um mesmo arquivo não é importado duas vezes.",
+];
+
+/* ============================= MODELO ============================= */
+
+/** A linha de exemplo: deixa claro o formato e é ignorada se ficar na planilha. */
+function exemploDe(cadastro) {
+  if (cadastro === "itens") {
+    return ["EXEMPLO - apague esta linha", "kg", "refrigerado", "", "", "", "", 7, 3, 0];
+  }
+  return ["EXEMPLO - apague esta linha", ...Array(CADASTROS[cadastro].campos.length - 1).fill("")];
+}
+
+function nomesDaLista(registros) {
+  return registros
+    .filter((r) => r.ativo !== false)
+    .map((r) => r.nome)
+    .sort((a, b) => a.localeCompare(b, "pt-BR"));
+}
+
+/**
+ * Monta o arquivo do modelo. Com `comDados`, as abas vêm preenchidas com o que
+ * já está cadastrado — é o ponto de partida para uma atualização em massa, em
+ * que a pessoa muda só o que precisa e reimporta.
+ */
+function montarModelo({ comDados = false, dados }) {
+  const categorias = dados.categorias.filter((c) => c.ativo !== false);
+  const locais = dados.locais.filter((l) => l.ativo !== false);
+  const fornecedores = dados.fornecedores.filter((f) => f.ativo !== false);
+  const itens = dados.produtos.filter((p) => p.ativo !== false);
+
+  const abaDe = (cadastro, registros, linhasDoRegistro) => {
+    const campos = CADASTROS[cadastro].campos;
+    const linhas = comDados
+      ? registros.map(linhasDoRegistro)
+      : [exemploDe(cadastro)];
+    return {
+      nome: CADASTROS[cadastro].aba,
+      colunas: campos.map((c) => ({ nome: c.titulo, largura: c.largura })),
+      linhas,
+      validacoes: campos
+        .map((c, i) => ({ c, i }))
+        .filter(({ c }) => c.lista || c.referencia)
+        .map(({ c, i }) => ({
+          coluna: i,
+          formula: c.lista ? `"${c.lista.join(",")}"` : intervaloDaLista(c.referencia),
+        })),
+    };
+  };
+
+  const itemParaLinha = (p) => [
+    p.nome,
+    p.unidade,
+    p.conservacao,
+    p.categoria || "",
+    p.fornecedor || "",
+    p.localNome || "",
+    p.sif || "",
+    p.validadeOriginalDias ?? "",
+    p.validadeManipuladaDias ?? "",
+    p.estoqueMinimo ?? "",
+  ];
+
+  const listas = {
+    categorias: nomesDaLista(categorias),
+    locais: nomesDaLista(locais),
+    fornecedores: nomesDaLista(fornecedores),
+  };
+
+  const abas = [
+    {
+      nome: "Instruções",
+      colunas: [{ nome: "Como preencher esta planilha", largura: 100 }],
+      linhas: INSTRUCOES.map((l) => [l]),
+      filtro: false,
+    },
+    abaDe("categorias", categorias, (c) => [c.nome]),
+    abaDe("locais", locais, (l) => [l.nome]),
+    abaDe("fornecedores", fornecedores, (f) => [f.nome, f.contato, f.telefone, f.email, f.observacoes]),
+    abaDe("itens", itens, itemParaLinha),
+    {
+      nome: "Listas",
+      oculta: true,
+      colunas: [
+        { nome: "Categorias" },
+        { nome: "Locais" },
+        { nome: "Fornecedores" },
+      ],
+      linhas: maxLinhas(listas).map((i) => [listas.categorias[i] || "", listas.locais[i] || "", listas.fornecedores[i] || ""]),
+    },
+  ];
+
+  return xlsx.montar(abas);
+}
+
+/** Mesmo número de linhas nas três listas, para o intervalo da validação cobrir todas. */
+function maxLinhas(listas) {
+  const n = Math.max(1, listas.categorias.length, listas.locais.length, listas.fornecedores.length);
+  return Array.from({ length: n }, (_, i) => i);
+}
+
+/** Intervalo da coluna da aba Listas que corresponde a uma referência. */
+function intervaloDaLista(referencia) {
+  const coluna = { categorias: "A", locais: "B", fornecedores: "C" }[referencia];
+  return `Listas!$${coluna}$2:$${coluna}$500`;
+}
+
+/* ============================= LEITURA ============================= */
+
+function vazio(v) {
+  return v === undefined || v === null || String(v).trim() === "";
+}
+
+/** Número aceita vírgula ou ponto. Devolve null quando não é número. */
+function numeroDe(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  let s = String(v).trim();
+  // Com vírgula, ela é o decimal e o ponto vira separador de milhar ("1.250,5" → 1250.5)
+  if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
+  const n = Number(s);
+  return s !== "" && Number.isFinite(n) ? n : null;
+}
+
+/** Acha a coluna pelo título, sem acento, sem caixa e sem o asterisco. */
+function colunasDoCabecalho(valores, campos) {
+  const mapa = {};
+  const normalizados = valores.map((v) => chave(String(v ?? "").replace(/\*/g, "")));
+  for (const campo of campos) {
+    const alvo = chave(campo.titulo.replace(/\*/g, ""));
+    const indice = normalizados.indexOf(alvo);
+    if (indice >= 0) mapa[campo.chave] = indice;
+  }
+  return mapa;
+}
+
+/** Lê uma linha de dados e devolve { registro, erros, presentes }. */
+function lerLinha(cadastro, valores, mapa, exigirObrigatorios = true) {
+  const erros = [];
+  const registro = {};
+  const presentes = {};
+
+  for (const campo of CADASTROS[cadastro].campos) {
+    const bruto = mapa[campo.chave] === undefined ? "" : valores[mapa[campo.chave]];
+    const preenchido = !vazio(bruto);
+    presentes[campo.chave] = preenchido;
+
+    if (campo.obrigatorio && !preenchido) {
+      // Em atualização, célula obrigatória vazia só significa "não mexer"
+      if (!exigirObrigatorios) continue;
+      erros.push(`${campo.titulo.replace(" *", "")} em branco`);
+      continue;
+    }
+
+    if (campo.numero) {
+      if (!preenchido) {
+        registro[campo.chave] = campo.padrao ?? 0;
+        continue;
+      }
+      const n = numeroDe(bruto);
+      if (n === null) erros.push(`${campo.titulo} precisa ser número (recebi "${bruto}")`);
+      else if (n < 0) erros.push(`${campo.titulo} não pode ser negativo`);
+      else registro[campo.chave] = n;
+      continue;
+    }
+
+    if (campo.lista) {
+      if (!preenchido) continue;
+      const achado = campo.lista.find((o) => chave(o) === chave(bruto));
+      if (!achado) erros.push(`${campo.titulo.replace(" *", "")} "${bruto}" não está na lista (use: ${campo.lista.join(", ")})`);
+      else registro[campo.chave] = achado;
+      continue;
+    }
+
+    registro[campo.chave] = preenchido ? texto(bruto) : "";
+  }
+
+  return { registro, erros, presentes };
+}
+
+/* ============================= ANÁLISE ============================= */
+
+/**
+ * Compara a planilha com o cadastro atual. Pura: não grava nada e não lê
+ * arquivo. Recebe as abas já lidas (planilhaLer) e o estado atual da casa.
+ */
+function analisar({ abas, dados, atualizarExistentes = false }) {
+  const erros = [];
+  const avisos = [];
+  const plano = { categorias: [], locais: [], fornecedores: [], itens: [], atualizarItens: [] };
+  const resumo = {};
+
+  const porNome = (lista) => new Map(lista.map((r) => [chave(r.nome), r]));
+  const existentes = {
+    categorias: porNome(dados.categorias),
+    locais: porNome(dados.locais),
+    fornecedores: porNome(dados.fornecedores),
+    itens: porNome(dados.produtos),
+  };
+
+  // Nomes que vão ser criados por este arquivo, para as referências do próprio arquivo
+  const novosNomes = { categorias: new Map(), locais: new Map(), fornecedores: new Map() };
+
+  // Primeiro passo: ler cada aba e separar o que é linha de verdade
+  const lidos = {};
+  for (const cadastro of ORDEM) {
+    const config = CADASTROS[cadastro];
+    const aba = abas.find((a) => chave(a.nome) === chave(config.aba));
+    lidos[cadastro] = [];
+    if (!aba) {
+      avisos.push(`Aba "${config.aba}" não encontrada: nada será importado dela.`);
+      continue;
+    }
+    if (aba.linhas.length === 0) continue;
+
+    const cabecalho = aba.linhas[0];
+    const mapa = colunasDoCabecalho(cabecalho.valores, config.campos);
+    const faltando = config.campos.filter((c) => c.obrigatorio && mapa[c.chave] === undefined);
+    if (faltando.length) {
+      erros.push({
+        aba: config.aba,
+        linha: cabecalho.numero,
+        motivo: `coluna "${faltando[0].titulo.replace(" *", "")}" não encontrada no cabeçalho`,
+      });
+      continue;
+    }
+    const titulos = config.campos.map((c) => chave(c.titulo.replace(/\*/g, "")));
+    const sobrando = cabecalho.valores.filter((v) => v !== "" && !titulos.includes(chave(String(v).replace(/\*/g, ""))));
+    if (sobrando.length) avisos.push(`Aba "${config.aba}": coluna(s) ignorada(s): ${sobrando.join(", ")}.`);
+
+    const dentro = new Map();
+    for (const linha of aba.linhas.slice(1)) {
+      if (linha.valores.every(vazio)) continue;
+      const nomeBruto = linha.valores[mapa.nome];
+      if (chave(nomeBruto).startsWith("exemplo")) {
+        avisos.push(`Aba "${config.aba}", linha ${linha.numero}: linha de EXEMPLO ignorada.`);
+        continue;
+      }
+      // Item que já existe pode vir com célula obrigatória vazia: é atualização, não cadastro novo
+      const existe = cadastro === "itens" && existentes.itens.has(chave(nomeBruto));
+      const { registro, erros: errosDaLinha, presentes } = lerLinha(cadastro, linha.valores, mapa, !existe);
+      if (errosDaLinha.length) {
+        for (const motivo of errosDaLinha) erros.push({ aba: config.aba, linha: linha.numero, motivo });
+        continue;
+      }
+      const k = chave(registro.nome);
+      if (dentro.has(k)) {
+        erros.push({
+          aba: config.aba,
+          linha: linha.numero,
+          motivo: `nome repetido: "${registro.nome}" já está na linha ${dentro.get(k)}`,
+        });
+        continue;
+      }
+      dentro.set(k, linha.numero);
+      lidos[cadastro].push({ numero: linha.numero, registro, presentes, aba: config.aba });
+    }
+  }
+
+  // Segundo passo: decidir o que é novo, o que já existe e o que as referências pedem
+  const contagem = (cad) => (resumo[cad] = { novos: 0, existentes: 0, atualizar: 0 });
+  for (const cadastro of ORDEM) contagem(cadastro);
+
+  for (const cadastro of ["categorias", "locais", "fornecedores"]) {
+    for (const { numero, registro, aba } of lidos[cadastro]) {
+      const k = chave(registro.nome);
+      const achado = existentes[cadastro].get(k);
+      if (achado) {
+        resumo[cadastro].existentes += 1;
+        if (achado.ativo === false) {
+          avisos.push(`${aba}, linha ${numero}: "${registro.nome}" já existe, mas está desativado. Reative pela tela de cadastros.`);
+        }
+        continue;
+      }
+      const id = uid();
+      const novo = { ...registro, id, ativo: true, criadoEm: agora() };
+      plano[cadastro].push(novo);
+      novosNomes[cadastro].set(k, novo);
+      resumo[cadastro].novos += 1;
+    }
+  }
+
+  /** Resolve uma referência (categoria, fornecedor ou local) contra o cadastro e o próprio arquivo. */
+  function resolverRef(referencia, nome, linha, aba, campoTitulo) {
+    if (vazio(nome)) return null;
+    const k = chave(nome);
+    const novo = novosNomes[referencia].get(k);
+    if (novo) return novo;
+    const achado = existentes[referencia].get(k);
+    if (achado && achado.ativo !== false) return achado;
+    if (achado) {
+      erros.push({ aba, linha, motivo: `${campoTitulo} "${nome}" está desativado` });
+      return undefined;
+    }
+    erros.push({ aba, linha, motivo: `${campoTitulo} "${nome}" não existe: inclua na aba ${CADASTROS[referencia].aba} ou corrija o nome` });
+    return undefined;
+  }
+
+  for (const { numero, registro, presentes, aba } of lidos.itens) {
+    const k = chave(registro.nome);
+    const achado = existentes.itens.get(k);
+
+    // Referências são resolvidas antes de decidir: um item sem categoria válida não entra nem atualiza
+    const categoria = resolverRef("categorias", registro.categoria, numero, aba, "Categoria");
+    const fornecedor = resolverRef("fornecedores", registro.fornecedor, numero, aba, "Fornecedor");
+    const local = resolverRef("locais", registro.localNome, numero, aba, "Local padrão");
+    if (categoria === undefined || fornecedor === undefined || local === undefined) continue;
+
+    if (achado) {
+      if (achado.ativo === false) {
+        erros.push({ aba, linha: numero, motivo: `item "${registro.nome}" existe mas está desativado: reative-o pela tela de produtos` });
+        continue;
+      }
+      resumo.itens.existentes += 1;
+      if (atualizarExistentes) {
+        const patch = patchDe(registro, presentes, { categoria, fornecedor, local });
+        plano.atualizarItens.push({ id: achado.id, nome: achado.nome, patch });
+        resumo.itens.atualizar += 1;
+      }
+      continue;
+    }
+
+    const id = uid();
+    plano.itens.push({
+      id,
+      nome: registro.nome,
+      sif: registro.sif || "",
+      conservacao: registro.conservacao,
+      unidade: registro.unidade,
+      validadeOriginalDias: registro.validadeOriginalDias,
+      validadeManipuladaDias: registro.validadeManipuladaDias,
+      estoqueMinimo: registro.estoqueMinimo,
+      porcoesPadrao: [],
+      categoriaId: categoria ? categoria.id : null,
+      categoria: categoria ? categoria.nome : "",
+      fornecedorId: fornecedor ? fornecedor.id : null,
+      fornecedor: fornecedor ? fornecedor.nome : "",
+      localId: local ? local.id : null,
+      localNome: local ? local.nome : "",
+      estoqueAtual: 0,
+      custoMedio: 0,
+      ativo: true,
+      criadoEm: agora(),
+    });
+    resumo.itens.novos += 1;
+  }
+
+  return {
+    ok: erros.length === 0,
+    erros,
+    avisos,
+    resumo,
+    plano,
+  };
+}
+
+/**
+ * Campos de um item existente que a planilha altera. Célula vazia NÃO apaga o
+ * que já está cadastrado: atualização em massa só mexe no que foi preenchido.
+ */
+function patchDe(registro, presentes, { categoria, fornecedor, local }) {
+  const patch = {};
+  if (presentes.unidade) patch.unidade = registro.unidade;
+  if (presentes.conservacao) patch.conservacao = registro.conservacao;
+  if (presentes.sif) patch.sif = registro.sif;
+  if (presentes.validadeOriginalDias) patch.validadeOriginalDias = registro.validadeOriginalDias;
+  if (presentes.validadeManipuladaDias) patch.validadeManipuladaDias = registro.validadeManipuladaDias;
+  if (presentes.estoqueMinimo) patch.estoqueMinimo = registro.estoqueMinimo;
+  if (presentes.categoria && categoria) {
+    patch.categoriaId = categoria.id;
+    patch.categoria = categoria.nome;
+  }
+  if (presentes.fornecedor && fornecedor) {
+    patch.fornecedorId = fornecedor.id;
+    patch.fornecedor = fornecedor.nome;
+  }
+  if (presentes.localNome && local) {
+    patch.localId = local.id;
+    patch.localNome = local.nome;
+  }
+  return patch;
+}
+
+/* ============================= GRAVAÇÃO ============================= */
+
+function impressaoDoArquivo(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+/**
+ * Grava o plano. Ordem fixa: categorias, locais, fornecedores, itens. Se algo
+ * falhar no meio, o backup feito antes é o caminho de volta, e a resposta diz
+ * exatamente até onde chegou.
+ */
+async function gravar({ plano, dados }) {
+  const feitos = { categorias: 0, locais: 0, fornecedores: 0, itens: 0, atualizados: 0 };
+  for (const c of plano.categorias) {
+    await dados.categorias.criar(c);
+    feitos.categorias += 1;
+  }
+  for (const l of plano.locais) {
+    await dados.locais.criar(l);
+    feitos.locais += 1;
+  }
+  for (const f of plano.fornecedores) {
+    await dados.fornecedores.criar(f);
+    feitos.fornecedores += 1;
+  }
+  for (const p of plano.itens) {
+    await dados.produtos.criar(p);
+    feitos.itens += 1;
+  }
+  for (const a of plano.atualizarItens) {
+    await dados.produtos.atualizar(a.id, a.patch);
+    feitos.atualizados += 1;
+  }
+  return feitos;
+}
+
+module.exports = {
+  CADASTROS,
+  ORDEM,
+  UNIDADES,
+  CONSERVACOES,
+  montarModelo,
+  analisar,
+  gravar,
+  impressaoDoArquivo,
+  numeroDe,
+  INSTRUCOES,
+};

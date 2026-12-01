@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="escuro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Time.go · Ponto e escala</title>
+<link rel="icon" href="/marca/favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../tema.css">
+<link rel="stylesheet" href="ponto.css">
+</head>
+<body>
+<div id="app" class="app">
+  <aside class="menu">
+    <div><a class="voltar-cf" href="/" style="color:var(--muted);text-decoration:none;font-size:12px">← ConectFOOD</a></div>
+    <div class="marca">Time.go<span>equipe · ponto · escala</span></div>
+    <nav id="nav">
+      <a data-v="painel">Hoje</a>
+      <a data-v="funcionarios">Funcionários</a>
+      <a data-v="escala">Escala</a>
+      <a data-v="marcacoes">Marcações</a>
+      <a data-v="ocorrencias">Atestados e ocorrências</a>
+      <a data-v="advertencias">Advertências</a>
+      <a data-v="celular">Ponto pelo celular</a>
+      <a data-v="fechamento">Fechamento do mês</a>
+      <a data-v="config">Regras e auditoria</a>
+    </nav>
+    <div class="menu-pe">
+      <a href="posto.html" target="_blank" rel="noopener">Abrir posto de ponto ↗</a>
+      <span id="quem" class="suave"></span>
+    </div>
+  </aside>
+  <main id="conteudo"><p class="suave">Carregando…</p></main>
+</div>
+<div id="modal" class="modal oculto"><div class="modal-caixa" id="modalCaixa"></div></div>
+<div id="toast" class="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

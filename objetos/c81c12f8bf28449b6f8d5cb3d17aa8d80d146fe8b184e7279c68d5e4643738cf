@@ -1,0 +1,45 @@
+"use strict";
+
+/**
+ * O REGISTRO DE ACESSOS — só para o mestre.
+ *
+ * Quem entrou, quando, de onde, e o que fez. Consulta com filtros: pessoa, ação,
+ * resultado e período. Quem não é o mestre recebe 403 — e a própria tentativa
+ * entra no registro como "recusado".
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+const RESULTADOS = ["ok", "recusado", "erro"];
+
+router.get(
+  "/",
+  rota(async (req, res) => {
+    if (!auth.ehMestre(req.usuario)) {
+      return res.status(403).json({ error: "O registro de acessos é só do administrador da casa." });
+    }
+
+    const q = req.query || {};
+    const limite = Math.min(1000, Math.max(1, Number(q.limite) || 200));
+    const resultado = RESULTADOS.includes(q.resultado) ? q.resultado : "";
+    const filtros = {
+      limite,
+      pessoa: String(q.pessoa || "").slice(0, 80),
+      acao: String(q.acao || "").slice(0, 80),
+      resultado,
+      de: q.de ? new Date(`${String(q.de).slice(0, 10)}T00:00:00-03:00`).toISOString() : "",
+      ate: q.ate ? new Date(`${String(q.ate).slice(0, 10)}T23:59:59-03:00`).toISOString() : "",
+    };
+
+    const linhas = await usar().auditoria.listar(filtros);
+    res.json({ total: linhas.length, limite, linhas });
+  })
+);
+
+module.exports = router;

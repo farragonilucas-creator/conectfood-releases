@@ -1,0 +1,188 @@
+<#
+================================================================
+  CONECTFOOD - ajudante de atualizacao
+================================================================
+
+  Chamado por uma TAREFA AGENDADA do Windows, nunca direto pelo servidor.
+
+  POR QUE ISSO EXISTE.
+
+  O msiexec para o servico para trocar os arquivos. Quem pediu a atualizacao
+  foi o proprio servico. Se este script fosse um processo filho do Node, ele
+  seria morto no meio da instalacao - e uma instalacao morta no meio deixa
+  arquivos trocados pela metade e o servico sem subir.
+
+  Rodando pelo Agendador de Tarefas, este script nao tem parentesco nenhum com
+  o processo do Node. O servico pode cair a vontade que a instalacao segue.
+
+  Este arquivo e ASCII puro de proposito. O PowerShell 5.1 le .ps1 como
+  Windows-1252 quando nao ha BOM, e um acento vira caractere torto no meio de
+  um comando - erro de sintaxe num script que roda sem ninguem olhando.
+#>
+
+param(
+  [Parameter(Mandatory = $true)] [string] $Msi
+)
+
+$ErrorActionPreference = "Continue"
+
+$Dados    = "C:\ProgramData\ConectFOOD"
+$Registro = Join-Path $Dados "registro"
+$Log      = Join-Path $Registro "atualizacao.log"
+
+function Anotar([string] $texto) {
+  $linha = "{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $texto
+  Write-Host $linha
+  try {
+    if (-not (Test-Path $Registro)) { New-Item -ItemType Directory -Path $Registro -Force | Out-Null }
+    Add-Content -Path $Log -Value $linha -Encoding UTF8
+  } catch { }
+}
+
+Anotar "================================================"
+Anotar "Atualizacao pedida. Instalador: $Msi"
+
+if (-not (Test-Path $Msi)) {
+  Anotar "ERRO: o instalador nao esta no lugar. Nada foi feito."
+  exit 1
+}
+
+<#
+  A ESPERA NAO E SUPERSTICAO.
+
+  Quem clicou em "atualizar" esta com o navegador aberto esperando a resposta.
+  O servidor responde e so entao esta tarefa dispara - mas a resposta ainda
+  esta viajando pela rede da casa. Comecar a instalacao no mesmo instante
+  derruba o servico antes de a tela receber o aviso, e a pessoa ve um erro de
+  conexao em vez de "atualizando".
+#>
+Start-Sleep -Seconds 5
+
+<#
+  ================================================================
+   O WINDOWS INSTALLER PRECISA ESTAR DE PE - CONFERIDO AQUI TAMBEM
+  ================================================================
+
+  O servidor ja confere antes de agendar esta tarefa (ver
+  src/nucleo/instalador.js). A checagem se repete aqui de proposito: entre
+  aquele momento e este passam alguns segundos, a tarefa pode ter sido
+  disparada a mao muito depois, e quem chama o msiexec e este script.
+
+  Sem isto, foi o que aconteceu uma vez: o msiexec conseguiu DESINSTALAR a
+  versao antiga e falhou ao instalar a nova com erro 1631. A maquina ficou sem
+  programa nenhum, sem servico e sem rollback - porque quem faria o rollback e
+  justamente o servico que nao estava de pe.
+
+  Uma atualizacao so pode COMECAR se houver condicao de terminar.
+#>
+
+$msi_servico = Get-Service -Name "msiserver" -ErrorAction SilentlyContinue
+
+if ($null -eq $msi_servico) {
+  Anotar "ERRO: o servico Windows Installer nao existe nesta maquina."
+  Anotar "Nada foi alterado. O sistema continua na versao atual."
+  exit 1
+}
+
+if ($msi_servico.StartType -eq "Disabled") {
+  Anotar "ERRO: o Windows Installer esta DESABILITADO."
+  Anotar "Habilite com:  sc.exe config msiserver start= demand"
+  Anotar "Nada foi alterado. O sistema continua na versao atual."
+  exit 1
+}
+
+if ($msi_servico.Status -ne "Running") {
+  Anotar "O Windows Installer esta parado. Tentando subir antes de comecar."
+  try {
+    Start-Service -Name "msiserver" -ErrorAction Stop
+    Start-Sleep -Seconds 2
+    Anotar "Windows Installer iniciado."
+  } catch {
+    Anotar "ERRO: nao consegui iniciar o Windows Installer: $($_.Exception.Message)"
+    Anotar "Nada foi alterado. O sistema continua na versao atual."
+    exit 1
+  }
+} else {
+  Anotar "Windows Installer de pe."
+}
+
+$LogMsi = Join-Path $Registro ("instalacao-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+
+Anotar "Chamando o msiexec. O registro detalhado vai para: $LogMsi"
+
+<#
+  /qn   - sem janela nenhuma. Nao ha ninguem na frente do servidor para clicar
+          em "avancar", e uma janela esperando clique deixaria o sistema fora
+          do ar ate alguem subir ate la.
+  /norestart - o Windows nao reinicia a maquina por conta propria. Reiniciar o
+          servidor da cozinha no meio do servico e pior que qualquer
+          atualizacao pendente.
+#>
+$p = Start-Process -FilePath "msiexec.exe" `
+                   -ArgumentList @("/i", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$LogMsi`"") `
+                   -Wait -PassThru
+
+$codigo = $p.ExitCode
+Anotar "O msiexec terminou com codigo $codigo"
+
+switch ($codigo) {
+  0     { Anotar "Instalado." }
+  3010  { Anotar "Instalado. O Windows pede reinicio quando der - o servico ja esta rodando." }
+  1602  { Anotar "ERRO: a instalacao foi cancelada." }
+  1603  { Anotar "ERRO: falha geral na instalacao. Veja $LogMsi." }
+  1631  { Anotar "ERRO: o Windows Installer nao conseguiu rodar. Veja $LogMsi." }
+  1618  { Anotar "ERRO: ja havia outra instalacao em andamento. Tente de novo em alguns minutos." }
+  default { Anotar "ERRO: codigo $codigo. Veja $LogMsi." }
+}
+
+<#
+  CONFERIR QUE O SERVICO VOLTOU.
+
+  O MSI sobe o servico sozinho, mas "sozinho" nao e "sempre": disco lento,
+  antivirus segurando o executavel, porta ainda presa pelo processo anterior.
+  Se ninguem conferir, o resultado de uma atualizacao bem sucedida pode ser a
+  cozinha sem sistema - e o unico aviso seria o telefone tocando.
+#>
+$servico = Get-Service -Name "ConectFOOD" -ErrorAction SilentlyContinue
+if ($null -eq $servico) {
+  Anotar "ERRO: o servico ConectFOOD nao existe depois da instalacao."
+} else {
+  for ($i = 0; $i -lt 12 -and $servico.Status -ne "Running"; $i++) {
+    Start-Sleep -Seconds 5
+    $servico.Refresh()
+  }
+
+  if ($servico.Status -ne "Running") {
+    Anotar "O servico nao subiu sozinho. Tentando iniciar."
+    try {
+      Start-Service -Name "ConectFOOD" -ErrorAction Stop
+      Anotar "Servico iniciado."
+    } catch {
+      Anotar "ERRO: nao consegui iniciar o servico: $($_.Exception.Message)"
+    }
+  } else {
+    Anotar "Servico rodando."
+  }
+}
+
+if ($codigo -eq 0 -or $codigo -eq 3010) {
+  try {
+    Remove-Item $Msi -Force -ErrorAction Stop
+    Anotar "Instalador apagado."
+  } catch {
+    Anotar "Nao consegui apagar o instalador (fica em $Msi, nao atrapalha)."
+  }
+}
+
+<#
+  A tarefa se apaga. Ela existe para uma execucao so; deixada para tras, fica
+  uma tarefa agendada apontando para um .msi que nao existe mais - lixo que
+  confunde quem for olhar o Agendador meses depois.
+#>
+try {
+  schtasks.exe /delete /tn "ConectFOOD-Atualizar" /f | Out-Null
+  Anotar "Tarefa de atualizacao removida."
+} catch { }
+
+Anotar "Fim."
+exit $codigo

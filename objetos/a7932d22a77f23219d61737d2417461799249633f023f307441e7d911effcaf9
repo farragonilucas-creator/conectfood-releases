@@ -1,0 +1,468 @@
+"use strict";
+
+/**
+ * CMV — CUSTO DA MERCADORIA VENDIDA.
+ *
+ * A conta é a clássica, e ela é curta:
+ *
+ *     CMV  =  estoque inicial  +  compras do período  −  estoque final
+ *     CMV% =  CMV / faturamento do período
+ *
+ * O raciocínio por trás dela: tudo que entrou no período, mais o que já estava
+ * lá, e que NÃO está mais lá no fim, foi consumido. Não interessa por onde saiu —
+ * virou prato, estragou, sumiu ou foi cortesia: saiu do estoque e não está mais
+ * disponível para vender. Por isso a fórmula é robusta e não depende de a equipe
+ * ter registrado cada saída corretamente. Ela mede o buraco, não o caminho.
+ *
+ * DUAS PROPRIEDADES QUE VALEM ENTENDER
+ *
+ * 1. PERDA ESTÁ DENTRO DO CMV, e tem que estar mesmo. Comida jogada fora custou
+ *    dinheiro e não gerou receita — é exatamente isso que faz o CMV% subir quando
+ *    a cozinha desperdiça. Mas um CMV de 34% não diz se ele é alto porque a
+ *    compra está cara ou porque está indo tudo para o lixo. Por isso este módulo
+ *    devolve a perda SEPARADA ao lado: o CMV continua inteiro (não se subtrai
+ *    nada dele), mas dá para ver quanto dele foi desperdício.
+ *
+ * 2. PORCIONAMENTO NÃO MEXE NO CMV, e isso é um bom sinal de que a fórmula está
+ *    certa. Porcionar transfere o valor inteiro da peça para as porções — o
+ *    estoque muda de forma, não de valor. Como a conta olha só o saldo de início
+ *    e de fim, a operação se anula sozinha. Se um dia o CMV pular num mês em que
+ *    só houve porcionamento, é sinal de erro no cálculo do valor, não no CMV.
+ *
+ * O QUE ESTA CONTA NÃO É
+ *
+ * Ela não é contabilidade fiscal. Não trata imposto recuperável, frete embutido
+ * nem devolução ao fornecedor com nota. É o CMV gerencial — o número que serve
+ * para decidir preço de prato e cobrar a cozinha, que é para o que ele é usado
+ * todo dia. A conversa com o contador continua sendo outra.
+ */
+
+const fuso = require("./fuso");
+const { dinheiro, num } = require("./util");
+
+/* ------------------------- Estoque numa data ------------------------- */
+
+/**
+ * O estoque de uma DATA PASSADA, reconstruído pelas etiquetas.
+ *
+ * Este é o pedaço que faz o resto funcionar. Sem ele, o estoque inicial de um
+ * período teria que ter sido anotado na época — e nunca foi. Como cada etiqueta
+ * guarda quando nasceu e quando saiu, o saldo de qualquer dia é reconstruível a
+ * qualquer momento, inclusive para trás:
+ *
+ *     entrou até a data     E     (não saiu, ou saiu depois da data)
+ *
+ * O corte é no INSTANTE, não no dia: `ate` é uma data-hora. Para "estoque no fim
+ * do dia 31", passa-se 31 às 23:59:59. Isso importa porque uma etiqueta criada e
+ * baixada no mesmo dia tem que contar no estoque de nenhum dos dois cortes — e
+ * contaria em ambos se a comparação fosse só pela data.
+ */
+function estoqueNaData(etiquetas = [], produtos = [], ate) {
+  const limite = new Date(ate).getTime();
+  const porId = new Map(produtos.map((p) => [p.id, p]));
+
+  let valor = 0;
+  let quantidade = 0;
+  let semData = 0;
+  const porProduto = new Map();
+
+  for (const etiqueta of etiquetas) {
+    const nasceu = nascimentoDe(etiqueta);
+
+    /**
+     * Etiqueta sem data de nascimento reconhecível conta em TODAS as datas.
+     *
+     * Parece estranho, e é a única escolha que não mente. Ela existiu em algum
+     * momento; sem saber quando, qualquer corte que a inclua de um lado e exclua
+     * do outro inventa um movimento que não houve. Contando nos dois extremos,
+     * ela entra igual no estoque inicial e no final e se anula no CMV — que é
+     * exatamente o efeito correto de uma informação que não temos.
+     *
+     * O contador vai junto na resposta para a tela poder avisar, em vez de o
+     * problema virar um número levemente errado que ninguém questiona.
+     */
+    if (nasceu === null) semData += 1;
+    else if (nasceu > limite) continue;
+
+    const saiu = etiqueta.baixaEm ? new Date(etiqueta.baixaEm).getTime() : null;
+    if (saiu !== null && Number.isFinite(saiu) && saiu <= limite) continue;
+
+    const produto = porId.get(etiqueta.productId);
+    const v = valorDaEtiqueta(etiqueta, produto);
+    const q = num(etiqueta.pesoQuantidade);
+
+    valor += v;
+    quantidade += q;
+
+    const atual = porProduto.get(etiqueta.productId) || {
+      productId: etiqueta.productId,
+      productNome: etiqueta.productNome || (produto ? produto.nome : "—"),
+      unidade: etiqueta.unidade || (produto ? produto.unidade : ""),
+      quantidade: 0,
+      valor: 0,
+      etiquetas: 0,
+    };
+    atual.quantidade += q;
+    atual.valor += v;
+    atual.etiquetas += 1;
+    porProduto.set(etiqueta.productId, atual);
+  }
+
+  return {
+    quando: new Date(limite).toISOString(),
+    valor: dinheiro(valor),
+    quantidade: num(quantidade),
+    semData,
+    etiquetas: [...porProduto.values()].reduce((s, p) => s + p.etiquetas, 0),
+    porProduto: [...porProduto.values()]
+      .map((p) => ({ ...p, valor: dinheiro(p.valor), quantidade: num(p.quantidade) }))
+      .sort((a, b) => b.valor - a.valor),
+  };
+}
+
+/**
+ * QUANDO A ETIQUETA NASCEU — e por que isso precisa de uma função.
+ *
+ * O sistema tem duas gerações de nome para o mesmo conceito: a etiqueta e o
+ * recebimento gravam `createdAt`, enquanto movimentação e produto gravam
+ * `criadoEm`. Nenhum dos dois está errado, mas quem escreve um relatório novo
+ * naturalmente usa o nome em português — e foi o que aconteceu aqui.
+ *
+ * O estrago foi silencioso e caro: sem `criadoEm`, toda etiqueta caía em
+ * "nasceu na origem dos tempos" e entrava no estoque inicial de qualquer
+ * período. O CMV do primeiro teste veio 960 em vez de 360, com todos os números
+ * intermediários parecendo plausíveis. Por isso esta função existe e por isso
+ * ela devolve `null` em vez de zero quando não acha data nenhuma: `null` obriga
+ * quem chama a decidir o que fazer; zero decide sozinho, e decide errado.
+ */
+function nascimentoDe(etiqueta) {
+  for (const campo of [etiqueta.createdAt, etiqueta.criadoEm, etiqueta.dataManipulacao]) {
+    if (!campo) continue;
+    const t = new Date(campo).getTime();
+    if (Number.isFinite(t)) return t;
+  }
+  return null;
+}
+
+/**
+ * O valor de uma etiqueta. Mesma regra de src/estoque-etiquetas.js: prefere o
+ * valor gravado no nascimento, porque o custo médio do produto muda com o tempo e
+ * uma peça comprada cara não deve herdar o custo diluído das compras seguintes.
+ */
+function valorDaEtiqueta(etiqueta, produto) {
+  const gravado = num(etiqueta.valorEtiqueta);
+  if (gravado > 0) return gravado;
+  const peso = num(etiqueta.pesoQuantidade);
+  const unitario =
+    num(etiqueta.custoUnitario) > 0 ? num(etiqueta.custoUnitario) : num(produto && produto.custoMedio);
+  return peso * unitario;
+}
+
+/* --------------------------- O que é o quê --------------------------- */
+
+/**
+ * Como cada movimentação entra na conta.
+ *
+ * COMPRA é só o que veio de recebimento. Um ajuste de contagem para cima NÃO é
+ * compra: nada entrou pela porta, só se descobriu que já estava lá. Contar como
+ * compra inflaria o CMV de um mês e deflacionaria o do seguinte, sem nenhum fato
+ * do mundo por trás.
+ */
+const ENTRADA_DE_COMPRA = new Set(["recebimento"]);
+
+/**
+ * O que é DESPERDÍCIO de verdade, entre as saídas.
+ *
+ * Consumo e porcionamento não entram: são o uso normal da mercadoria. Some o que
+ * foi jogado fora, venceu ou sumiu — e sumiço entra porque, do ponto de vista do
+ * dinheiro, produto que ninguém sabe onde está teve o mesmo destino do que foi
+ * para o lixo.
+ */
+const MOTIVOS_DE_PERDA = new Set(["estragou", "venceu", "quebra", "sobra-producao"]);
+
+function ehCompra(mov) {
+  return mov.tipo === "entrada" && ENTRADA_DE_COMPRA.has(mov.origemTipo);
+}
+
+/** Devolução e estorno voltam com sinal negativo e por isso se anulam sozinhos. */
+function valorAbsoluto(mov) {
+  return Math.abs(num(mov.valor));
+}
+
+/* ------------------------------ O período ------------------------------ */
+
+function dentroDoPeriodo(quando, de, ate) {
+  const t = new Date(quando).getTime();
+  return Number.isFinite(t) && t >= new Date(de).getTime() && t <= new Date(ate).getTime();
+}
+
+/**
+ * O CMV do período.
+ *
+ * `faturamento` pode vir nulo: nesse caso o CMV em reais sai igual e o percentual
+ * vem `null`, em vez de zero. Zero seria uma mentira confortável — pareceria um
+ * CMV excelente justamente quando falta a informação para calculá-lo.
+ */
+function calcular({ etiquetas = [], produtos = [], movimentacoes = [], de, ate, faturamento = null }) {
+  const inicial = estoqueNaData(etiquetas, produtos, anterior(de));
+  const final = estoqueNaData(etiquetas, produtos, ate);
+
+  const doPeriodo = movimentacoes.filter((m) => dentroDoPeriodo(m.criadoEm, de, ate));
+
+  let compras = 0;
+  let perda = 0;
+  const perdaPorMotivo = new Map();
+
+  for (const mov of doPeriodo) {
+    if (ehCompra(mov)) {
+      // Devolução vem como valor negativo e abate sozinha, que é o correto
+      compras += num(mov.valor);
+      continue;
+    }
+    if (mov.tipo === "saida" && ehPerda(mov)) {
+      const v = valorAbsoluto(mov);
+      perda += v;
+      const chave = rotuloDaPerda(mov);
+      perdaPorMotivo.set(chave, dinheiro((perdaPorMotivo.get(chave) || 0) + v));
+    }
+  }
+
+  const cmv = dinheiro(inicial.valor + compras - final.valor);
+  const receita = num(faturamento);
+
+  return {
+    periodo: { de, ate },
+    estoqueInicial: inicial.valor,
+    compras: dinheiro(compras),
+    estoqueFinal: final.valor,
+    cmv,
+    faturamento: faturamento === null ? null : dinheiro(receita),
+    /** Em percentual, com uma casa: 34,7 % lê melhor que 0,3472. */
+    cmvPorcento: receita > 0 ? Math.round((cmv / receita) * 1000) / 10 : null,
+    /**
+     * A perda vai AO LADO do CMV, nunca subtraída dele. Ela já está lá dentro —
+     * mostrar separado responde "o CMV está alto por causa do quê?", que é a
+     * pergunta seguinte e a única que leva a alguma ação.
+     */
+    perda: dinheiro(perda),
+    perdaPorcentoDoCmv: cmv > 0 ? Math.round((perda / cmv) * 1000) / 10 : null,
+    perdaPorcentoDoFaturamento: receita > 0 ? Math.round((perda / receita) * 1000) / 10 : null,
+    perdaPorMotivo: [...perdaPorMotivo.entries()]
+      .map(([motivo, valor]) => ({ motivo, valor }))
+      .sort((a, b) => b.valor - a.valor),
+    detalhe: { inicial, final },
+  };
+}
+
+function ehPerda(mov) {
+  if (mov.origemTipo === "perda") return true;
+  const texto = String(mov.motivo || "").toLowerCase();
+  for (const m of MOTIVOS_DE_PERDA) {
+    if (texto.includes(m.replace("-", " ")) || texto.includes(m)) return true;
+  }
+  /** O que só apareceu na contagem: ninguém deu baixa, e o produto não está lá. */
+  return mov.origemTipo === "contagem";
+}
+
+function rotuloDaPerda(mov) {
+  if (mov.origemTipo === "contagem") return "Não encontrado na contagem";
+  if (mov.origemTipo === "perda") return "Perda lançada";
+  return mov.motivo || "Perda";
+}
+
+/** Um milissegundo antes do início: o estoque inicial é o saldo de véspera. */
+function anterior(de) {
+  return new Date(new Date(de).getTime() - 1).toISOString();
+}
+
+/* ---------------------------- Semana a semana ---------------------------- */
+
+/**
+ * A MESMA conta, semana a semana. É a unidade que a operação usa.
+ *
+ * O CMV mensal fecha sempre atrasado: quando o número sai, o mês acabou faz dias
+ * e não há mais o que fazer a respeito. Com a contagem semanal, o CMV chega três
+ * dias depois de a semana fechar — a tempo de mudar compra, porção ou processo
+ * ainda dentro do mês.
+ *
+ * `conferida` diz se aquela semana teve contagem de estoque. O CMV não DEPENDE
+ * da contagem (o estoque das pontas é reconstruído pelas etiquetas), mas semana
+ * conferida é semana em que o etiquetado foi comparado com a prateleira — e isso
+ * muda o quanto se pode confiar no número.
+ */
+function porSemana({
+  etiquetas = [],
+  produtos = [],
+  movimentacoes = [],
+  faturamentos = [],
+  contagens = [],
+  semanas = [],
+}) {
+  const receitaDe = new Map(faturamentos.filter((f) => f.semana).map((f) => [f.semana, num(f.valor)]));
+  const diasComContagem = new Set(
+    contagens.map((c) => fuso.dia(c.createdAt || c.criadoEm || c.data))
+  );
+
+  return semanas.map((semana) => {
+    /**
+     * As pontas da semana são a meia-noite DA CASA. Com o corte em UTC, a
+     * terça-feira do fechamento acabava às 21h — e tudo que a cozinha fez depois
+     * disso, no dia mais importante do ciclo, era contado na semana seguinte.
+     */
+    const de = fuso.inicioDoDia(semana.de);
+    const ate = fuso.fimDoDia(semana.ate);
+    const r = calcular({
+      etiquetas,
+      produtos,
+      movimentacoes,
+      de,
+      ate,
+      faturamento: receitaDe.has(semana.id) ? receitaDe.get(semana.id) : null,
+    });
+
+    return {
+      semana: semana.id,
+      rotulo: semana.rotulo,
+      de: semana.de,
+      ate: semana.ate,
+      mes: semana.mes,
+      estoqueInicial: r.estoqueInicial,
+      compras: r.compras,
+      estoqueFinal: r.estoqueFinal,
+      cmv: r.cmv,
+      faturamento: r.faturamento,
+      cmvPorcento: r.cmvPorcento,
+      perda: r.perda,
+      conferida: [...diasComContagem].some((d) => d >= semana.de && d <= semana.ate),
+    };
+  });
+}
+
+/**
+ * O mês é a SOMA das semanas que terminam nele — não um lançamento próprio.
+ *
+ * É o que garante um lugar só para digitar. Quando o mês tinha lançamento
+ * próprio E as semanas também, mais cedo ou mais tarde os dois divergiam e não
+ * havia como saber qual estava certo.
+ *
+ * Semana que atravessa a virada do mês cai inteira no mês em que fecha (ver
+ * src/semana.js), então a soma dos meses dá o ano exato — nenhum pedaço de
+ * semana fica de fora nem é contado duas vezes.
+ */
+function mesesDasSemanas(linhasSemanais) {
+  const mapa = new Map();
+  for (const s of linhasSemanais) {
+    const atual = mapa.get(s.mes) || {
+      mes: s.mes,
+      semanas: 0,
+      compras: 0,
+      cmv: 0,
+      perda: 0,
+      faturamento: null,
+      semanasSemFaturamento: 0,
+    };
+    atual.semanas += 1;
+    atual.compras = dinheiro(atual.compras + num(s.compras));
+    atual.cmv = dinheiro(atual.cmv + num(s.cmv));
+    atual.perda = dinheiro(atual.perda + num(s.perda));
+    if (s.faturamento === null) atual.semanasSemFaturamento += 1;
+    else atual.faturamento = dinheiro(num(atual.faturamento) + num(s.faturamento));
+    mapa.set(s.mes, atual);
+  }
+
+  return [...mapa.values()]
+    .map((m) => ({
+      ...m,
+      /**
+       * Mês com semana faltando faturamento NÃO ganha percentual.
+       *
+       * O CMV do mês estaria completo, mas a receita não — e dividir um pelo
+       * outro daria um CMV% inflado com cara de exato. Melhor não responder do
+       * que responder um número que leva a decisão errada.
+       */
+      cmvPorcento:
+        m.semanasSemFaturamento === 0 && num(m.faturamento) > 0
+          ? Math.round((m.cmv / num(m.faturamento)) * 1000) / 10
+          : null,
+    }))
+    .sort((a, b) => a.mes.localeCompare(b.mes));
+}
+
+/* ------------------------------ Mês a mês ------------------------------ */
+
+/**
+ * A MESMA conta, repetida mês a mês. É o que transforma o CMV num sinal.
+ *
+ * Um CMV de 34% sozinho não diz nada — pode ser ótimo numa casa e péssimo em
+ * outra. O que decide alguma coisa é ele ter sido 31% e ter virado 34%: aí existe
+ * uma pergunta com resposta. Por isso o faturamento é guardado por mês em vez de
+ * digitado a cada consulta.
+ */
+function porMes({ etiquetas = [], produtos = [], movimentacoes = [], faturamentos = [], meses = [] }) {
+  const receitaDe = new Map(faturamentos.map((f) => [f.mes, num(f.valor)]));
+
+  return meses.map((mes) => {
+    const { de, ate } = limitesDoMes(mes);
+    const r = calcular({
+      etiquetas,
+      produtos,
+      movimentacoes,
+      de,
+      ate,
+      faturamento: receitaDe.has(mes) ? receitaDe.get(mes) : null,
+    });
+    return {
+      mes,
+      estoqueInicial: r.estoqueInicial,
+      compras: r.compras,
+      estoqueFinal: r.estoqueFinal,
+      cmv: r.cmv,
+      faturamento: r.faturamento,
+      cmvPorcento: r.cmvPorcento,
+      perda: r.perda,
+    };
+  });
+}
+
+/** "2026-08" vira o primeiro instante do dia 1 e o último do último dia. */
+function limitesDoMes(mes) {
+  const [ano, m] = String(mes).split("-").map(Number);
+  const ultimoDia = new Date(Date.UTC(ano, m, 0)).getUTCDate();
+  const de = fuso.inicioDoDia(`${mes}-01`);
+  const ate = fuso.fimDoDia(`${mes}-${String(ultimoDia).padStart(2, "0")}`);
+  return { de, ate };
+}
+
+/** Os meses entre duas datas, do mais antigo ao mais novo. */
+function mesesEntre(de, ate) {
+  const inicio = new Date(de);
+  const fim = new Date(ate);
+  const saida = [];
+  let ano = inicio.getUTCFullYear();
+  let mes = inicio.getUTCMonth();
+  for (;;) {
+    const rotulo = `${ano}-${String(mes + 1).padStart(2, "0")}`;
+    saida.push(rotulo);
+    if (ano > fim.getUTCFullYear() || (ano === fim.getUTCFullYear() && mes >= fim.getUTCMonth())) break;
+    mes += 1;
+    if (mes > 11) {
+      mes = 0;
+      ano += 1;
+    }
+    if (saida.length > 240) break; // 20 anos: trava contra data absurda
+  }
+  return saida;
+}
+
+module.exports = {
+  calcular,
+  porSemana,
+  mesesDasSemanas,
+  porMes,
+  estoqueNaData,
+  limitesDoMes,
+  mesesEntre,
+  ehCompra,
+  ehPerda,
+  MOTIVOS_DE_PERDA,
+};

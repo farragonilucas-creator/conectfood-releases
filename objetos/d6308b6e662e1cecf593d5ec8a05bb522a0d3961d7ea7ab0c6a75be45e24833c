@@ -1,0 +1,177 @@
+<#
+================================================================
+  CONECTFOOD - atualizacao LEVE (so os arquivos que mudaram)
+================================================================
+  Chamado pelo Agendador de Tarefas, como SYSTEM, a partir de
+  src/nucleo/instalador.js (instalarLeve). O servidor ja baixou e conferiu
+  o SHA-256 de cada arquivo novo numa pasta de preparo e escreveu um plano:
+
+     { versao, app, arquivos, copiar: [...], apagar: [...] }
+
+  Este script:
+    1. para o servico;
+    2. guarda uma copia de tudo que vai trocar ou apagar;
+    3. troca e apaga;
+    4. sobe o servico e confere se o sistema RESPONDE (/health);
+    5. se nao respondeu em 90 s, DESFAZ: devolve as copias, apaga o que
+       entrou de novo e sobe o servico com a versao anterior.
+
+  Nao usa o Windows Installer: e isso que o torna rapido, e e isso que o
+  livra dos erros 1603/1619 que travavam as atualizacoes pelo .msi.
+
+  ESTE ARQUIVO E ASCII PURO (o PowerShell 5.1 le .ps1 sem BOM como
+  Windows-1252).
+#>
+
+param(
+  [Parameter(Mandatory = $true)] [string] $Plano,
+  [int] $Porta = 3000
+)
+
+$ErrorActionPreference = "Continue"
+
+$Dados    = "C:\ProgramData\ConectFOOD"
+$Registro = Join-Path $Dados "registro"
+$Log      = Join-Path $Registro "atualizacao.log"
+$Servico  = "ConectFOOD"
+
+function Anotar([string] $texto) {
+  $linha = "{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $texto
+  Write-Host $linha
+  try {
+    if (-not (Test-Path $Registro)) { New-Item -ItemType Directory -Path $Registro -Force | Out-Null }
+    Add-Content -Path $Log -Value $linha -Encoding UTF8
+  } catch { }
+}
+
+function RemoverTarefa {
+  try { schtasks.exe /delete /tn "ConectFOOD-Atualizar" /f | Out-Null; Anotar "Tarefa de atualizacao removida." } catch { }
+}
+
+function SistemaResponde([int] $segundos) {
+  for ($i = 0; $i -lt $segundos; $i += 3) {
+    try {
+      $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Porta/health" -UseBasicParsing -TimeoutSec 3
+      if ($r.StatusCode -eq 200) { return $true }
+    } catch { }
+    Start-Sleep -Seconds 3
+  }
+  return $false
+}
+
+function PararServico {
+  try { Stop-Service -Name $Servico -Force -ErrorAction Stop } catch { Anotar "Aviso ao parar o servico: $($_.Exception.Message)" }
+  $s = Get-Service -Name $Servico -ErrorAction SilentlyContinue
+  for ($i = 0; $i -lt 20 -and $s -and $s.Status -ne "Stopped"; $i++) { Start-Sleep -Seconds 1; $s.Refresh() }
+}
+
+function SubirServico {
+  try { Start-Service -Name $Servico -ErrorAction Stop } catch { Anotar "Aviso ao subir o servico: $($_.Exception.Message)" }
+}
+
+Anotar "================================================"
+Anotar "Atualizacao LEVE pedida. Plano: $Plano"
+
+if (-not (Test-Path $Plano)) { Anotar "ERRO: o plano nao existe. Nada foi feito."; RemoverTarefa; exit 1 }
+try { $p = Get-Content $Plano -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Anotar "ERRO: plano ilegivel. Nada foi feito."; RemoverTarefa; exit 1 }
+
+$App     = [string] $p.app
+$Origem  = [string] $p.arquivos
+$Preparo = Split-Path -Parent $Plano
+$Copia   = Join-Path $Preparo "anterior"
+$copiar  = @($p.copiar | Where-Object { $_ })
+$apagar  = @($p.apagar | Where-Object { $_ })
+
+if (-not (Test-Path (Join-Path $App "server.js"))) { Anotar "ERRO: app nao encontrado em $App. Nada foi feito."; RemoverTarefa; exit 1 }
+
+<#
+  O CAMINHO E CONFERIDO DE NOVO AQUI. O servidor ja recusou caminhos fora de
+  src/, public/ e dos arquivos da raiz (src/nucleo/leve.js, caminhoSeguro).
+  Repetir custa uma linha e protege contra um plano escrito a mao.
+#>
+function Seguro([string] $rel) {
+  if ($rel -match '\.\.' -or $rel -match '\\' -or $rel -match ':' -or $rel.StartsWith('/')) { return $false }
+  return ($rel -match '^(src|public)/' -or $rel -in @('server.js','index.js','package.json','package-lock.json','atualizar.ps1','atualizar-leve.ps1'))
+}
+foreach ($rel in ($copiar + $apagar)) {
+  if (-not (Seguro $rel)) { Anotar "ERRO: caminho recusado no plano: $rel. Nada foi feito."; RemoverTarefa; exit 1 }
+}
+
+Anotar "Versao $($p.versao): $($copiar.Count) arquivo(s) para trocar, $($apagar.Count) para apagar."
+
+# A tela de quem clicou ainda esta recebendo a resposta; ver atualizar.ps1.
+Start-Sleep -Seconds 3
+
+PararServico
+Anotar "Servico parado."
+
+$novos = New-Object System.Collections.Generic.List[string]
+$guardados = New-Object System.Collections.Generic.List[string]
+$falhou = $false
+
+try {
+  if (Test-Path $Copia) { Remove-Item $Copia -Recurse -Force }
+  New-Item -ItemType Directory -Path $Copia -Force | Out-Null
+
+  foreach ($rel in $copiar) {
+    $win  = $rel -replace '/', '\'
+    $dest = Join-Path $App $win
+    $src  = Join-Path $Origem $win
+    if (-not (Test-Path $src)) { throw "falta no preparo: $rel" }
+    if (Test-Path $dest) {
+      $bk = Join-Path $Copia $win
+      New-Item -ItemType Directory -Path (Split-Path -Parent $bk) -Force | Out-Null
+      Copy-Item $dest $bk -Force -ErrorAction Stop
+      $guardados.Add($rel)
+    } else {
+      $novos.Add($rel)
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+    Copy-Item $src $dest -Force -ErrorAction Stop
+  }
+
+  foreach ($rel in $apagar) {
+    $win  = $rel -replace '/', '\'
+    $dest = Join-Path $App $win
+    if (Test-Path $dest) {
+      $bk = Join-Path $Copia $win
+      New-Item -ItemType Directory -Path (Split-Path -Parent $bk) -Force | Out-Null
+      Copy-Item $dest $bk -Force -ErrorAction Stop
+      $guardados.Add($rel)
+      Remove-Item $dest -Force -ErrorAction Stop
+    }
+  }
+  Anotar "Arquivos trocados."
+} catch {
+  Anotar "ERRO ao trocar arquivos: $($_.Exception.Message)"
+  $falhou = $true
+}
+
+if (-not $falhou) {
+  SubirServico
+  if (SistemaResponde 90) {
+    Anotar "Sistema respondendo na versao $($p.versao). Instalado."
+    try { Remove-Item $Preparo -Recurse -Force -ErrorAction Stop } catch { }
+    RemoverTarefa
+    Anotar "Fim."
+    exit 0
+  }
+  Anotar "ERRO: o sistema nao respondeu em 90 s depois da troca."
+  PararServico
+}
+
+<# ----------------------------- DESFAZER ----------------------------- #>
+Anotar "Desfazendo: devolvendo a versao anterior."
+foreach ($rel in $guardados) {
+  $win = $rel -replace '/', '\'
+  try { Copy-Item (Join-Path $Copia $win) (Join-Path $App $win) -Force -ErrorAction Stop } catch { Anotar "ERRO ao devolver ${rel}: $($_.Exception.Message)" }
+}
+foreach ($rel in $novos) {
+  $win = $rel -replace '/', '\'
+  try { Remove-Item (Join-Path $App $win) -Force -ErrorAction SilentlyContinue } catch { }
+}
+SubirServico
+if (SistemaResponde 60) { Anotar "Versao anterior de volta e respondendo." } else { Anotar "ERRO: nem a versao anterior respondeu. Instale o ultimo .msi da pasta instalador-msi\saida." }
+RemoverTarefa
+Anotar "Fim."
+exit 1

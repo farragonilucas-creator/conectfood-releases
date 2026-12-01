@@ -1,0 +1,998 @@
+/* estilo.css — Spec.go (fichas técnicas do ConectFOOD).
+ *
+ * Nenhuma cor escrita direto aqui: tudo vem de ../tema.css (mudar a marca
+ * é mexer num arquivo só). A estrutura (topo com abas, grade de cartões,
+ * ficha em página própria, impressão em 2 colunas) é a trazida do Rito —
+ * ver o comentário no topo de index.html para o que foi e o que não foi
+ * trazido.
+ */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--fonte-texto);
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--fonte-display);
+  font-weight: 600;
+  margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+/*
+ * Fundo escuro por padrão para QUALQUER input/select/textarea da página —
+ * sem isso, um campo que não está dentro de `.campos`/`.linha-ingrediente`/
+ * etc. (como o textarea de Observações, ou o de cada passo do modo de
+ * preparo) cai no branco padrão do navegador, que destoa muito do tema
+ * escuro do resto do ConectFOOD. As regras mais específicas abaixo (ex:
+ * `.campos input`) só ajustam espaçamento/tamanho, nunca cor — a cor é
+ * sempre esta.
+ */
+input:not([type="checkbox"]):not([type="file"]):not([type="hidden"]),
+select,
+textarea {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  padding: 8px 10px;
+  font-size: 0.9rem;
+}
+
+/* ---------- Topo ---------- */
+
+.topo {
+  position: sticky;
+  top: 0;
+  z-index: 15;
+  background: var(--escuro);
+  border-bottom: 1px solid var(--line);
+}
+
+.topo-linha1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 20px 12px;
+}
+
+.marca-bloco {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  white-space: nowrap;
+}
+
+.marca {
+  font-family: var(--fonte-display);
+  font-weight: 700;
+  font-size: 1.2rem;
+  color: var(--branco);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.marca-acento {
+  color: var(--verde);
+}
+
+.marca-sub {
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted2);
+}
+
+.topo-acoes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+
+.topo-usuario {
+  color: var(--ink-suave);
+  font-weight: 600;
+  padding: 0 6px;
+}
+
+.topo-acoes button {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  color: var(--ink-suave);
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 7px 14px;
+}
+
+.topo-acoes button:hover {
+  background: var(--surface);
+  border-color: var(--verde);
+}
+
+/*
+ * As abas são PÍLULAS preenchidas quando ativas (mesmo desenho dos chips de
+ * cardápio logo abaixo, ver .filtro-cardapio) — não uma linha sublinhada.
+ * Foi essa a diferença principal apontada contra o Rito: ali a navegação
+ * também é um bloco de botões com peso, não um texto fino por cima de uma
+ * borda. A cor continua a do ConectFOOD (verde/grafite), só o DESENHO é
+ * emprestado.
+ */
+.abas {
+  display: flex;
+  gap: 6px;
+  padding: 0 20px 14px;
+  overflow-x: auto;
+}
+
+.aba {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  color: var(--ink-suave);
+  font-size: 0.86rem;
+  font-weight: 600;
+  padding: 8px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.aba:hover {
+  border-color: var(--verde);
+  color: var(--ink);
+}
+
+.aba.ativa {
+  background: var(--verde-fundo);
+  color: var(--verde);
+  border-color: var(--verde);
+}
+
+/* ---------- Conteúdo ---------- */
+
+.conteudo {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 20px 20px 48px;
+}
+
+.view {
+  display: none;
+}
+
+.view.ativa {
+  display: block;
+}
+
+.botao {
+  font-family: var(--fonte-texto);
+  font-weight: 600;
+  border-radius: var(--raio);
+  border: 1px solid var(--line);
+  background: var(--surface-alta);
+  color: var(--ink);
+  padding: 9px 16px;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.botao:hover {
+  background: var(--surface);
+}
+
+.botao:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.botao-primario {
+  background: var(--verde);
+  color: var(--petroleo);
+  border-color: var(--verde);
+}
+
+.botao-primario:hover {
+  background: #00e0ac;
+}
+
+.botao-perigo {
+  color: var(--vencido-texto);
+}
+
+.botao-pequeno {
+  padding: 5px 10px;
+  font-size: 0.8rem;
+}
+
+.botao-icone {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.aviso {
+  border-radius: var(--raio);
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 0.9rem;
+  background: var(--vencendo-fundo);
+  color: var(--vencendo);
+  border: 1px solid var(--vencendo);
+}
+
+/* ---------- Fichas: barra de filtros ---------- */
+
+.barra-fichas {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.barra-fichas h1 {
+  font-size: 1.3rem;
+}
+
+.contagem-fichas {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.barra-acoes {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filtro-cardapio {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.filtro-cardapio button {
+  border: 1px solid var(--line);
+  background: var(--surface-alta);
+  color: var(--ink-suave);
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.filtro-cardapio button.ativo {
+  background: var(--verde-fundo);
+  color: var(--verde);
+  border-color: var(--verde);
+}
+
+.filtro-linha {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.filtro-linha input,
+.filtro-linha select {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  padding: 8px 10px;
+  font-size: 0.86rem;
+  color: var(--ink);
+}
+
+.filtro-linha input[type="search"] {
+  flex: 1;
+  min-width: 180px;
+}
+
+/* ---------- Barra de seleção múltipla ---------- */
+
+.barra-selecao {
+  display: none;
+  align-items: center;
+  gap: 12px;
+  background: var(--surface-alta);
+  border: 1px solid var(--verde);
+  border-radius: var(--raio);
+  padding: 8px 14px;
+  margin-bottom: 14px;
+  font-size: 0.86rem;
+}
+
+.barra-selecao.mostrar {
+  display: flex;
+}
+
+.barra-selecao .espaco {
+  flex: 1;
+}
+
+.dica-arraste {
+  font-size: 0.8rem;
+  color: var(--muted2);
+  background: var(--surface);
+  border: 1px solid var(--line-suave);
+  border-radius: var(--raio);
+  padding: 8px 12px;
+  margin: 0 0 14px;
+}
+
+/* ---------- Grade de fichas ---------- */
+
+.grade-fichas {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.vazio {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: var(--muted);
+  padding: 48px 0;
+  font-size: 0.95rem;
+}
+
+.cartao {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--line-suave);
+  border-left: 3px solid var(--line);
+  border-radius: var(--raio-grande);
+  box-shadow: var(--sombra-cartao);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+}
+
+/*
+ * O friso lateral repete a cor da etapa (mesma paleta de
+ * .badge-etapa-*, ver mais abaixo) — dá pra notar de relance, na grade
+ * inteira, o que está em pré-preparo/preparo/pronto sem ler o badge.
+ */
+.cartao[data-etapa="Pré-preparo"] {
+  border-left-color: var(--muted2);
+}
+
+.cartao[data-etapa="Preparo/Cocção"] {
+  border-left-color: var(--vencendo);
+}
+
+.cartao[data-etapa="Montagem e Finalização"] {
+  border-left-color: var(--verde);
+}
+
+.cartao:hover {
+  border-top-color: var(--verde);
+  border-right-color: var(--verde);
+  border-bottom-color: var(--verde);
+}
+
+.cartao.selecionado {
+  border-top-color: var(--verde);
+  border-right-color: var(--verde);
+  border-bottom-color: var(--verde);
+  box-shadow: 0 0 0 1px var(--verde);
+}
+
+.cartao-topo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cartao-check {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.cartao-arrastar {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 1rem;
+  margin-left: auto;
+}
+
+.cartao.arrastando {
+  opacity: 0.4;
+}
+
+.cartao.sobre-arraste {
+  outline: 2px dashed var(--verde);
+}
+
+.cartao-foto {
+  width: 100%;
+  height: 120px;
+  border-radius: var(--raio);
+  object-fit: cover;
+  background: var(--surface-alta);
+}
+
+.cartao-foto-vazia {
+  width: 100%;
+  height: 120px;
+  border-radius: var(--raio);
+  background: var(--surface-alta);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.cartao-nome {
+  font-family: var(--fonte-display);
+  font-weight: 600;
+  font-size: 1.02rem;
+}
+
+.cartao-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.badge {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface-alta);
+  color: var(--ink-suave);
+  white-space: nowrap;
+}
+
+.badge-etapa-pre {
+  background: var(--surface-alta);
+  color: var(--muted2);
+}
+
+.badge-etapa-preparo {
+  background: var(--vencendo-fundo);
+  color: var(--vencendo);
+}
+
+.badge-etapa-final {
+  background: var(--verde-fundo);
+  color: var(--verde);
+}
+
+.badge-base {
+  background: var(--verde-fundo);
+  color: var(--verde);
+}
+
+.badge-tipo {
+  background: var(--surface-alta);
+  color: var(--ink-suave);
+  border: 1px solid var(--line);
+}
+
+/* Ficha vinculada a um produto do Tag.go — pode virar etiqueta/estoque. */
+.badge-insumo {
+  background: var(--surface-alta);
+  color: var(--muted2);
+  border: 1px solid var(--muted2);
+}
+
+/* O produto vinculado foi desativado no Tag.go depois do vínculo — a ficha
+   continua existindo, mas o insumo por trás dela sumiu do catálogo. */
+.badge-insumo-alerta {
+  background: var(--atencao-bg);
+  color: var(--atencao-c);
+}
+
+.cartao-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.82rem;
+  color: var(--ink-suave);
+}
+
+.cartao-custo.ok strong {
+  color: var(--verde);
+}
+
+.cartao-custo.pendente strong {
+  color: var(--vencendo);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.cartao-preco {
+  font-size: 0.78rem;
+  color: var(--muted2);
+}
+
+.cartao-rodape {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.cartao-acoes {
+  display: flex;
+  gap: 6px;
+  margin-top: auto;
+}
+
+/* ---------- Formulário de ficha (página própria, não painel) ---------- */
+
+.form-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+  gap: 10px;
+}
+
+.form-corpo {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.bloco {
+  background: var(--surface);
+  border: 1px solid var(--line-suave);
+  border-radius: var(--raio-grande);
+  padding: 16px;
+}
+
+.bloco h3 {
+  font-size: 0.95rem;
+  margin-bottom: 12px;
+}
+
+.campos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+}
+
+.campos label,
+.campo-solo {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--muted2);
+}
+
+.campos input,
+.campos select,
+.campos textarea,
+.campo-solo input,
+.campo-solo select,
+.campo-solo textarea {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  padding: 8px 10px;
+  font-size: 0.9rem;
+  font-family: inherit;
+  resize: vertical;
+}
+
+.campo-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--ink-suave);
+}
+
+.campo-check input {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---------- Fotos ---------- */
+
+.fotos {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.foto-caixa {
+  width: 150px;
+  height: 110px;
+  border: 1px dashed var(--line);
+  border-radius: var(--raio);
+  background: var(--surface-alta);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--muted);
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+}
+
+.foto-caixa img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.foto-caixa .remover-foto {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  border: none;
+  border-radius: 999px;
+  width: 22px;
+  height: 22px;
+  cursor: pointer;
+}
+
+/* ---------- Ingredientes ---------- */
+
+.linha-ingrediente {
+  display: grid;
+  grid-template-columns: 1.6fr 0.8fr 0.8fr 1fr auto;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.linha-ingrediente select,
+.linha-ingrediente input {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  padding: 6px 8px;
+  font-size: 0.84rem;
+  width: 100%;
+}
+
+.linha-ingrediente button {
+  background: none;
+  border: none;
+  color: var(--vencido-texto);
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.dica-custo-medio {
+  grid-column: 1 / -1;
+  font-size: 0.72rem;
+  color: var(--muted);
+  margin-top: -4px;
+}
+
+.nota-limitacao {
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-top: 8px;
+}
+
+/* ---------- Passo a passo ---------- */
+
+.linha-passo {
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  gap: 8px;
+  align-items: start;
+  margin-bottom: 8px;
+}
+
+.passo-numero {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--verde-fundo);
+  color: var(--verde);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 0.82rem;
+  margin-top: 2px;
+}
+
+.linha-passo textarea {
+  min-height: 46px;
+}
+
+.passo-acoes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.passo-acoes button {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  color: var(--muted2);
+  cursor: pointer;
+  font-size: 0.74rem;
+  width: 24px;
+  height: 24px;
+}
+
+/* ---------- Precificação (dentro do formulário) ---------- */
+
+.resumo-custo {
+  border-radius: var(--raio);
+  padding: 10px 12px;
+  font-size: 0.85rem;
+  margin-bottom: 12px;
+}
+
+.resumo-custo.completo {
+  background: var(--verde-fundo);
+  color: var(--verde);
+}
+
+.resumo-custo.incompleto {
+  background: var(--vencendo-fundo);
+  color: var(--vencendo);
+}
+
+.precificacao-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.precificacao-grid input {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  padding: 8px 10px;
+  font-size: 0.9rem;
+  width: 100%;
+}
+
+.precificacao-grid output,
+.precificacao-grid .valor-calculado {
+  display: block;
+  background: var(--surface);
+  border: 1px solid var(--line-suave);
+  border-radius: var(--raio);
+  padding: 8px 10px;
+  font-size: 0.9rem;
+  color: var(--ink-suave);
+}
+
+.form-rodape {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.erro-form {
+  color: var(--vencido-texto);
+  font-size: 0.85rem;
+}
+
+.historico {
+  margin-top: 4px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.historico ul {
+  margin: 4px 0 0 16px;
+  padding: 0;
+}
+
+/* ---------- Precificação (view de config) ---------- */
+
+.config-markup {
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--line-suave);
+  border-radius: var(--raio-grande);
+  padding: 20px;
+}
+
+.config-markup label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: var(--muted2);
+  margin-bottom: 14px;
+}
+
+.config-markup input {
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  border-radius: var(--raio);
+  padding: 9px 10px;
+  font-size: 0.95rem;
+}
+
+/* ---------- Toast ---------- */
+
+#toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translate(-50%, 20px);
+  background: var(--surface-alta);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  padding: 10px 18px;
+  border-radius: var(--raio);
+  font-size: 0.88rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: all 0.15s ease;
+  z-index: 50;
+}
+
+#toast.on {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+#toast.on.error {
+  border-color: var(--vencido);
+  color: var(--vencido-texto);
+}
+
+/* ---------- Impressão ---------- */
+
+#areaImpressao {
+  display: none;
+}
+
+@media print {
+  .topo,
+  .conteudo,
+  #toast {
+    display: none !important;
+  }
+
+  #areaImpressao {
+    display: block;
+  }
+
+  body {
+    background: #fff;
+    color: #111;
+  }
+
+  .pf-pagina {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    page-break-after: always;
+  }
+
+  .pf-cartao {
+    display: grid;
+    grid-template-columns: 1fr 1.3fr;
+    gap: 16px;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    padding: 14px;
+  }
+
+  .pf-esquerda h1 {
+    font-size: 16px;
+    margin-bottom: 6px;
+  }
+
+  .pf-badges {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+
+  .pf-badge {
+    font-size: 9px;
+    border: 1px solid #999;
+    border-radius: 999px;
+    padding: 2px 6px;
+  }
+
+  .pf-linha {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    border-bottom: 1px dotted #ccc;
+    padding: 2px 0;
+  }
+
+  .pf-foto {
+    width: 100%;
+    max-height: 110px;
+    object-fit: cover;
+    margin-top: 8px;
+    border-radius: 6px;
+  }
+
+  .pf-titulo-secao {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin: 10px 0 4px;
+    border-bottom: 1px solid #333;
+  }
+
+  .pf-direita table {
+    width: 100%;
+    font-size: 11px;
+    border-collapse: collapse;
+  }
+
+  .pf-direita th,
+  .pf-direita td {
+    text-align: left;
+    padding: 2px 4px;
+    border-bottom: 1px solid #ddd;
+  }
+
+  .pf-direita ol {
+    font-size: 11px;
+    margin: 0 0 0 16px;
+    padding: 0;
+  }
+
+  .pf-obs {
+    font-size: 10px;
+    margin-top: 8px;
+    font-style: italic;
+  }
+}
+
+/* ---------- Responsivo ---------- */
+
+@media (max-width: 720px) {
+  .topo-linha1 {
+    flex-wrap: wrap;
+  }
+
+  .campos {
+    grid-template-columns: 1fr;
+  }
+
+  .linha-ingrediente {
+    grid-template-columns: 1fr;
+  }
+}

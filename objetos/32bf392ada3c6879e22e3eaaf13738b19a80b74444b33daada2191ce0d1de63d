@@ -1,0 +1,207 @@
+"use strict";
+
+/**
+ * A SEMANA DO Tag.go — que não é a semana do calendário.
+ *
+ * O CMV só significa alguma coisa quando o estoque das duas pontas do período é
+ * conhecido. Como a contagem aqui é SEMANAL e sempre no mesmo dia, a unidade
+ * natural de análise passou a ser a semana que termina no dia da contagem — e
+ * não o mês, que fecha sempre atrasado e no meio de um dia de serviço.
+ *
+ * O dia de fechamento é configurável (`config.diaDaContagem`) e o padrão é
+ * TERÇA. Com isso a semana do Tag.go vai de quarta a terça: a contagem de terça
+ * de manhã, com a cozinha parada, fecha a semana anterior inteira.
+ *
+ * A DECISÃO QUE IMPORTA: o dia é FIXO, não é "o dia em que a contagem foi
+ * feita". Amarrar o período à contagem real seria mais fiel ao estoque, mas
+ * daria semanas de 6, 9 e 5 dias — e comparar o CMV% de uma com o da outra
+ * deixaria de significar qualquer coisa. Com dia fixo, toda semana tem sete
+ * dias e a série vira sinal: 31% → 33% → 36% é uma pergunta com resposta.
+ *
+ * Se a contagem atrasar um dia, o CMV não quebra: o estoque das pontas é
+ * reconstruído pelas etiquetas (ver src/cmv.js), não pela contagem. A contagem
+ * serve para CONFERIR se o etiquetado bate com a prateleira — e o relatório
+ * marca quais semanas foram conferidas.
+ *
+ * IDENTIDADE DA SEMANA: a data em que ela fecha, no formato `2026-08-04`.
+ * Não é o número da semana do ano (`2026-S32`) de propósito — ninguém sabe de
+ * cabeça que semana é a 32, mas todo mundo sabe o que foi 4 de agosto. E a data
+ * ordena sozinha, em texto, sem tratamento de virada de ano.
+ */
+
+const fuso = require("./fuso");
+
+const DIA_PADRAO = 2; // 0 = domingo, 1 = segunda, 2 = terça...
+
+const NOMES = [
+  "domingo",
+  "segunda-feira",
+  "terça-feira",
+  "quarta-feira",
+  "quinta-feira",
+  "sexta-feira",
+  "sábado",
+];
+
+function nomeDoDia(dia) {
+  return NOMES[((Number(dia) % 7) + 7) % 7];
+}
+
+/**
+ * Aceita "2026-08-04" ou uma data-hora ISO; devolve sempre meia-noite em UTC.
+ *
+ * QUANDO VEM COM HORA, O DIA É O DA CASA. Cortar os dez primeiros caracteres de
+ * um instante responde pelo relógio de Greenwich, e um fim de período legítimo
+ * como `2026-08-11T02:59:59Z` — que aqui é a noite do dia 10 — viraria "11".
+ *
+ * Isso não é hipótese: aconteceu. Quando as pontas dos períodos passaram a ser a
+ * meia-noite daqui, `semanasEntre` começou a devolver uma semana a mais, vazia,
+ * em todo relatório de uma semana só. Tratar a hora aqui fecha a porta para essa
+ * classe inteira de erro, em vez de exigir que cada chamador se lembre de
+ * converter antes.
+ */
+function comoData(valor) {
+  /**
+   * `Date` aqui é sempre uma DATA DE CALENDÁRIO já normalizada — meia-noite em
+   * UTC — que este módulo cria e passa para si mesmo ao caminhar de semana em
+   * semana. Ler os campos UTC dela é o certo. Tratá-la como instante e convertê-
+   * la para o fuso a empurraria um dia para trás a cada volta, e o laço de
+   * `semanasEntre` andaria para o lado errado sem nunca chegar ao fim.
+   */
+  if (valor instanceof Date) {
+    return new Date(Date.UTC(valor.getUTCFullYear(), valor.getUTCMonth(), valor.getUTCDate()));
+  }
+  const texto = String(valor);
+  const dia = texto.length > 10 ? fuso.dia(texto) || texto.slice(0, 10) : texto.slice(0, 10);
+  const [ano, mes, d] = dia.split("-").map(Number);
+  return new Date(Date.UTC(ano, mes - 1, d));
+}
+
+function paraISO(data) {
+  return data.toISOString().slice(0, 10);
+}
+
+function somarDias(data, dias) {
+  const nova = new Date(data.getTime());
+  nova.setUTCDate(nova.getUTCDate() + dias);
+  return nova;
+}
+
+/* ------------------------------ A semana ------------------------------ */
+
+/**
+ * A semana em que uma data cai.
+ *
+ * Devolve `{ id, de, ate, fecha }` — `id` e `fecha` são a mesma data (o dia do
+ * fechamento), separados só porque um é chave e o outro é informação.
+ *
+ * A conta: quantos dias faltam desta data até o próximo dia de fechamento. Se a
+ * própria data JÁ é o dia de fechamento, ela pertence à semana que fecha nela —
+ * não à seguinte. É por isso que a contagem de terça de manhã fecha a semana que
+ * está terminando, e não abre a próxima.
+ */
+function semanaDe(valor, diaFecha = DIA_PADRAO) {
+  const alvo = ((Number(diaFecha) % 7) + 7) % 7;
+  const data = comoData(valor);
+  const faltam = (alvo - data.getUTCDay() + 7) % 7;
+  const fecha = somarDias(data, faltam);
+  const comeca = somarDias(fecha, -6);
+
+  return {
+    id: paraISO(fecha),
+    de: paraISO(comeca),
+    ate: paraISO(fecha),
+    fecha: paraISO(fecha),
+    /**
+     * O mês da semana é o mês em que ela TERMINA.
+     *
+     * Semana que atravessa a virada precisa cair inteira de um lado só — senão o
+     * mês teria pedaço de semana e a soma dos meses não daria o ano. Escolher o
+     * mês do fechamento é o mesmo critério da contagem: o estoque foi conferido
+     * naquele dia, então o resultado pertence àquele mês.
+     */
+    mes: paraISO(fecha).slice(0, 7),
+    rotulo: rotulo(paraISO(comeca), paraISO(fecha)),
+  };
+}
+
+/** "29/jul a 04/ago" — como se fala, sem o ano quando é o mesmo. */
+function rotulo(de, ate) {
+  const MES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+  const curto = (iso) => {
+    const [, m, d] = iso.split("-");
+    return `${d}/${MES[Number(m) - 1]}`;
+  };
+  const ano = de.slice(0, 4) === ate.slice(0, 4) ? "" : ` de ${de.slice(0, 4)}`;
+  return `${curto(de)}${ano} a ${curto(ate)}`;
+}
+
+/** A semana anterior à de uma data. */
+function semanaAnterior(valor, diaFecha = DIA_PADRAO) {
+  const atual = semanaDe(valor, diaFecha);
+  return semanaDe(somarDias(comoData(atual.de), -1), diaFecha);
+}
+
+/**
+ * A última semana JÁ FECHADA na data de referência.
+ *
+ * É o que a tela mostra ao abrir, e a distinção importa: a semana em curso tem
+ * compras lançadas e ainda não teve as saídas todas, então o CMV dela parece
+ * sempre baixo. Mostrar isso como número grande na tela seria enganar de bom
+ * grado — a pessoa olharia um CMV excelente que só quer dizer "a semana não
+ * acabou".
+ */
+function ultimaFechada(hoje = new Date(), diaFecha = DIA_PADRAO) {
+  const data = comoData(hoje);
+  const semana = semanaDe(data, diaFecha);
+  // Fecha hoje ainda conta como fechada: a contagem é de manhã, antes de abrir
+  if (semana.ate === paraISO(data)) return semana;
+  return semanaAnterior(semana.de, diaFecha);
+}
+
+/** Todas as semanas entre duas datas, da mais antiga para a mais nova. */
+function semanasEntre(de, ate, diaFecha = DIA_PADRAO) {
+  const fim = semanaDe(ate, diaFecha);
+  let atual = semanaDe(de, diaFecha);
+  const saida = [];
+  for (let i = 0; i < 520; i += 1) {
+    saida.push(atual);
+    if (atual.id >= fim.id) break;
+    atual = semanaDe(somarDias(comoData(atual.ate), 1), diaFecha);
+  }
+  return saida;
+}
+
+/** As N últimas semanas fechadas, da mais antiga para a mais nova. */
+function ultimasSemanas(quantas = 8, hoje = new Date(), diaFecha = DIA_PADRAO) {
+  const fim = ultimaFechada(hoje, diaFecha);
+  const inicio = somarDias(comoData(fim.de), -7 * (Math.max(1, quantas) - 1));
+  return semanasEntre(paraISO(inicio), fim.ate, diaFecha);
+}
+
+/** Instantes de início e fim, para as consultas que trabalham com data-hora. */
+function limites(semana) {
+  return {
+    de: `${semana.de}T00:00:00.000Z`,
+    ate: `${semana.ate}T23:59:59.999Z`,
+  };
+}
+
+/** É um id de semana válido? Serve para não gravar faturamento em chave torta. */
+function idValido(valor) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(valor || ""));
+}
+
+module.exports = {
+  DIA_PADRAO,
+  NOMES,
+  nomeDoDia,
+  semanaDe,
+  semanaAnterior,
+  ultimaFechada,
+  semanasEntre,
+  ultimasSemanas,
+  limites,
+  idValido,
+  rotulo,
+};

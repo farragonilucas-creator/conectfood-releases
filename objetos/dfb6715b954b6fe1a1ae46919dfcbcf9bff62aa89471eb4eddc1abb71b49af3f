@@ -1,0 +1,132 @@
+/* ============================================================
+   IDENTIDADE VISUAL · TAG.GO
+   ============================================================
+
+   Este é o único arquivo com cor e fonte definidas. Todo o resto do
+   sistema usa as variáveis daqui — então mudar a marca é mudar só este
+   arquivo.
+
+   Paleta oficial (manual de identidade Tag.go):
+
+     VERDE-TECH      #00C896   a cor da marca; ação, confirmação, "go"
+     AZUL-PETRÓLEO   #0D2B2E   fundo profundo, cartões, cabeçalho
+     GRAFITE         #1A1A1A   fundo da aplicação
+     BRANCO          #FFFFFF   texto e limpeza
+     VENCENDO        #FFB020   alerta laranja
+     VENCIDO         #E5484D   alerta vermelho
+
+   ------------------------------------------------------------
+   O MODO ESCURO É O PADRÃO, e não é escolha estética.
+
+   O manual pede: "evita marcas e facilita visualização sob luz forte de
+   cozinhas". E a paleta confirma — medindo o contraste como TEXTO:
+
+     Verde-Tech sobre grafite   8,0   ótimo
+     Verde-Tech sobre branco    2,2   ilegível
+     Vencendo   sobre grafite   9,5   ótimo
+     Vencendo   sobre branco    1,8   ilegível
+
+   Ou seja: estas cores não têm como ser texto sobre fundo claro. Insistir
+   num tema claro exigiria escurecer todas elas até deixarem de ser a
+   marca. O escuro não é uma preferência; é onde esta paleta funciona.
+
+   A ÚNICA EXCEÇÃO É A ETIQUETA. Ela imprime em papel branco, então a
+   pré-visualização precisa continuar branca — senão a tela mentiria sobre
+   o que sai na impressora. Ver .etq em styles.css.
+   ------------------------------------------------------------ */
+
+:root {
+  /* ---------- Paleta da marca, sem interpretação ---------- */
+  --verde: #00c896;
+  --petroleo: #0d2b2e;
+  --grafite: #1a1a1a;
+  --branco: #ffffff;
+  --vencendo: #ffb020;
+  --vencido: #e5484d;
+
+  /* ---------- Derivados, com o motivo de cada um ----------
+
+     O vermelho oficial dá 4,4 sobre grafite — passa raspando no mínimo de
+     4,5 e falha sobre o petróleo (3,8). Como ele é justamente a cor do
+     aviso que ninguém pode deixar de ler, existe uma variante clareada
+     para uso em TEXTO. O #E5484D continua sendo o vermelho de
+     preenchimento, borda e barra. */
+  --vencido-texto: #ee888b; /* 7,1 sobre grafite · 6,1 sobre petróleo */
+
+  /* Para quando a marca precisa aparecer sobre BRANCO: a etiqueta
+     impressa e a planilha do Excel. O verde puro some no papel. */
+  --verde-no-claro: #006e52; /* 6,3 sobre branco */
+
+  /* Verde mais fundo, para preenchimento de área grande sem cansar */
+  --verde-fundo: #06342a;
+  --vencendo-fundo: #3a2a0c;
+  --vencido-fundo: #3a1618;
+
+  /* ---------- Superfícies ----------
+     Três profundidades: o fundo da página, o cartão, e o que sobe mais
+     um degrau (campo de formulário, linha destacada). Sem sombra: no
+     escuro, sombra não separa nada — quem separa é a diferença de tom. */
+  --paper: var(--grafite);
+  --surface: #212121;
+  --surface-alta: #2b2b2b;
+  --escuro: var(--petroleo);
+
+  /* ---------- Texto ---------- */
+  --ink: #f2f2f2; /* 15,9 sobre grafite */
+  --ink-suave: #d8d8d8; /* 12,2 */
+  --muted: #9e9e9e; /* 6,3 — apoio, ainda confortável */
+  --muted2: #b5b5b5; /* 8,4 — apoio mais firme */
+
+  /* ---------- Acento ----------
+     `brass` é o nome herdado do acento da marca anterior. Mantido porque
+     está espalhado pelas telas e trocar o nome não muda nada visualmente
+     — só geraria um mutirão de renomeação sem ganho. */
+  --brass: var(--verde);
+  --brass-texto: var(--verde);
+
+  /* ---------- Linhas ---------- */
+  --line: #3a3a3a;
+  --line-suave: #2e2e2e;
+
+  /* ---------- Estados de validade e estoque ----------
+     Os três status que o manual chama de "codificação de cores":
+     verde = válido, laranja = vencendo, vermelho = vencido. */
+  --fresca-c: var(--verde);
+  --fresca-bg: var(--verde-fundo);
+  --atencao-c: var(--vencendo);
+  --atencao-bg: var(--vencendo-fundo);
+  --vencida-c: var(--vencido-texto);
+  --vencida-bg: var(--vencido-fundo);
+
+  /* ---------- Nomes herdados da marca anterior ----------
+     Ainda citados em telas antigas. Apontam para a paleta nova, então
+     nada fica com a cor errada enquanto as telas vão sendo revisadas. */
+  --expresso: var(--grafite);
+  --buttercream: var(--branco);
+  --cappuccino: var(--verde);
+  --cappuccino-texto: var(--verde);
+  --cappuccino-fundo: var(--verde-fundo);
+  --grao: var(--petroleo);
+  --fruto: var(--vencido);
+  --fruto-texto: var(--vencido-texto);
+  --fruto-fundo: var(--vencido-fundo);
+  --pistache: var(--verde);
+  --pistache-texto: var(--verde);
+  --pistache-fundo: var(--verde-fundo);
+  --nevoa: var(--surface-alta);
+  --erro-no-escuro: var(--vencido-texto);
+
+  /* ---------- Tipografia ----------
+     Poppins Bold nos títulos e no logo: geométrica, de cantos modernos,
+     transmite precisão técnica. Manrope no corpo: desenhada para tela e
+     leitura rápida — que é a condição de uso numa cozinha em movimento.
+     As duas são livres e vêm do Google Fonts. */
+  --fonte-display: "Poppins", "Segoe UI", system-ui, sans-serif;
+  --fonte-texto: "Manrope", "Segoe UI", system-ui, -apple-system, sans-serif;
+
+  /* ---------- Medidas ----------
+     Cantos um pouco mais vivos que antes, acompanhando o símbolo. */
+  --raio: 6px;
+  --raio-grande: 12px;
+  --sombra-cartao: 0 1px 2px rgba(0, 0, 0, 0.4);
+}

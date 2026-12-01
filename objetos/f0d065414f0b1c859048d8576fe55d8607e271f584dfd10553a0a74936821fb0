@@ -1,0 +1,980 @@
+"use strict";
+
+/**
+ * Impressão de etiquetas.
+ *
+ * Por que o SERVIDOR imprime, e não o celular: Android e iPhone não enxergam
+ * impressora compartilhada do Windows. Etiquetadora térmica no USB de um PC não
+ * aparece em nenhum dos dois. Como o sistema já roda naquele computador — o
+ * mesmo que tem a impressora — o celular só pede e o computador imprime.
+ *
+ * De brinde, isso conserta uma fragilidade: imprimindo pela caixa de diálogo do
+ * navegador, alguém pode errar margem ou escala e a etiqueta sai fora de medida.
+ * Pelo servidor, o tamanho é sempre o mesmo.
+ *
+ * DOIS MODOS, porque impressora de etiqueta não tem linguagem única:
+ *
+ *   driver  desenha pelo driver do Windows (GDI), como qualquer programa faz.
+ *           Funciona em QUALQUER impressora instalada, inclusive por Wi-Fi — quem
+ *           conversa com a rede é o driver. É o caminho da Brother QL-810W.
+ *   tspl    manda comandos TSPL crus pelo spool. Mais rápido e mais fiel, porque a
+ *           própria impressora desenha o texto e o QR, mas só serve para quem fala
+ *           TSPL, como a Tomate MDK-007.
+ *
+ * O modo vem do ROLO, não de um ajuste separado: rolo e impressora andam juntos, e
+ * separar os dois foi o que travou tudo quando a impressora mudou — o sistema seguiu
+ * mandando TSPL para uma Brother, que respondeu com erro de conexão e entupiu a fila.
+ *
+ * O leiaute não é decidido aqui. Vem de src/etiqueta.js, o mesmo usado pelo PDF.
+ */
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFile } = require("child_process");
+const { montarLayout, camposDeDados, nomeParaEtiqueta, faixasDoBitmap } = require("./etiqueta");
+const logoLoja = require("./logo");
+const { conteudoDoCodigo } = require("./qr");
+
+/**
+ * ROLOS de etiqueta. O rolo é preso à IMPRESSORA, não à tela de quem etiqueta.
+ *
+ * A razão é a que já custou uma impressora travada: a etiquetadora calibra o sensor
+ * pelo tamanho declarado, e pedir um tamanho diferente do rolo que está na máquina
+ * a descalibra — ela erra o corte e passa a soltar etiqueta em branco. Quem escolhe
+ * rolo é o administrador em Configurações, uma vez, quando troca o rolo.
+ *
+ * `modo` é a linguagem que aquela impressora entende:
+ *
+ *   driver  desenha pelo driver do Windows (GDI). Funciona em QUALQUER impressora
+ *           instalada — inclusive por Wi-Fi, porque quem fala com a rede é o driver.
+ *           É o caminho da Brother QL-810W, que não entende TSPL.
+ *   tspl    manda comandos TSPL crus pelo spool. Mais fiel e mais rápido, mas só
+ *           serve para quem fala TSPL, como a Tomate MDK-007.
+ */
+const ROLOS = [
+  {
+    id: "dk2205",
+    nome: "Brother DK-2205 · fita contínua de 62 mm",
+    descricao: "Corta em 60 mm de altura. É o rolo da Brother QL-810W.",
+    modo: "driver",
+    larguraMm: 62,
+    alturaMm: 60,
+    /**
+     * 4 mm de folga, não 2,5.
+     *
+     * A QL-810W imprime 58 dos 62 mm da fita, e o driver não coloca essa área no
+     * meio exato — sobra menos de um lado. Com 2,5 mm o QR, que fica no canto
+     * inferior direito, encostava na borda e saía cortado. 4 mm dá margem para o
+     * desvio do driver sem apertar o resto do desenho.
+     */
+    margemMm: 4,
+    // QR menor também ajuda: 15 mm ainda lê de longe e afasta do canto
+    qrMm: 15,
+  },
+  {
+    id: "60x60",
+    nome: "60 × 60 mm · etiqueta pré-cortada",
+    descricao: "O rolo da Tomate MDK-007, que fala TSPL.",
+    modo: "tspl",
+    larguraMm: 60,
+    alturaMm: 60,
+    margemMm: 2,
+    qrMm: 18,
+  },
+];
+
+const ROLO_PADRAO = "dk2205";
+
+/** Compatibilidade: as telas e as rotas antigas pedem "tamanhos". */
+const TAMANHOS = ROLOS;
+const TAMANHO_PADRAO = ROLO_PADRAO;
+
+const PONTOS_POR_MM = 8; // 203 DPI
+
+/**
+ * Medidas REAIS das fontes internas da TSPL, em pontos.
+ *
+ * Isso não é detalhe: TSPL não quebra linha e não avisa quando o texto passa da
+ * borda — ele simplesmente imprime até onde a etiqueta acaba e o resto desaparece.
+ * Quem calcula quantos caracteres cabem é este código, e para isso precisa da
+ * largura de verdade. Eu havia chutado 12 pontos para a fonte 4, que na verdade
+ * tem 24: dava dezoito caracteres a mais do que cabe, e nome de produto comprido
+ * saía cortado no meio.
+ */
+const FONTES = {
+  1: { largura: 8, altura: 12 },
+  2: { largura: 12, altura: 20 },
+  3: { largura: 16, altura: 24 },
+  4: { largura: 24, altura: 32 },
+  5: { largura: 32, altura: 48 },
+};
+
+/** Rolo por id. Id desconhecido — inclusive os antigos — cai no padrão. */
+function acharRolo(id) {
+  return ROLOS.find((r) => r.id === id) || ROLOS.find((r) => r.id === ROLO_PADRAO);
+}
+const acharTamanho = acharRolo;
+
+/** As medidas do rolo, no formato que src/etiqueta.js espera (tudo em mm). */
+function medidaDoRolo(id) {
+  const rolo = acharRolo(id);
+  return {
+    largura: rolo.larguraMm,
+    altura: rolo.alturaMm,
+    margem: rolo.margemMm,
+    qr: rolo.qrMm,
+  };
+}
+
+/* ------------------------------ TSPL ------------------------------ */
+
+/**
+ * Prepara texto para o TSPL.
+ *
+ * Além de escapar aspas e barra invertida — que quebrariam o comando — TIRA OS
+ * ACENTOS. As fontes internas da impressora são de tabela antiga (CP437/CP850),
+ * não UTF-8: "Filé Mignon" mandado cru sai como "FilÃ© Mignon" ou com um quadrado
+ * no lugar da letra. Sem acento é feio, mas legível — e é assim que etiqueta de
+ * cozinha sempre foi. Só o TSPL perde o acento; na tela e na folha do navegador o
+ * nome sai correto.
+ */
+function tsplTexto(v) {
+  return String(v ?? "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    // Qualquer coisa fora do ASCII imprimível sai: o "°" de °C, por exemplo, tem
+    // código diferente em cada tabela antiga e sairia como um caractere aleatório.
+    // "3,5 C" é feio e legível; "3,5 °C" virando "3,5 ¯C" não é nenhum dos dois.
+    .replace(/[^\x20-\x7E]/g, "")
+    .replace(/\\/g, " ")
+    .replace(/"/g, "'")
+    .slice(0, 60);
+}
+
+/**
+ * A LOGO EM TSPL — o comando BITMAP, com os bits invertidos.
+ *
+ * Duas armadilhas moram aqui, e as duas custam uma etiqueta preta se erradas.
+ *
+ * 1. NO TSPL, ZERO É PRETO. A grade guardada usa "1" para ponto aceso, que é o
+ *    natural em todo lugar do sistema. O BITMAP do TSPL faz o contrário: o bit
+ *    zerado é o que a cabeça queima. Mandar a grade sem inverter imprime o
+ *    NEGATIVO da marca — um retângulo preto com o desenho vazado.
+ *
+ * 2. A LARGURA É EM BYTES, não em pontos. O comando declara quantos bytes tem
+ *    cada linha, e a impressora lê exatamente isso. Largura que não fecha em
+ *    múltiplo de 8 precisa de preenchimento à direita, e o preenchimento é de
+ *    UNS — que, pela regra acima, é o branco.
+ *
+ * A alternativa seria desenhar as faixas com comandos BAR, um por trecho aceso.
+ * Ficaria em texto puro, mas seriam algumas centenas de comandos por etiqueta
+ * contra os 880 bytes de um BITMAP — e etiquetadora barata tem buffer curto.
+ * O envio já é binário (ver `enviarBruto`), então o BITMAP não custa nada.
+ */
+function bitmapTSPL(logo, x, y) {
+  const bytesPorLinha = Math.ceil(logo.largura / 8);
+  const dados = Buffer.alloc(bytesPorLinha * logo.altura, 0xff); // 0xFF = tudo branco
+
+  for (let linha = 0; linha < logo.altura; linha += 1) {
+    const bits = logo.bits[linha];
+    for (let coluna = 0; coluna < logo.largura; coluna += 1) {
+      if (bits[coluna] !== "1") continue;
+      const posicao = linha * bytesPorLinha + (coluna >> 3);
+      // Apaga o bit para pintar: no TSPL o zero é que queima
+      dados[posicao] &= ~(0x80 >> (coluna & 7));
+    }
+  }
+
+  return `BITMAP ${x},${y},${bytesPorLinha},${logo.altura},0,${dados.toString("binary")}`;
+}
+
+/**
+ * O QR EM BITMAP, e não no comando QRCODE da impressora.
+ *
+ * O comando QRCODE entrega o texto cru ao firmware, e cada modelo codifica por conta
+ * própria: num aparelho, `TAGGO1:` chegou como `TAGGO1Ç` e o código não bateu. Aqui
+ * a biblioteca `qrcode` gera a matriz com os bytes exatos e a impressora só
+ * desenha pontos, que é o mesmo caminho do driver do Windows.
+ *
+ * Inclui zona de silêncio de 4 módulos brancos em volta: sem ela, leitor de câmera
+ * não acha o QR, mesmo com o desenho certo.
+ */
+function qrTSPL(conteudo, ladoPontos, x, y) {
+  const QRCode = require("qrcode");
+  const qr = QRCode.create(conteudo, { errorCorrectionLevel: "M" });
+  const lado = qr.modules.size;
+  const silencio = 4;
+  const total = lado + 2 * silencio;
+  const celula = Math.max(2, Math.floor(ladoPontos / total));
+  const px = total * celula;
+  const bits = [];
+  for (let linha = 0; linha < px; linha += 1) {
+    const modLinha = Math.floor(linha / celula) - silencio;
+    let texto = "";
+    for (let coluna = 0; coluna < px; coluna += 1) {
+      const modColuna = Math.floor(coluna / celula) - silencio;
+      const escuro =
+        modLinha >= 0 && modLinha < lado && modColuna >= 0 && modColuna < lado &&
+        qr.modules.data[modLinha * lado + modColuna];
+      texto += escuro ? "1" : "0";
+    }
+    bits.push(texto);
+  }
+  return bitmapTSPL({ largura: px, altura: px, bits }, x, y);
+}
+
+/** Quantos caracteres daquela fonte cabem na largura útil. */
+function cabemNaLinha(fonte, larguraUtil) {
+  return Math.max(1, Math.floor(larguraUtil / FONTES[fonte].largura));
+}
+
+/** Corta o texto no que a fonte permite, para não sumir na borda. */
+function ateCaber(texto, fonte, larguraUtil) {
+  return tsplTexto(texto).slice(0, cabemNaLinha(fonte, larguraUtil));
+}
+
+/**
+ * Monta a etiqueta em TSPL.
+ *
+ * A ORDEM E O POSICIONAMENTO AQUI ESPELHAM `public/js/folha.js` de propósito. São
+ * duas linguagens diferentes desenhando a mesma etiqueta — TSPL em pontos de
+ * impressora, CSS em milímetros — e se elas divergirem a pessoa vê uma coisa na
+ * tela e recebe outra no papel, que foi exatamente o que aconteceu.
+ *
+ * O leiaute, de cima para baixo, é o mesmo nos dois:
+ *
+ *   Tag.go                                          #ID     ← linha fina de topo
+ *   NOME DO PRODUTO                                       ← grande, até 2 linhas
+ *   Lote / Peso / Forn / SIF / Manip / Resp               ← dados, um por linha
+ *   ─────────────────────────────────────────             ← régua
+ *   VALIDADE                              ▧ QR            ← rodapé fixo no pé
+ *   dd/mm/aaaa                            (código)
+ *
+ * O rodapé é ancorado no PÉ da etiqueta, não no fluxo do texto: um produto de nome
+ * comprido empurrava a validade para baixo e ela saía cortada.
+ */
+function montarTSPL(etiqueta, tamanho, quantidade = 1, logo = null) {
+  const t = acharTamanho(tamanho);
+  const largura = t.larguraMm * PONTOS_POR_MM;
+  const altura = t.alturaMm * PONTOS_POR_MM;
+  const margem = Math.round(2 * PONTOS_POR_MM); // 16 pontos = 2 mm
+  const qrPontos = t.qrMm * PONTOS_POR_MM;
+
+  const linhas = [];
+  linhas.push(`SIZE ${t.larguraMm} mm, ${t.alturaMm} mm`);
+  linhas.push(`GAP 2 mm, 0 mm`);
+  linhas.push(`DIRECTION 1`);
+  linhas.push(`DENSITY 10`);
+  linhas.push(`SPEED 4`);
+  linhas.push(`CLS`);
+
+  /* ---------------- rodapé: calculado primeiro, para reservar o espaço ---------------- */
+
+  const qrX = largura - qrPontos - margem;
+  const qrY = altura - qrPontos - margem;
+  // A régua fica logo acima do bloco do rodapé
+  const yRegua = qrY - 8;
+
+  /* ---------------- topo ---------------- */
+
+  let y = margem;
+
+  /**
+   * A logo da loja toma o lugar da palavra "Tag.go" — mesma decisão do PDF e do
+   * driver, pelo mesmo motivo: é o único espaço livre da etiqueta. Ver o
+   * comentário do topo em src/logo.js.
+   *
+   * A grade é guardada em 40 pontos de altura justamente porque a cabeça térmica
+   * grava 8 por milímetro: aqui ela sai 1 para 1, sem reamostragem nenhuma. É o
+   * modo em que a marca fica mais nítida dos três.
+   */
+  const idTexto = `#${etiqueta.id}`;
+  const xId = Math.max(margem, largura - margem - idTexto.length * FONTES[1].largura);
+
+  if (logo) {
+    linhas.push(bitmapTSPL(logo, margem, y));
+    /** O código no meio da faixa da logo, como no layout dos outros dois modos. */
+    linhas.push(
+      `TEXT ${xId},${y + Math.round((logo.altura - FONTES[1].altura) / 2)},"1",0,1,1,"${tsplTexto(idTexto)}"`
+    );
+    y += logo.altura + 4;
+  } else {
+    linhas.push(`TEXT ${margem},${y},"1",0,1,1,"Tag.go"`);
+    // O id alinhado à direita: TSPL não tem alinhamento, então o x é calculado.
+    // Fonte "1" tem 8 pontos de largura por caractere.
+    linhas.push(`TEXT ${xId},${y},"1",0,1,1,"${tsplTexto(idTexto)}"`);
+    y += FONTES[1].altura + 6;
+  }
+
+  /* ---------------- nome do produto ---------------- */
+
+  // Nome que não cabe numa linha é quebrado em duas, em vez de sair cortado
+  const larguraUtil = largura - 2 * margem;
+  const nome = tsplTexto(nomeParaEtiqueta(etiqueta)).toUpperCase();
+  for (const pedaco of quebrarEmLinhas(nome, cabemNaLinha(4, larguraUtil), 2)) {
+    linhas.push(`TEXT ${margem},${y},"4",0,1,1,"${pedaco}"`);
+    y += FONTES[4].altura + 2;
+  }
+  y += 4;
+
+  /* ---------------- dados ---------------- */
+
+  // O CONTEÚDO vem de src/etiqueta.js, o mesmo que o PDF usa. Só a geometria é
+  // daqui: TSPL posiciona em pontos de impressora, com fontes de largura fixa.
+  const dados = camposDeDados(etiqueta);
+  for (const [rotulo, valor] of dados) {
+    if (valor === undefined || valor === null || valor === "" || valor === "—") continue;
+    if (y + FONTES[2].altura > yRegua) break; // não invade o rodapé
+    linhas.push(`TEXT ${margem},${y},"2",0,1,1,"${ateCaber(`${rotulo}: ${valor}`, 2, larguraUtil)}"`);
+    y += FONTES[2].altura + 2;
+  }
+
+  /* ---------------- rodapé ---------------- */
+
+  linhas.push(`BAR ${margem},${yRegua},${largura - 2 * margem},3`);
+
+  // Validade em destaque: é o que a vigilância olha primeiro
+  linhas.push(`TEXT ${margem},${qrY + 2},"1",0,1,1,"VALIDADE"`);
+  linhas.push(`TEXT ${margem},${qrY + FONTES[1].altura + 4},"4",0,1,1,"${formatarData(etiqueta.validade)}"`);
+
+  // QR e, embaixo dele, o código legível — se a câmera falhar, alguém digita
+  linhas.push(qrTSPL(conteudoDoCodigo(etiqueta.id), qrPontos, qrX, qrY));
+  /** Com logo da loja no topo, o crédito do Tag.go pega carona na linha do código. */
+  const codigoDoPe = logo ? `${etiqueta.id} · Tag.go` : etiqueta.id;
+  linhas.push(`TEXT ${qrX},${qrY + qrPontos + 2},"1",0,1,1,"${tsplTexto(codigoDoPe)}"`);
+
+  linhas.push(`PRINT ${Math.max(1, Math.floor(quantidade))},1`);
+
+  // TSPL espera CRLF e termina com uma linha vazia
+  return linhas.join("\r\n") + "\r\n";
+}
+
+/** Quebra um texto em até `maximo` linhas de `porLinha` caracteres, sem cortar palavra. */
+function quebrarEmLinhas(texto, porLinha, maximo) {
+  const palavras = String(texto).split(/\s+/).filter(Boolean);
+  const saida = [];
+  let atual = "";
+  for (const palavra of palavras) {
+    const tentativa = atual ? `${atual} ${palavra}` : palavra;
+    if (tentativa.length <= porLinha) {
+      atual = tentativa;
+      continue;
+    }
+    if (atual) saida.push(atual);
+    atual = palavra.slice(0, porLinha);
+    if (saida.length === maximo) break;
+  }
+  if (atual && saida.length < maximo) saida.push(atual);
+  return saida.length ? saida.slice(0, maximo) : [""];
+}
+
+function formatarData(iso) {
+  if (!iso) return "—";
+  const [a, m, d] = String(iso).slice(0, 10).split("-");
+  return d && m && a ? `${d}/${m}/${a}` : String(iso);
+}
+
+/* ------------------- Impressão pelo driver do Windows ------------------- */
+
+/**
+ * Desenha a etiqueta pelo DRIVER, como qualquer programa do Windows faz.
+ *
+ * Este é o caminho que resolve a Brother QL-810W. A QL não entende TSPL — ela fala o
+ * protocolo raster próprio da Brother — então mandar TSPL cru para ela dá erro de
+ * conexão e deixa a fila de impressão travada. Pelo driver, o problema desaparece:
+ * quem traduz para a linguagem da impressora é o driver que a Brother instalou, e é
+ * ele também que sabe conversar por Wi-Fi. De brinde, isso passa a funcionar em
+ * qualquer impressora instalada, hoje e no futuro.
+ *
+ * O leiaute NÃO é decidido aqui. Vem de `src/etiqueta.js` como uma lista de itens em
+ * milímetros, a mesma que o PDF usa — o PowerShell só rasteriza. Por isso o desenho
+ * do driver e o do PDF são idênticos: é literalmente a mesma lista.
+ *
+ * O GDI+ desenha em milímetros de verdade (`PageUnit = Millimeter`), então nada é
+ * convertido no caminho e a etiqueta sai na medida.
+ */
+const PS_GDI = `
+param([string]$Impressora, [string]$Arquivo)
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Drawing
+
+$dados = Get-Content -LiteralPath $Arquivo -Raw -Encoding UTF8 | ConvertFrom-Json
+# @() forca array: com UMA etiqueta o ConvertFrom-Json devolve objeto solto, e
+# entao .Count e a indexacao se comportam de forma diferente. Um lote de uma
+# etiqueta e o caso mais comum da cozinha, justamente o que nao pode falhar.
+$paginas = @($dados.paginas)
+if ($paginas.Count -eq 0) { Write-Error "Nada para imprimir."; exit 1 }
+
+$doc = New-Object System.Drawing.Printing.PrintDocument
+$doc.PrinterSettings.PrinterName = $Impressora
+if (-not $doc.PrinterSettings.IsValid) {
+  Write-Error "A impressora '$Impressora' nao respondeu. Confira se esta ligada e instalada."
+  exit 1
+}
+$doc.DocumentName = "Tag.go - etiquetas"
+
+# Papel do tamanho da etiqueta. Centesimos de polegada e a unidade do PaperSize.
+$larguraCent = [int][Math]::Round($dados.largura / 25.4 * 100)
+$alturaCent  = [int][Math]::Round($dados.altura  / 25.4 * 100)
+
+# O papel vem escolhido POR NOME, da lista do proprio driver.
+#
+# Antes era por aproximacao de medida, e quando nenhum casava o script montava um
+# papel personalizado. Driver de etiquetadora recusa papel personalizado em silencio
+# e imprime no papel que estava selecionado nele -- se esse for menor, corta tudo que
+# passa do tamanho dele, comecando pelo rodape com a validade e o QR.
+$papel = $null
+if ($dados.papelNome) {
+  foreach ($p in $doc.PrinterSettings.PaperSizes) {
+    if ($p.PaperName -eq $dados.papelNome) { $papel = $p; break }
+  }
+  if ($null -eq $papel) {
+    Write-Error "O papel '$($dados.papelNome)' nao existe mais neste driver. Escolha outro em Configuracoes."
+    exit 1
+  }
+}
+if ($null -eq $papel) {
+  # Sem papel escolhido: tenta o que casa na medida, e por ultimo um personalizado
+  foreach ($p in $doc.PrinterSettings.PaperSizes) {
+    if ([Math]::Abs($p.Width - $larguraCent) -le 8 -and [Math]::Abs($p.Height - $alturaCent) -le 8) {
+      $papel = $p
+      break
+    }
+  }
+}
+if ($null -eq $papel) {
+  $papel = New-Object System.Drawing.Printing.PaperSize("Tag.go etiqueta", $larguraCent, $alturaCent)
+  $papel.RawKind = 256  # Custom
+}
+$doc.DefaultPageSettings.PaperSize = $papel
+$doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
+# Sem isso o GDI comeca a contar do canto da area imprimivel, e o desenho anda
+$doc.OriginAtMargins = $false
+# Controlador padrao = sem janela de progresso; ninguem clica em nada na cozinha
+$doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+
+$indice = 0
+$preto = [System.Drawing.Brushes]::Black
+
+$doc.add_PrintPage({
+  param($remetente, $e)
+  $g = $e.Graphics
+  $g.PageUnit = [System.Drawing.GraphicsUnit]::Millimeter
+  $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+
+  $pagina = $script:paginas[$script:indice]
+
+  foreach ($item in @($pagina.itens)) {
+    if ($item.tipo -eq "texto") {
+      $estilo = if ($item.peso -eq "negrito") { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }
+      $fonte = New-Object System.Drawing.Font("Arial", [float]$item.corpo, $estilo, [System.Drawing.GraphicsUnit]::Millimeter)
+      # O y da lista e a LINHA DE BASE do texto; o GDI desenha a partir do topo
+      $topo = [float]($item.y - $item.corpo)
+      $formato = New-Object System.Drawing.StringFormat
+      $formato.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+      $g.DrawString($item.texto, $fonte, $preto, [float]$item.x, $topo, $formato)
+      $fonte.Dispose()
+      continue
+    }
+    if ($item.tipo -eq "caixa") {
+      $g.FillRectangle($preto, [float]$item.x, [float]$item.y, [float]$item.largura, [float]$item.altura)
+      continue
+    }
+    if ($item.tipo -eq "logo") {
+      # A logo chega em faixas horizontais ja prontas: linha, coluna inicial e
+      # quantos pontos acesos. Ver faixasDoBitmap em src/etiqueta.js.
+      $passoX = [float]($item.largura / $item.colunas)
+      $passoY = [float]($item.altura / $item.linhas)
+      foreach ($faixa in $item.faixas) {
+        $g.FillRectangle($preto,
+          [float]($item.x + $faixa[1] * $passoX),
+          [float]($item.y + $faixa[0] * $passoY),
+          [float](($faixa[2] - $faixa[1]) * $passoX * 1.02),
+          [float]($passoY * 1.02))
+      }
+      continue
+    }
+    if ($item.tipo -eq "qr") {
+      $lado = [int]$item.modulos
+      $passo = [float]($item.lado / $lado)
+      for ($linha = 0; $linha -lt $lado; $linha++) {
+        $bits = $item.bits[$linha]
+        for ($coluna = 0; $coluna -lt $lado; $coluna++) {
+          if ($bits[$coluna] -eq '1') {
+            # +2% de sobreposicao: sem isso aparecem fios brancos entre os modulos
+            $g.FillRectangle($preto,
+              [float]($item.x + $coluna * $passo),
+              [float]($item.y + $linha * $passo),
+              [float]($passo * 1.02), [float]($passo * 1.02))
+          }
+        }
+      }
+    }
+  }
+
+  $script:indice++
+  $e.HasMorePages = ($script:indice -lt $script:paginas.Count)
+})
+
+$doc.Print()
+Write-Output "ok"
+`;
+
+/**
+ * Converte o layout para o que o PowerShell precisa: o QR já vem resolvido em
+ * linhas de "0" e "1", porque não existe biblioteca de QR do outro lado.
+ */
+function paginaParaGdi(etiqueta, medida) {
+  const QRCode = require("qrcode");
+  const layout = montarLayout(etiqueta, medida);
+  const itens = layout.itens.map((item) => {
+    /**
+     * A logo vai em faixas, e não a grade inteira: 176 × 40 pontos seriam sete mil
+     * retângulos por etiqueta atravessando o JSON até o PowerShell. As faixas
+     * viram poucas centenas, e desenham exatamente o mesmo.
+     */
+    if (item.tipo === "bitmap") {
+      return {
+        tipo: "logo",
+        x: item.x,
+        y: item.y,
+        largura: item.largura,
+        altura: item.altura,
+        colunas: item.colunas,
+        linhas: item.linhas,
+        faixas: faixasDoBitmap(item).map((f) => [f.linha, f.de, f.ate]),
+      };
+    }
+    if (item.tipo !== "qr") return item;
+    const qr = QRCode.create(item.conteudo, { errorCorrectionLevel: "M" });
+    const lado = qr.modules.size;
+    const bits = [];
+    for (let linha = 0; linha < lado; linha += 1) {
+      let texto = "";
+      for (let coluna = 0; coluna < lado; coluna += 1) {
+        texto += qr.modules.data[linha * lado + coluna] ? "1" : "0";
+      }
+      bits.push(texto);
+    }
+    return { tipo: "qr", x: item.x, y: item.y, lado: item.lado, modulos: lado, bits };
+  });
+  return { itens };
+}
+
+/** Manda as etiquetas para o driver. Uma página por etiqueta. */
+async function imprimirPeloDriver({ etiquetas, rolo, medida: medidaDada, impressora: nome }) {
+  if (process.platform !== "win32") {
+    throw new Error("A impressão pelo servidor só funciona no Windows.");
+  }
+  if (!nome) throw new Error("Nenhuma impressora escolhida em Configurações.");
+
+  const medida = medidaDada || medidaDoRolo(rolo);
+  const corpo = {
+    largura: medida.largura,
+    altura: medida.altura,
+    // Vazio = o script escolhe pela medida; com nome, o driver recebe exatamente ele
+    papelNome: medida.papelNome || "",
+    paginas: etiquetas.map((e) => paginaParaGdi(e, medida)),
+  };
+
+  const arquivo = path.join(os.tmpdir(), `taggo-etq-${Date.now()}.json`);
+  fs.writeFileSync(arquivo, JSON.stringify(corpo), "utf-8");
+  try {
+    // Etiquetadora por Wi-Fi pode demorar para responder na primeira etiqueta
+    await rodarPowerShell(PS_GDI, [nome, arquivo], 60);
+  } finally {
+    try {
+      fs.unlinkSync(arquivo);
+    } catch {}
+  }
+  return { ok: true, quantidade: etiquetas.length, via: "driver" };
+}
+
+/* ---------------------- Envio para a impressora ---------------------- */
+
+/**
+ * Script PowerShell que manda bytes CRUS para a impressora, pela API de spool do
+ * Windows. Precisa ser assim: `Out-Printer` e afins reprocessam o conteúdo pelo
+ * driver, o que destruiria os comandos TSPL. Também evita ter que compartilhar a
+ * impressora na rede, que seria a alternativa.
+ */
+const PS_RAW = `
+param([string]$Impressora, [string]$Arquivo)
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+public class Raw {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct DOCINFOW { [MarshalAs(UnmanagedType.LPWStr)] public string pDocName;
+    [MarshalAs(UnmanagedType.LPWStr)] public string pOutputFile;
+    [MarshalAs(UnmanagedType.LPWStr)] public string pDataType; }
+  [DllImport("winspool.Drv", EntryPoint="OpenPrinterW", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern bool OpenPrinter(string src, ref IntPtr hPrinter, IntPtr pd);
+  [DllImport("winspool.Drv", EntryPoint="ClosePrinter", SetLastError=true)]
+  public static extern bool ClosePrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint="StartDocPrinterW", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern bool StartDocPrinter(IntPtr hPrinter, int level, ref DOCINFOW di);
+  [DllImport("winspool.Drv", EntryPoint="EndDocPrinter", SetLastError=true)]
+  public static extern bool EndDocPrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint="StartPagePrinter", SetLastError=true)]
+  public static extern bool StartPagePrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint="EndPagePrinter", SetLastError=true)]
+  public static extern bool EndPagePrinter(IntPtr hPrinter);
+  [DllImport("winspool.Drv", EntryPoint="WritePrinter", SetLastError=true)]
+  public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int dwCount, ref int dwWritten);
+
+  public static bool Enviar(string impressora, byte[] bytes) {
+    IntPtr h = IntPtr.Zero;
+    if (!OpenPrinter(impressora.Normalize(), ref h, IntPtr.Zero)) return false;
+    DOCINFOW di = new DOCINFOW();
+    di.pDocName = "Tag.go - etiqueta";
+    di.pDataType = "RAW";
+    bool ok = false;
+    if (StartDocPrinter(h, 1, ref di)) {
+      if (StartPagePrinter(h)) {
+        IntPtr p = Marshal.AllocCoTaskMem(bytes.Length);
+        Marshal.Copy(bytes, 0, p, bytes.Length);
+        int escritos = 0;
+        ok = WritePrinter(h, p, bytes.Length, ref escritos);
+        Marshal.FreeCoTaskMem(p);
+        EndPagePrinter(h);
+      }
+      EndDocPrinter(h);
+    }
+    ClosePrinter(h);
+    return ok;
+  }
+}
+"@
+$bytes = [System.IO.File]::ReadAllBytes($Arquivo)
+if ([Raw]::Enviar($Impressora, $bytes)) { Write-Output "ok" } else { Write-Error "falhou ao enviar"; exit 1 }
+`;
+
+function rodarPowerShell(script, argumentos = [], segundos = 25) {
+  return new Promise((resolve, reject) => {
+    const arquivo = path.join(os.tmpdir(), `taggo-ps-${Date.now()}.ps1`);
+    fs.writeFileSync(arquivo, script, "utf-8");
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", arquivo, ...argumentos],
+      { timeout: segundos * 1000, windowsHide: true },
+      (erro, saida, erroSaida) => {
+        try {
+          fs.unlinkSync(arquivo);
+        } catch {}
+        if (erro) return reject(new Error((erroSaida || erro.message || "").trim()));
+        resolve(String(saida || "").trim());
+      }
+    );
+  });
+}
+
+/**
+ * Endereços desta máquina na rede local.
+ *
+ * É o que o celular precisa digitar. `localhost` no celular aponta para o próprio
+ * celular, não para o computador — é o erro mais comum de quem tenta usar o
+ * sistema pelo telefone.
+ */
+function enderecosDaRede(porta) {
+  const redes = os.networkInterfaces();
+  const achados = [];
+  for (const [nome, lista] of Object.entries(redes)) {
+    for (const item of lista || []) {
+      if (item.family !== "IPv4" || item.internal) continue;
+      achados.push({ interface: nome, ip: item.address, url: `http://${item.address}:${porta}` });
+    }
+  }
+  return achados;
+}
+
+/**
+ * Se existe regra de firewall liberando a porta.
+ *
+ * Sem isso o celular simplesmente não carrega a página, e não há mensagem de erro
+ * que ajude: o navegador do telefone só fica girando. Vale mais conferir e dizer
+ * do que deixar a pessoa achando que o sistema está fora do ar.
+ */
+async function firewallLiberado(porta) {
+  if (process.platform !== "win32") return { verificado: false };
+  try {
+    const saida = await rodarPowerShell(
+      `$r = Get-NetFirewallRule -DisplayName 'Tag.go*' -ErrorAction SilentlyContinue |
+         Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }
+       if ($r) { "sim" } else { "nao" }`,
+      [],
+      20
+    );
+    return { verificado: true, liberado: saida.trim().endsWith("sim"), porta };
+  } catch (err) {
+    return { verificado: false, erro: err.message };
+  }
+}
+
+/**
+ * Os papéis que o DRIVER daquela impressora oferece, com a medida real.
+ *
+ * Isso existe porque adivinhar papel foi o que cortou o QR. O script escolhia o
+ * papel "mais parecido" com a medida do rolo, por tolerância — e quando nenhum
+ * casava, montava um papel personalizado. Driver de etiquetadora costuma RECUSAR
+ * papel personalizado em silêncio e imprimir no papel que estava selecionado nele
+ * (muitas vezes uma etiqueta menor), o que corta tudo que passa do tamanho dela: no
+ * nosso desenho, exatamente o rodapé com a validade e o QR.
+ *
+ * Com a lista na mão, quem escolhe é o administrador, e a escolha é por NOME — que é
+ * o único jeito de o driver receber exatamente o que se pediu.
+ *
+ * As medidas do .NET vêm em centésimos de polegada; aqui já saem em mm.
+ */
+async function listarPapeis(nome) {
+  if (process.platform !== "win32") return { suportado: false, papeis: [] };
+  if (!nome) return { suportado: true, papeis: [] };
+  try {
+    const saida = await rodarPowerShell(
+      `Add-Type -AssemblyName System.Drawing
+       $s = New-Object System.Drawing.Printing.PrinterSettings
+       $s.PrinterName = '${nome.replace(/'/g, "''")}'
+       if (-not $s.IsValid) { Write-Error "impressora invalida"; exit 1 }
+       foreach ($p in $s.PaperSizes) { "$($p.PaperName)|$($p.Width)|$($p.Height)" }`,
+      [],
+      25
+    );
+    const papeis = saida
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((linha) => {
+        const [papelNome, largura, altura] = linha.split("|");
+        return {
+          nome: papelNome,
+          larguraMm: Number(((Number(largura) / 100) * 25.4).toFixed(1)),
+          alturaMm: Number(((Number(altura) / 100) * 25.4).toFixed(1)),
+        };
+      })
+      .filter((p) => p.nome && p.larguraMm > 0 && p.alturaMm > 0);
+    return { suportado: true, papeis };
+  } catch (err) {
+    return { suportado: true, papeis: [], erro: err.message };
+  }
+}
+
+/**
+ * A medida de desenho, juntando o rolo, o papel escolhido no driver e o ajuste fino.
+ *
+ * A `margemMm` é ajustável de propósito. A área imprimível de uma etiquetadora não
+ * é a etiqueta inteira — a QL-810W imprime 58 dos 62 mm da fita — e cada driver
+ * relata isso de um jeito. Em vez de eu adivinhar de longe, quem está na frente da
+ * impressora aumenta a folga até parar de cortar.
+ */
+function medidaDeImpressao(cfg = {}) {
+  const rolo = acharRolo(cfg.rolo);
+  const papel = cfg.papel && cfg.papel.larguraMm > 0 ? cfg.papel : null;
+  const margem = Number(cfg.margemMm) > 0 ? Number(cfg.margemMm) : rolo.margemMm;
+
+  // O papel do driver manda: é ele que define de fato onde a impressão cabe
+  const largura = papel ? papel.larguraMm : rolo.larguraMm;
+  const altura = papel ? papel.alturaMm : rolo.alturaMm;
+
+  return {
+    largura,
+    altura,
+    margem,
+    // O QR não pode passar de um terço da menor dimensão, senão não sobra etiqueta
+    qr: Math.min(rolo.qrMm, Math.min(largura, altura) / 3),
+    papelNome: papel ? papel.nome : "",
+    /**
+     * A LOGO VIAJA JUNTO COM A MEDIDA, e não por um caminho próprio.
+     *
+     * A medida já é o pacote que atravessa os três destinos de impressão — é
+     * ela que o PDF, o driver e a prévia recebem. Abrir um segundo parâmetro só
+     * para a logo criaria a chance de um destino receber e outro não, que é
+     * exatamente como o desenho da etiqueta divergiu no passado.
+     */
+    logo: logoLoja.daConfig(cfg),
+  };
+}
+
+/**
+ * O que está preso na fila daquela impressora.
+ *
+ * Isso existe porque um trabalho que falha no Windows não sai da fila sozinho: ele
+ * fica em erro e SEGURA todos os seguintes. Foi o que aconteceu ao trocar de
+ * impressora — o sistema mandou TSPL para uma Brother, ela recusou, e a partir dali
+ * nada mais imprimiu, nem depois de corrigido o modo. Sem poder ver e limpar a fila,
+ * a única saída seria reiniciar o serviço de impressão do Windows.
+ */
+async function filaDaImpressora(nome) {
+  if (process.platform !== "win32") return { suportado: false, trabalhos: [] };
+  if (!nome) return { suportado: true, trabalhos: [] };
+  try {
+    const saida = await rodarPowerShell(
+      `$j = Get-PrintJob -PrinterName '${nome.replace(/'/g, "''")}' -ErrorAction SilentlyContinue
+       if ($j) { $j | ForEach-Object { "$($_.Id)|$($_.JobStatus)|$($_.DocumentName)" } } else { "" }`,
+      [],
+      20
+    );
+    const trabalhos = saida
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((linha) => {
+        const [id, estado, documento] = linha.split("|");
+        return { id, estado: estado || "", documento: documento || "" };
+      });
+    return { suportado: true, trabalhos, comErro: trabalhos.some((t) => /error|blocked/i.test(t.estado)) };
+  } catch (err) {
+    return { suportado: true, trabalhos: [], erro: err.message };
+  }
+}
+
+/** Apaga a fila daquela impressora, para destravar o que ficou em erro. */
+async function limparFila(nome) {
+  if (process.platform !== "win32") {
+    throw new Error("Só funciona no Windows.");
+  }
+  if (!nome) throw new Error("Nenhuma impressora escolhida.");
+  const seguro = nome.replace(/'/g, "''");
+  const saida = await rodarPowerShell(
+    `$j = Get-PrintJob -PrinterName '${seguro}' -ErrorAction SilentlyContinue
+     $quantos = if ($j) { @($j).Count } else { 0 }
+     if ($quantos -gt 0) { $j | Remove-PrintJob -ErrorAction SilentlyContinue }
+     Write-Output $quantos`,
+    [],
+    25
+  );
+  return { ok: true, removidos: Number(String(saida).trim()) || 0 };
+}
+
+/** Impressoras instaladas no Windows, para a tela oferecer uma lista. */
+async function listar() {
+  if (process.platform !== "win32") {
+    return { suportado: false, motivo: "A impressão pelo servidor só funciona no Windows.", impressoras: [] };
+  }
+  try {
+    const saida = await rodarPowerShell(
+      `Get-Printer | Select-Object -ExpandProperty Name`,
+      [],
+      20
+    );
+    const impressoras = saida
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return { suportado: true, impressoras };
+  } catch (err) {
+    return { suportado: true, impressoras: [], erro: err.message };
+  }
+}
+
+/** Manda os bytes para a impressora escolhida. */
+async function enviarBruto(impressora, conteudo) {
+  if (process.platform !== "win32") {
+    throw new Error("A impressão pelo servidor só funciona no Windows.");
+  }
+  if (!impressora) throw new Error("Nenhuma impressora escolhida em Configurações.");
+
+  const arquivo = path.join(os.tmpdir(), `taggo-etiqueta-${Date.now()}.prn`);
+  fs.writeFileSync(arquivo, conteudo, "binary");
+  try {
+    await rodarPowerShell(PS_RAW, [impressora, arquivo]);
+  } finally {
+    try {
+      fs.unlinkSync(arquivo);
+    } catch {}
+  }
+  return true;
+}
+
+/**
+ * Imprime. O CAMINHO é decidido pelo rolo, não por quem chamou.
+ *
+ * O rolo carrega o `modo` porque rolo e impressora andam juntos: o DK-2205 só existe
+ * na Brother, que precisa do driver; o 60 × 60 pré-cortado é da Tomate, que fala
+ * TSPL. Assim ninguém precisa lembrar de trocar dois ajustes ao trocar de máquina —
+ * foi justamente isso que travou a impressão quando a impressora mudou.
+ */
+async function imprimir({ etiqueta, etiquetas, tamanho, rolo, medida, quantidade = 1, impressora }) {
+  const escolhido = acharRolo(rolo || tamanho);
+  const lista = Array.isArray(etiquetas) && etiquetas.length ? etiquetas : [etiqueta];
+
+  /**
+   * A logo vem dentro da medida. Sem medida — que acontece quando quem chama só
+   * informou o rolo — a etiqueta sai como sempre saiu, sem logo. Ausência de
+   * marca é um desfecho aceitável; erro de impressão no meio do serviço não é.
+   */
+  const logo = (medida && medida.logo) || null;
+
+  if (escolhido.modo === "driver") {
+    // Repetição vira páginas: o driver imprime uma por etiqueta
+    const paginas = [];
+    for (const item of lista) {
+      for (let i = 0; i < Math.max(1, Math.floor(quantidade)); i += 1) paginas.push(item);
+    }
+    const r = await imprimirPeloDriver({
+      etiquetas: paginas,
+      rolo: escolhido.id,
+      medida,
+      impressora,
+    });
+    return { ...r, rolo: escolhido.id, tamanho: escolhido.id };
+  }
+
+  let bytes = 0;
+  for (const item of lista) {
+    const comandos = montarTSPL(item, escolhido.id, quantidade, logo);
+    await enviarBruto(impressora, comandos);
+    bytes += comandos.length;
+  }
+  return {
+    ok: true,
+    via: "tspl",
+    rolo: escolhido.id,
+    tamanho: escolhido.id,
+    quantidade: lista.length * quantidade,
+    bytes,
+  };
+}
+
+/** Etiqueta de teste, para descobrir se a impressora entende TSPL. */
+async function imprimirTeste({ tamanho, rolo, medida, impressora }) {
+  const t = acharRolo(rolo || tamanho);
+  const exemplo = {
+    id: "TESTE12345",
+    productNome: "TESTE DE IMPRESSAO",
+    lote: "T-001",
+    peso: `1 kg`,
+    fornecedor: "Tag.go",
+    sif: "",
+    dataManipulacao: new Date().toISOString().slice(0, 10),
+    validade: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
+    responsavel: "Teste",
+  };
+  const r = await imprimir({ etiqueta: exemplo, rolo: t.id, medida, quantidade: 1, impressora });
+  return { ok: true, rolo: t.id, tamanho: t.id, via: r.via, nomeDoRolo: t.nome };
+}
+
+module.exports = {
+  ROLOS,
+  ROLO_PADRAO,
+  acharRolo,
+  medidaDoRolo,
+  TAMANHOS,
+  TAMANHO_PADRAO,
+  PONTOS_POR_MM,
+  FONTES,
+  acharTamanho,
+  montarTSPL,
+  listar,
+  imprimir,
+  imprimirPeloDriver,
+  imprimirTeste,
+  paginaParaGdi,
+  enderecosDaRede,
+  firewallLiberado,
+  filaDaImpressora,
+  limparFila,
+  listarPapeis,
+  medidaDeImpressao,
+};

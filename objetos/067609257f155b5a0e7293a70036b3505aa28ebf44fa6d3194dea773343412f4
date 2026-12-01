@@ -1,0 +1,482 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  SPEC.GO — fichas técnicas
+ * ============================================================
+ *
+ * Regra inegociável deste arquivo: toda rota que lê ou muda uma ficha passa
+ * por `auth.exigir(...)` antes de tocar em qualquer dado. Uma tela pode (e
+ * deve) esconder botões de quem não tem "fichas.editar", mas isso é só
+ * conforto visual — "a trava que vale é a do servidor" (mesma regra de
+ * src/routes/produtos.js).
+ *
+ * O custo nunca é lido de um campo salvo na ficha: é recalculado na hora, a
+ * cada GET, a partir de `dados.produtos`/`dados.movimentacoes` (ver
+ * servico/custoFicha.js e servico/custoInsumo.js). Congelar o custo no dia em
+ * que a ficha foi criada é exatamente o defeito que esta integração existe
+ * para evitar — é por isso que a ficha salva a RECEITA (produtoId, quantidade,
+ * unidade), nunca um preço calculado.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto, num, chave } = require("../util");
+const { calcularCustoFicha, custoPorPorcao, arredondarMoeda } = require("../servico/custoFicha");
+const { criarResolvedorCustoInsumo } = require("../servico/custoInsumo");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/**
+ * Fator de markup usado quando a ficha não tem um fator próprio
+ * (`precificacao.fatorOverride`) — ver GET /config e PUT /config, mais
+ * abaixo. É o mesmo valor-padrão que o Rito usava (3x), só que aqui ele é
+ * UM NÚMERO SÓ, guardado em `dados.config` (não um cadastro de insumo com
+ * planilha de preço — essa parte do Rito não foi trazida: o custo já vem
+ * de verdade do Tag.go, então não existe preço de insumo pra pesquisar).
+ */
+const FATOR_MARKUP_PADRAO = 3;
+
+/**
+ * Teto de tamanho para cada foto (string base64, com o prefixo
+ * "data:image/...;base64,"). Não existe Firebase Storage aqui — a foto vai
+ * dentro do próprio documento da ficha (data.json ou Firestore), do mesmo
+ * jeito que o resto do sistema guarda tudo num processo só. Sem teto, uma
+ * foto de celular em resolução cheia (vários MB) infla o arquivo inteiro do
+ * restaurante por uma ficha só.
+ *
+ * Mesmo molde de src/logo.js (prefixo "data:image/", bytes calculados do
+ * próprio base64 — 4/3 maior que o arquivo real — e nunca um limite em
+ * caracteres "no olho").
+ *
+ * 300KB, NÃO 650KB: uma ficha pode ter DUAS fotos (prato + ficha
+ * manuscrita), e o corpo da requisição inteiro tem teto de 1MB
+ * (`express.json({ limit: "1mb" })`, em src/app.js). Duas fotos em
+ * base64 (que já pesa 4/3 do arquivo) mais o resto dos campos da ficha
+ * têm que caber nesse 1MB — 650KB × 2 já passaria sozinho, sem sobrar
+ * nada pro JSON. 300KB × 2 fotos ≈ 800KB em base64, com folga para o
+ * resto do corpo.
+ */
+const FOTO_MAXIMO_BYTES = 300 * 1024;
+
+/** Mesma lista de src/routes/produtos.js — um produto criado a partir de uma
+ * ficha usa as mesmas unidades que qualquer produto do Tag.go. */
+const UNIDADES_PRODUTO = ["kg", "g", "un", "l", "ml", "maço", "bdj", "rolo", "fardo", "folha"];
+
+/** O retrato do produto vinculado que a tela do Spec.go precisa: o bastante
+ * para mostrar estoque/custo médio, nunca o cadastro inteiro. */
+function resumoProduto(produto) {
+  return {
+    id: produto.id,
+    nome: produto.nome,
+    unidade: produto.unidade,
+    custoMedio: produto.custoMedio ?? 0,
+    estoqueAtual: produto.estoqueAtual ?? 0,
+    ativo: produto.ativo !== false,
+  };
+}
+
+/**
+ * Resolve o vínculo da ficha com o catálogo de produtos pra devolver no GET.
+ * Um vínculo pode apontar pra um produto que foi desativado (ou nunca
+ * existiu, se alguém mexeu direto no banco) — nesse caso devolve
+ * `ausente: true` em vez de quebrar, pra tela avisar sem derrubar a ficha
+ * inteira.
+ */
+async function resolverProdutoVinculado(dados, ficha) {
+  if (!ficha.produtoVinculadoId) return null;
+  const produto = await dados.produtos.achar(ficha.produtoVinculadoId);
+  if (!produto || produto.ativo === false) {
+    return { id: ficha.produtoVinculadoId, nome: ficha.produtoVinculadoNome || "", ausente: true };
+  }
+  return resumoProduto(produto);
+}
+
+/**
+ * Confere uma foto enviada pela tela do Spec.go. Devolve uma frase de erro
+ * (para a rota responder 400) ou `null` quando está tudo bem — nunca lança:
+ * o handler que chama decide o status, porque o tratador de erro genérico
+ * de src/app.js esconde a mensagem real e sempre devolve 500.
+ */
+function erroDaFoto(valor, nomeCampo) {
+  if (valor === undefined || valor === null || valor === "") return null;
+  if (typeof valor !== "string" || !/^data:image\//.test(valor)) {
+    return `${nomeCampo} precisa ser uma imagem.`;
+  }
+  const virgula = valor.indexOf(",");
+  const bytes = Math.floor(((valor.length - (virgula + 1)) * 3) / 4);
+  if (bytes > FOTO_MAXIMO_BYTES) {
+    return `${nomeCampo} ficou grande demais. Use uma versão menor que ${Math.round(FOTO_MAXIMO_BYTES / 1024)}KB.`;
+  }
+  return null;
+}
+
+/**
+ * Limpa o corpo recebido para o formato que `dados.fichas` grava.
+ *
+ * `atual` é a ficha que já existia (update) ou `{}` (create) — mesmo padrão
+ * de `limpar()` em src/routes/produtos.js: campo ausente no corpo mantém o
+ * que já estava, campo presente (mesmo vazio) sobrescreve.
+ *
+ * Categoria/etapa/tipo/origem/validade/armazenamento são TEXTO LIVRE, não
+ * uma lista travada no servidor — a tela sugere valores (datalist), mas não
+ * trava, porque o próprio `cardapio` já é texto livre neste sistema (ver
+ * testes/fichas-modulo.js, que usa "Padaria" sem esse valor existir em
+ * lista nenhuma) e seria inconsistente travar os campos vizinhos.
+ */
+function limpar(corpo, atual = {}) {
+  const limpo = {};
+
+  limpo.nome = corpo.nome !== undefined ? texto(corpo.nome) : atual.nome || "";
+  limpo.cardapio = corpo.cardapio !== undefined ? texto(corpo.cardapio) : atual.cardapio || "";
+  limpo.categoria = corpo.categoria !== undefined ? texto(corpo.categoria) : atual.categoria || "";
+  limpo.etapa = corpo.etapa !== undefined ? texto(corpo.etapa) : atual.etapa || "";
+  limpo.tipo = corpo.tipo !== undefined ? texto(corpo.tipo) : atual.tipo || "";
+  limpo.origem = corpo.origem !== undefined ? texto(corpo.origem) : atual.origem || "";
+  limpo.ehBase = corpo.ehBase !== undefined ? !!corpo.ehBase : atual.ehBase || false;
+  limpo.tempo = corpo.tempo !== undefined ? num(corpo.tempo, null) : atual.tempo ?? null;
+  limpo.validade = corpo.validade !== undefined ? texto(corpo.validade) : atual.validade || "";
+  limpo.armazenamento =
+    corpo.armazenamento !== undefined ? texto(corpo.armazenamento) : atual.armazenamento || "";
+  limpo.obs = corpo.obs !== undefined ? texto(corpo.obs) : atual.obs || "";
+
+  limpo.rendimento =
+    corpo.rendimento !== undefined
+      ? {
+          porcoes: num(corpo.rendimento?.porcoes, null) || null,
+          // pesoTotalG alimenta o custo-por-grama quando esta ficha é usada
+          // como sub-receita de outra (ver servico/custoFicha.js) — nunca
+          // remover sem olhar lá antes.
+          pesoTotalG: num(corpo.rendimento?.pesoTotalG, null) || null,
+          pesoPorcao: num(corpo.rendimento?.pesoPorcao, null) || null,
+          unidadePorcao: texto(corpo.rendimento?.unidadePorcao) || "un",
+        }
+      : atual.rendimento || {};
+
+  limpo.alergenos = corpo.alergenos !== undefined ? corpo.alergenos : atual.alergenos || [];
+
+  // Passo a passo é uma LISTA ordenada (um item por passo), não um texto
+  // corrido — é assim que a tela deixa reordenar/remover passo a passo, e é
+  // assim que a ficha impressa numera (ver buildPfCard no antigo Rito).
+  limpo.passos =
+    corpo.passos !== undefined
+      ? (Array.isArray(corpo.passos) ? corpo.passos : []).map((p) => texto(p)).filter(Boolean)
+      : atual.passos || [];
+
+  // Erro de tamanho/formato de foto é checado por quem chama (ver
+  // erroDaFoto() + validação explícita no POST/PUT abaixo) — aqui já se
+  // assume que passou, e só se copia o valor.
+  limpo.fotoPrato = corpo.fotoPrato !== undefined ? corpo.fotoPrato || null : atual.fotoPrato || null;
+  limpo.fotoFicha = corpo.fotoFicha !== undefined ? corpo.fotoFicha || null : atual.fotoFicha || null;
+
+  // Precificação: custo vem de verdade do Tag.go (nunca daqui); isto aqui é
+  // só o fator de markup e o preço praticado, pra calcular o sugerido —
+  // ver GET /:id, onde a conta de verdade acontece.
+  limpo.precificacao =
+    corpo.precificacao !== undefined
+      ? {
+          fatorOverride: num(corpo.precificacao?.fatorOverride, null) || null,
+          precoVenda: num(corpo.precificacao?.precoVenda, null) || null,
+        }
+      : atual.precificacao || { fatorOverride: null, precoVenda: null };
+
+  // Ingredientes vêm como lista fechada do corpo quando presentes — não dá
+  // para fazer merge item a item sem um id estável por linha, e forçar um
+  // id inventaria identidade que a tela nunca pediu.
+  limpo.ingredientes =
+    corpo.ingredientes !== undefined
+      ? (Array.isArray(corpo.ingredientes) ? corpo.ingredientes : []).map((ing) => ({
+          produtoId: ing.produtoId || null,
+          subReceitaId: ing.subReceitaId || null,
+          nomeExibicao: texto(ing.nomeExibicao),
+          quantidadeBruta: num(ing.quantidadeBruta, 0),
+          unidade: texto(ing.unidade),
+          fatorCorrecao: ing.fatorCorrecao != null ? num(ing.fatorCorrecao, null) : null,
+          indiceCoccao: ing.indiceCoccao != null ? num(ing.indiceCoccao, null) : null,
+          precoMercadoFallback: ing.precoMercadoFallback != null ? num(ing.precoMercadoFallback, null) : null,
+          unidadeFallback: ing.unidadeFallback ? texto(ing.unidadeFallback) : null,
+        }))
+      : atual.ingredientes || [];
+
+  return limpo;
+}
+
+/**
+ * CONFIG DO SPEC.GO (hoje só o fator de markup padrão) — rotas LITERAIS,
+ * por isso precisam vir ANTES de "/:id": o Express testa na ordem em que as
+ * rotas foram montadas, e "/:id" bateria com "config" como se fosse um id.
+ */
+router.get(
+  "/config",
+  auth.exigir("fichas.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const cfg = await dados.config.ler();
+    const fatorMarkupPadrao = num(cfg.fichasFatorMarkupPadrao, null) || FATOR_MARKUP_PADRAO;
+    res.json({ fatorMarkupPadrao });
+  })
+);
+
+router.put(
+  "/config",
+  auth.exigir("fichas.editar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const fator = num(req.body?.fatorMarkupPadrao, null);
+    if (!fator || fator <= 0) {
+      return res.status(400).json({ error: "O fator de markup precisa ser um número maior que zero." });
+    }
+    await dados.config.salvar({ fichasFatorMarkupPadrao: fator });
+    res.json({ fatorMarkupPadrao: fator });
+  })
+);
+
+/**
+ * REORDENAR — a tela manda a lista de ids na ordem em que ficaram depois de
+ * arrastar um cartão, e cada ficha grava o próprio índice em `ordem`. Não é
+ * um PATCH em "/:id" de propósito: mudar a posição de uma ficha quase
+ * sempre move as outras também, e isto grava a leva inteira numa chamada só
+ * — uma por ficha seria uma gravação de arquivo inteira a cada uma.
+ */
+router.patch(
+  "/ordenar",
+  auth.exigir("fichas.editar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    let ordem = 0;
+    for (const id of ids) {
+      const existente = await dados.fichas.achar(texto(id));
+      if (existente) await dados.fichas.atualizar(existente.id, { ordem });
+      ordem += 1;
+    }
+    res.json({ ok: true });
+  })
+);
+
+router.get(
+  "/",
+  auth.exigir("fichas.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const fichas = await dados.fichas.listar({ cardapio: texto(req.query.cardapio) || undefined });
+    res.json({ fichas });
+  })
+);
+
+router.get(
+  "/:id",
+  auth.exigir("fichas.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const ficha = await dados.fichas.achar(req.params.id);
+    if (!ficha) return res.status(404).json({ error: "Ficha não encontrada" });
+
+    const resolvedor = criarResolvedorCustoInsumo({ dados });
+    const custo = await calcularCustoFicha(ficha, {
+      custoDoInsumo: resolvedor.custoDoInsumo,
+      buscarFicha: (id) => dados.fichas.achar(id),
+    });
+    const custoPorcao = custoPorPorcao(custo, ficha.rendimento);
+
+    /**
+     * PRECIFICAÇÃO: sugerido = custo real da porção × fator de markup
+     * (próprio da ficha, ou o padrão do sistema). markupReal = quanto o
+     * preço praticado está sobre o custo real. Isto é a "conta que vale é
+     * a do servidor" de novo — a mesma regra do custo, aplicada ao preço:
+     * ninguém calcula isto na tela e manda o resultado pronto.
+     */
+    const cfg = await dados.config.ler();
+    const fatorPadrao = num(cfg.fichasFatorMarkupPadrao, null) || FATOR_MARKUP_PADRAO;
+    const precificacaoFicha = ficha.precificacao || {};
+    const fator = num(precificacaoFicha.fatorOverride, null) || fatorPadrao;
+    const precoVenda = num(precificacaoFicha.precoVenda, null);
+    const precoSugerido = custoPorcao != null ? arredondarMoeda(custoPorcao * fator) : null;
+    const markupReal = custoPorcao && precoVenda ? arredondarMoeda(precoVenda / custoPorcao) : null;
+
+    const produtoVinculado = await resolverProdutoVinculado(dados, ficha);
+
+    res.json({
+      ficha,
+      custo,
+      custoPorPorcao: custoPorcao,
+      precificacao: { fator, fatorPadrao, precoSugerido, precoVenda: precoVenda || null, markupReal },
+      produtoVinculado,
+    });
+  })
+);
+
+/**
+ * VÍNCULO COM O TAG.GO — a ficha passa a apontar para um produto do catálogo
+ * de estoque, e esse produto é quem recebe etiqueta/entrada quando um lote
+ * desta ficha é produzido (recebimento manual em src/routes/produtos.js e
+ * src/routes/recebimentos.js — nenhuma rota nova para "produzir": o lote vira
+ * estoque pelo mesmo caminho que qualquer insumo, só que a origem é a cozinha
+ * em vez de uma nota fiscal).
+ *
+ * A ficha NUNCA guarda custo do produto aqui — só o vínculo (id). O custo
+ * mostrado em cada ficha (campo `custo` acima) continua sendo o da RECEITA,
+ * calculado a partir dos ingredientes; o produto vinculado é só a ponte para
+ * o estoque físico do que ESTA ficha produz, e tem o custo médio dele
+ * próprio, separado.
+ *
+ * Duas rotas, não um campo solto em PUT /:id: ligar/desligar é uma decisão
+ * de catálogo (precisa enxergar — ou criar — produto do Tag.go), diferente
+ * de editar nome/ingrediente/passo, que é só "fichas.editar". Mesmo padrão
+ * de /config e /ordenar: ação com regra própria ganha rota própria.
+ */
+router.put(
+  "/:id/produto",
+  auth.exigir("fichas.editar"),
+  auth.exigir("produtos.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const ficha = await dados.fichas.achar(req.params.id);
+    if (!ficha) return res.status(404).json({ error: "Ficha não encontrada" });
+
+    const corpo = req.body || {};
+    let produto;
+
+    if (corpo.criarNovo) {
+      const permissoes = (req.usuario && req.usuario.permissoes) || [];
+      if (!permissoes.includes("produtos.cadastrar")) {
+        return res.status(403).json({ error: "Falta a permissão produtos.cadastrar para criar um produto novo." });
+      }
+
+      const nome = texto(ficha.nome);
+      const ativos = await dados.produtos.listar();
+      const jaExiste = ativos.find((p) => chave(p.nome) === chave(nome));
+      if (jaExiste) {
+        return res.status(400).json({
+          error: `Já existe um produto ativo chamado "${jaExiste.nome}" — vincule a ele em vez de criar outro.`,
+          produtoExistenteId: jaExiste.id,
+        });
+      }
+
+      const unidade = UNIDADES_PRODUTO.includes(corpo.unidade) ? corpo.unidade : "un";
+      produto = await dados.produtos.criar({
+        id: uid(),
+        nome,
+        unidade,
+        conservacao: "refrigerado",
+        sif: "",
+        categoriaId: null,
+        categoria: "",
+        fornecedorId: null,
+        fornecedor: "",
+        localId: null,
+        localNome: "",
+        validadeOriginalDias: 7,
+        validadeManipuladaDias: 3,
+        estoqueMinimo: 0,
+        porcoesPadrao: [],
+        estoqueAtual: 0,
+        custoMedio: 0,
+        ativo: true,
+        origemTipo: "ficha",
+        origemFichaId: ficha.id,
+        criadoEm: agora(),
+      });
+    } else {
+      const produtoId = texto(corpo.produtoId);
+      if (!produtoId) return res.status(400).json({ error: "Informe produtoId ou criarNovo." });
+      produto = await dados.produtos.achar(produtoId);
+      if (!produto || produto.ativo === false) {
+        return res.status(400).json({ error: "Produto não encontrado (ou está desativado)." });
+      }
+    }
+
+    const atualizada = await dados.fichas.atualizar(ficha.id, {
+      produtoVinculadoId: produto.id,
+      produtoVinculadoNome: produto.nome,
+    });
+    res.json({ ficha: atualizada, produtoVinculado: resumoProduto(produto) });
+  })
+);
+
+router.delete(
+  "/:id/produto",
+  auth.exigir("fichas.editar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const ficha = await dados.fichas.achar(req.params.id);
+    if (!ficha) return res.status(404).json({ error: "Ficha não encontrada" });
+
+    const atualizada = await dados.fichas.atualizar(ficha.id, {
+      produtoVinculadoId: null,
+      produtoVinculadoNome: "",
+    });
+    res.json({ ficha: atualizada });
+  })
+);
+
+router.post(
+  "/",
+  auth.exigir("fichas.editar"),
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const erroFoto = erroDaFoto(corpo.fotoPrato, "A foto do prato") || erroDaFoto(corpo.fotoFicha, "A foto da ficha");
+    if (erroFoto) return res.status(400).json({ error: erroFoto });
+
+    const dados = usar();
+    const limpos = limpar(corpo);
+    if (!limpos.nome) return res.status(400).json({ error: "Nome da ficha é obrigatório" });
+
+    // ordem entra no fim da lista — a mesma regra do Rito: ficha nova (ou
+    // duplicada) aparece depois das que já existiam, nunca no meio.
+    const todas = await dados.fichas.listar();
+    const proximaOrdem = todas.reduce((maior, f) => Math.max(maior, num(f.ordem, -1)), -1) + 1;
+
+    const ficha = await dados.fichas.criar({
+      ...limpos,
+      id: uid(),
+      ordem: proximaOrdem,
+      criadoPor: req.usuario.id,
+      criadoPorNome: req.usuario.nome,
+      criadoEm: agora(),
+    });
+    res.status(201).json({ ficha });
+  })
+);
+
+router.put(
+  "/:id",
+  auth.exigir("fichas.editar"),
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const erroFoto = erroDaFoto(corpo.fotoPrato, "A foto do prato") || erroDaFoto(corpo.fotoFicha, "A foto da ficha");
+    if (erroFoto) return res.status(400).json({ error: erroFoto });
+
+    const dados = usar();
+    const existente = await dados.fichas.achar(req.params.id);
+    if (!existente) return res.status(404).json({ error: "Ficha não encontrada" });
+
+    const limpos = limpar(corpo, existente);
+    if (!limpos.nome) return res.status(400).json({ error: "Nome da ficha é obrigatório" });
+
+    const ficha = await dados.fichas.atualizar(existente.id, {
+      ...limpos,
+      atualizadoPor: req.usuario.id,
+      atualizadoPorNome: req.usuario.nome,
+      atualizadoEm: agora(),
+    });
+    res.json({ ficha });
+  })
+);
+
+router.delete(
+  "/:id",
+  auth.exigir("fichas.editar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const existente = await dados.fichas.achar(req.params.id);
+    if (!existente) return res.status(404).json({ error: "Ficha não encontrada" });
+    await dados.fichas.excluir(existente.id);
+    res.json({ ok: true });
+  })
+);
+
+module.exports = router;

@@ -1,0 +1,192 @@
+"use strict";
+
+/**
+ * RELATÓRIO DE COMPRAS.
+ *
+ * Não é uma coleção nova, nem um cálculo que o recebimento grava: é uma
+ * LEITURA do que já existe em `recebimentos` (mesma fonte do custo médio),
+ * agrupada por produto. "A conta que vale é a do servidor" — igual à
+ * Análise/CMV: a tela nunca soma nada sozinha, só mostra o que a rota manda.
+ *
+ * Por produto, o que uma pessoa decidindo onde comprar quer ver:
+ *   - quanto já foi comprado (quantidade e valor)
+ *   - o preço médio PAGO (diferente do custo médio em estoque: este é só a
+ *     média do que entrou, sem descontar o que já saiu)
+ *   - o menor preço já pago, e de quem
+ *   - o último preço pago, e de quem
+ *   - que marcas e que fornecedores já passaram por aqui
+ *
+ * Isto substitui a aba "Insumos/Bebidas/Embalagens" de uma planilha de
+ * controle de compras — com a vantagem de nascer sozinho a cada recebimento
+ * lançado, em vez de alguém copiar número de nota para dentro de uma célula.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { texto, dinheiro } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin, auth.exigir("relatorios.ver"));
+
+/**
+ * Agrupa o livro de recebimentos por produto.
+ *
+ * Recebe as duas listas já lidas (recebimentos e produtos) em vez de lê-las
+ * aqui dentro, para a mesma função servir a lista inteira e o detalhe de um
+ * produto só sem duplicar a leitura.
+ */
+function resumirPorProduto(recebimentos, produtosPorId) {
+  const porProduto = new Map();
+
+  // Mais recente primeiro facilita "último preço" — mas soma e mínimo não
+  // dependem de ordem, então a função funciona do mesmo jeito nos dois casos.
+  const ordenados = [...recebimentos].sort((a, b) =>
+    String(b.dataRecebimento || "").localeCompare(String(a.dataRecebimento || "")) ||
+    String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
+  );
+
+  for (const r of ordenados) {
+    if (!porProduto.has(r.productId)) {
+      porProduto.set(r.productId, {
+        productId: r.productId,
+        productNome: r.productNome,
+        unidade: r.unidade,
+        quantidadeTotal: 0,
+        valorTotal: 0,
+        numeroCompras: 0,
+        menor: null,
+        ultimo: null,
+        marcas: new Set(),
+        fornecedores: new Set(),
+        itens: [],
+      });
+    }
+    const g = porProduto.get(r.productId);
+
+    g.quantidadeTotal += Number(r.quantidade) || 0;
+    g.valorTotal += Number(r.valorNF) || 0;
+    g.numeroCompras += 1;
+    if (r.marca) g.marcas.add(r.marca);
+    if (r.fornecedor && r.fornecedor !== "—") g.fornecedores.add(r.fornecedor);
+
+    if (!g.ultimo) {
+      // O primeiro desta lista (já ordenada do mais novo pro mais velho) é o último pago
+      g.ultimo = {
+        preco: r.custoUnitario,
+        fornecedor: r.fornecedor,
+        data: r.dataRecebimento,
+        numeroNF: r.numeroNF,
+      };
+    }
+    if (!g.menor || Number(r.custoUnitario) < Number(g.menor.preco)) {
+      g.menor = {
+        preco: r.custoUnitario,
+        fornecedor: r.fornecedor,
+        data: r.dataRecebimento,
+        numeroNF: r.numeroNF,
+      };
+    }
+
+    g.itens.push({
+      data: r.dataRecebimento,
+      numeroNF: r.numeroNF,
+      fornecedor: r.fornecedor,
+      marca: r.marca || "",
+      embalagem: r.embalagem || "",
+      quantidade: r.quantidade,
+      unidade: r.unidade,
+      valorNF: r.valorNF,
+      custoUnitario: r.custoUnitario,
+    });
+  }
+
+  return [...porProduto.values()].map((g) => {
+    const produto = produtosPorId.get(g.productId);
+    return {
+      productId: g.productId,
+      productNome: produto ? produto.nome : g.productNome,
+      categoria: produto ? produto.categoria || "" : "",
+      categoriaId: produto ? produto.categoriaId || "" : "",
+      unidade: g.unidade,
+      ativo: produto ? produto.ativo !== false : true,
+      quantidadeTotal: g.quantidadeTotal,
+      valorTotal: dinheiro(g.valorTotal),
+      numeroCompras: g.numeroCompras,
+      precoMedioPago: g.quantidadeTotal > 0 ? dinheiro(g.valorTotal / g.quantidadeTotal) : 0,
+      custoMedioAtual: produto ? produto.custoMedio || 0 : 0,
+      menorPreco: g.menor,
+      ultimoPreco: g.ultimo,
+      marcas: [...g.marcas].sort(),
+      fornecedores: [...g.fornecedores].sort(),
+      itens: g.itens,
+    };
+  });
+}
+
+router.get(
+  "/compras",
+  rota(async (req, res) => {
+    const [recebimentos, produtos] = await Promise.all([
+      usar().recebimentos.listar({}),
+      usar().produtos.listar({ incluirInativos: true }),
+    ]);
+    const produtosPorId = new Map(produtos.map((p) => [p.id, p]));
+
+    let resumo = resumirPorProduto(recebimentos, produtosPorId);
+
+    const categoriaId = texto(req.query.categoriaId);
+    if (categoriaId) resumo = resumo.filter((r) => r.categoriaId === categoriaId);
+
+    const busca = texto(req.query.q).toLowerCase();
+    if (busca) resumo = resumo.filter((r) => r.productNome.toLowerCase().includes(busca));
+
+    if (req.query.inativos !== "1") resumo = resumo.filter((r) => r.ativo !== false);
+
+    // Tira a lista de itens na listagem — ela só interessa no detalhe de um produto,
+    // e mandar os itens de todos os produtos a cada carregamento é peso à toa.
+    resumo = resumo
+      .map(({ itens, ...resto }) => resto)
+      .sort((a, b) => a.productNome.localeCompare(b.productNome, "pt-BR"));
+
+    res.json(resumo);
+  })
+);
+
+router.get(
+  "/compras/:productId",
+  rota(async (req, res) => {
+    const [recebimentos, produtos] = await Promise.all([
+      usar().recebimentos.listar({}),
+      usar().produtos.listar({ incluirInativos: true }),
+    ]);
+    const produtosPorId = new Map(produtos.map((p) => [p.id, p]));
+
+    const doProduto = recebimentos.filter((r) => r.productId === req.params.productId);
+    if (doProduto.length === 0) {
+      const produto = produtosPorId.get(req.params.productId);
+      if (!produto) return res.status(404).json({ error: "Produto não encontrado" });
+      return res.json({
+        productId: produto.id,
+        productNome: produto.nome,
+        categoria: produto.categoria || "",
+        unidade: produto.unidade,
+        quantidadeTotal: 0,
+        valorTotal: 0,
+        numeroCompras: 0,
+        precoMedioPago: 0,
+        menorPreco: null,
+        ultimoPreco: null,
+        marcas: [],
+        fornecedores: [],
+        itens: [],
+      });
+    }
+
+    const [resumo] = resumirPorProduto(doProduto, produtosPorId);
+    res.json(resumo);
+  })
+);
+
+module.exports = router;

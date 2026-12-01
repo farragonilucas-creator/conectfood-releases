@@ -1,0 +1,268 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  BACKUP COMPLETO — todos os módulos num arquivo só
+ * ============================================================
+ *
+ * Um arquivo leva a casa inteira: a base do ConectFOOD (produtos, pessoas,
+ * recebimentos, etiquetas...), o Financeiro (notas da SEFAZ, lançamentos) e o
+ * Time.go (marcações e fotos). Qualquer pasta nova de módulo em DATA_DIR entra
+ * sozinha — não há lista de módulos para lembrar de atualizar.
+ *
+ * FORMATO: um ZIP com `manifesto.json` (sha256 de cada arquivo, versão, contagens),
+ * `store.json` (a base lógica, a mesma do backup normal) e `arquivos/...` (a
+ * árvore de DATA_DIR). Quando há senha, o ZIP é cifrado com AES-256-GCM, chave
+ * derivada por scrypt. Sem a senha o arquivo não abre — e a senha errada ou um
+ * byte trocado são recusados antes de qualquer coisa ser gravada.
+ *
+ * CREDENCIAIS BANCÁRIAS (fin/config.json) ficam FORA por padrão. Entram só quando
+ * a pessoa pede, e nesse caso o arquivo é obrigatoriamente cifrado. A cópia
+ * automática nunca leva credenciais.
+ */
+
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const zip = require("./zip");
+const planilhaLer = require("./planilhaLer");
+
+const FORMATO = "TGBK";
+const VERSAO_FORMATO = 1;
+const TAM_SAL = 16;
+const TAM_IV = 12;
+const TAM_TAG = 16;
+const CABECALHO = FORMATO.length + 1 + TAM_SAL + TAM_IV + TAM_TAG;
+
+/** Nomes que nunca entram: cópias antigas e arquivos temporários da própria base. */
+function excluido(relativo, incluirCredenciais) {
+  const partes = relativo.split(/[\\/]/);
+  if (partes[0] === "backups") return true;
+  if (partes[0] === "data.json" || partes[0] === "data.json.tmp") return true;
+  if (partes[0].startsWith("data.json.corrompido")) return true;
+  if (partes[0] === "fin" && partes[1] === "backups") return true;
+  if (partes.join("/") === "fin/config.json" && !incluirCredenciais) return true;
+  return false;
+}
+
+/** Lista todos os arquivos de DATA_DIR que entram no backup, com caminho relativo. */
+function listarArquivos(dataDir, incluirCredenciais) {
+  const saida = [];
+  if (!fs.existsSync(dataDir)) return saida;
+  const andar = (dir) => {
+    for (const nome of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, nome.name);
+      const rel = path.relative(dataDir, abs).split(path.sep).join("/");
+      if (excluido(rel, incluirCredenciais)) continue;
+      if (nome.isDirectory()) andar(abs);
+      else if (nome.isFile()) saida.push({ rel, abs });
+    }
+  };
+  andar(dataDir);
+  return saida;
+}
+
+const sha256 = (buffer) => crypto.createHash("sha256").update(buffer).digest("hex");
+
+/**
+ * Monta o ZIP do backup completo. `exportado` é a base lógica (repo.exportar()).
+ * Devolve o Buffer já zipado, ainda sem cifra.
+ */
+function montarZip({ dataDir, exportado, incluirCredenciais = false, versao = "", motivo = "manual" }) {
+  const arquivos = listarArquivos(dataDir, incluirCredenciais);
+  const storeJson = Buffer.from(JSON.stringify(exportado, null, 2), "utf-8");
+
+  const manifesto = {
+    formato: FORMATO,
+    versaoFormato: VERSAO_FORMATO,
+    geradoEm: new Date().toISOString(),
+    motivo,
+    versaoSistema: versao,
+    incluiCredenciais: !!incluirCredenciais,
+    contagens: {
+      produtos: (exportado.produtos || []).length,
+      funcionarios: (exportado.funcionarios || []).length,
+      recebimentos: (exportado.recebimentos || []).length,
+      etiquetas: (exportado.etiquetas || []).length,
+    },
+    arquivos: [],
+  };
+
+  const itens = [{ nome: "store.json", conteudo: storeJson }];
+  manifesto.arquivos.push({ caminho: "store.json", bytes: storeJson.length, sha256: sha256(storeJson) });
+
+  for (const a of arquivos) {
+    const conteudo = fs.readFileSync(a.abs);
+    const caminho = `arquivos/${a.rel}`;
+    itens.push({ nome: caminho, conteudo });
+    manifesto.arquivos.push({ caminho, bytes: conteudo.length, sha256: sha256(conteudo) });
+  }
+
+  const manifestoBuf = Buffer.from(JSON.stringify(manifesto, null, 2), "utf-8");
+  return zip.montar([{ nome: "manifesto.json", conteudo: manifestoBuf }, ...itens]);
+}
+
+/** Cifra com AES-256-GCM. Formato: "TGBK" + versão + sal + iv + tag + dados. */
+function cifrar(buffer, senha) {
+  const sal = crypto.randomBytes(TAM_SAL);
+  const iv = crypto.randomBytes(TAM_IV);
+  const chave = crypto.scryptSync(String(senha), sal, 32);
+  const cifra = crypto.createCipheriv("aes-256-gcm", chave, iv);
+  const dados = Buffer.concat([cifra.update(buffer), cifra.final()]);
+  const tag = cifra.getAuthTag();
+  return Buffer.concat([Buffer.from(FORMATO, "ascii"), Buffer.from([VERSAO_FORMATO]), sal, iv, tag, dados]);
+}
+
+function ehCifrado(buffer) {
+  return buffer.length > CABECALHO && buffer.subarray(0, FORMATO.length).toString("ascii") === FORMATO;
+}
+
+/** Decifra. Senha errada ou arquivo alterado lançam erro — nunca devolvem lixo. */
+function decifrar(buffer, senha) {
+  if (!ehCifrado(buffer)) throw new Error("Este arquivo não está cifrado.");
+  let i = FORMATO.length + 1;
+  const sal = buffer.subarray(i, (i += TAM_SAL));
+  const iv = buffer.subarray(i, (i += TAM_IV));
+  const tag = buffer.subarray(i, (i += TAM_TAG));
+  const dados = buffer.subarray(i);
+  try {
+    const chave = crypto.scryptSync(String(senha || ""), sal, 32);
+    const dec = crypto.createDecipheriv("aes-256-gcm", chave, iv);
+    dec.setAuthTag(tag);
+    return Buffer.concat([dec.update(dados), dec.final()]);
+  } catch {
+    throw new Error("Senha errada, ou o arquivo foi alterado.");
+  }
+}
+
+/**
+ * Abre o ZIP, confere o sha256 de cada arquivo contra o manifesto e devolve
+ * { manifesto, store, arquivos: [{caminho, conteudo}] }. Qualquer divergência para.
+ */
+function lerZip(buffer) {
+  const entradas = planilhaLer.lerZip(buffer);
+  const bruto = entradas.get("manifesto.json");
+  if (!bruto) throw new Error("Este arquivo não é um backup completo do ConectFOOD.");
+  const manifesto = JSON.parse(bruto.toString("utf-8"));
+  if (manifesto.formato !== FORMATO) throw new Error("Formato de backup desconhecido.");
+
+  const store = entradas.get("store.json");
+  if (!store) throw new Error("Backup sem a base principal.");
+
+  const arquivos = [];
+  for (const declarado of manifesto.arquivos) {
+    const conteudo = declarado.caminho === "store.json" ? store : entradas.get(declarado.caminho);
+    if (!conteudo) throw new Error(`Backup incompleto: falta ${declarado.caminho}.`);
+    if (sha256(conteudo) !== declarado.sha256) {
+      throw new Error(`Arquivo alterado ou corrompido: ${declarado.caminho}.`);
+    }
+    if (declarado.caminho !== "store.json") arquivos.push({ caminho: declarado.caminho, conteudo });
+  }
+  return { manifesto, store: JSON.parse(store.toString("utf-8")), arquivos };
+}
+
+/**
+ * Gera o backup completo, pronto para baixar. Com senha, sai cifrado. Credenciais
+ * exigem senha — sem ela o pedido é recusado antes de ler qualquer arquivo.
+ */
+function gerarCompleto({ dataDir, exportado, senha = "", incluirCredenciais = false, versao = "", motivo = "manual" }) {
+  if (incluirCredenciais && !senha) {
+    throw new Error("Para levar as credenciais bancárias, o backup precisa de senha.");
+  }
+  const zipado = montarZip({ dataDir, exportado, incluirCredenciais, versao, motivo });
+  return senha ? cifrar(zipado, senha) : zipado;
+}
+
+/** Lê um arquivo de backup completo (cifrado ou não) e confere tudo, sem gravar nada. */
+function lerCompleto(buffer, senha = "") {
+  const zipado = ehCifrado(buffer) ? decifrar(buffer, senha) : buffer;
+  return lerZip(zipado);
+}
+
+/**
+ * Aplica um backup completo: guarda a situação atual numa cópia de segurança,
+ * troca a base e escreve os arquivos dos módulos. Só mexe em disco depois de
+ * tudo estar lido e conferido.
+ *
+ * O Financeiro e o Time.go guardam o que leram na memória. Por isso a troca
+ * só vale depois de reiniciar o ConectFOOD — o retorno avisa isso.
+ */
+async function aplicarCompleto({ dataDir, backupDir, buffer, senha = "", dados, versao = "" }) {
+  const lido = lerCompleto(buffer, senha);
+
+  // Cópia de segurança sem credenciais: fica em texto aberto na pasta de backups,
+  // e não é o lugar para guardar chaves bancárias.
+  const seguranca = montarZip({
+    dataDir,
+    exportado: await dados.exportar(),
+    incluirCredenciais: false,
+    versao,
+    motivo: "antes-importacao",
+  });
+  const nomeSeguranca = `taggo-completo-antes-importacao-${new Date().toISOString().replace(/[:.]/g, "-")}.zip`;
+  fs.mkdirSync(backupDir, { recursive: true });
+  fs.writeFileSync(path.join(backupDir, nomeSeguranca), seguranca);
+
+  await dados.restaurarBackup(lido.store);
+
+  // Credenciais só são trocadas se o backup as trouxe; caso contrário a do destino fica.
+  for (const a of lido.arquivos) {
+    if (a.caminho === "arquivos/fin/config.json" && !lido.manifesto.incluiCredenciais) continue;
+    const destino = path.join(dataDir, ...a.caminho.replace(/^arquivos\//, "").split("/"));
+    fs.mkdirSync(path.dirname(destino), { recursive: true });
+    fs.writeFileSync(destino, a.conteudo);
+  }
+
+  return {
+    ok: true,
+    seguranca: nomeSeguranca,
+    arquivos: lido.arquivos.length,
+    incluiCredenciais: lido.manifesto.incluiCredenciais,
+    precisaReiniciar: true,
+    contagens: lido.manifesto.contagens,
+  };
+}
+
+/* --------------------- Backup-mãe automático --------------------- */
+
+/**
+ * A MÃE é o backup completo mais recente, sempre no mesmo arquivo, gravado
+ * sozinho em cada destino (pasta local e OneDrive). Ela nunca leva credenciais,
+ * porque é automática e não há senha para cifrar. Tudo o que muda na casa chega
+ * nela em alguns segundos — a cópia contínua de antes só cobria a base.
+ *
+ * Guarda como texto (base64 dentro de JSON) porque os destinos gravam texto.
+ */
+const NOME_MAE = "taggo-mae.json";
+
+function envelopeMae(buffer, meta) {
+  return JSON.stringify({ formato: FORMATO, codificacao: "base64", geradoEm: new Date().toISOString(), ...meta, conteudo: buffer.toString("base64") });
+}
+
+function abrirEnvelopeMae(texto) {
+  const env = JSON.parse(texto);
+  if (env.formato !== FORMATO || env.codificacao !== "base64") throw new Error("Não é a cópia-mãe do ConectFOOD.");
+  return Buffer.from(env.conteudo, "base64");
+}
+
+/** Gera a mãe como texto pronto para gravar nos destinos. */
+function gerarMae({ dataDir, exportado, versao = "" }) {
+  const zipado = montarZip({ dataDir, exportado, incluirCredenciais: false, versao, motivo: "mae" });
+  return envelopeMae(zipado, { versaoSistema: versao });
+}
+
+module.exports = {
+  NOME_MAE,
+  listarArquivos,
+  montarZip,
+  cifrar,
+  decifrar,
+  ehCifrado,
+  lerZip,
+  lerCompleto,
+  gerarCompleto,
+  aplicarCompleto,
+  gerarMae,
+  abrirEnvelopeMae,
+  excluido,
+};

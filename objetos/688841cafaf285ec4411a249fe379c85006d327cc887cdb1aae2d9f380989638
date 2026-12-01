@@ -1,0 +1,39 @@
+"use strict";
+
+const crypto = require("crypto");
+
+/**
+ * Códigos de acesso nunca são guardados em texto puro.
+ * Formato salvo: scrypt$<salt em hex>$<hash em hex>
+ */
+function gerarHash(pin) {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(String(pin), salt, 64);
+  return `scrypt$${salt.toString("hex")}$${hash.toString("hex")}`;
+}
+
+function conferir(pin, guardado) {
+  if (!guardado || typeof guardado !== "string") return false;
+  const partes = guardado.split("$");
+  if (partes.length !== 3 || partes[0] !== "scrypt") return false;
+  try {
+    const salt = Buffer.from(partes[1], "hex");
+    const esperado = Buffer.from(partes[2], "hex");
+    const obtido = crypto.scryptSync(String(pin), salt, esperado.length);
+    return crypto.timingSafeEqual(esperado, obtido);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Só para os 4 últimos dígitos aparecerem na tela do admin, sem revelar o código.
+ * Ex: "2345" -> "••45"
+ */
+function mascarar(pin) {
+  const s = String(pin || "");
+  if (s.length <= 2) return "••";
+  return "•".repeat(s.length - 2) + s.slice(-2);
+}
+
+module.exports = { gerarHash, conferir, mascarar };

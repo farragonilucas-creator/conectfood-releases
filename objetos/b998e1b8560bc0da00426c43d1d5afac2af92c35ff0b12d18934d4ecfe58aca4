@@ -1,0 +1,307 @@
+"use strict";
+
+/**
+ * ANÁLISE GERENCIAL — a tela, o CMV e o Excel.
+ *
+ * As três coisas saem do MESMO cálculo (src/analise.js e src/cmv.js) de
+ * propósito. Relatório que a tela calcula de um jeito e a planilha de outro
+ * sempre acaba divergindo em algum canto, e aí ninguém confia em nenhum dos
+ * dois. Aqui a tela e o Excel são duas apresentações do mesmo objeto.
+ *
+ * Os dados vêm de `exportar()`, que é a base inteira. Para uma cozinha isso é
+ * barato — é a mesma leitura que o backup faz de seis em seis horas — e evita
+ * inventar consulta paginada para um relatório que precisa de tudo mesmo:
+ * o estoque de uma data passada depende de TODAS as etiquetas, inclusive as
+ * criadas antes do período.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const analise = require("../analise");
+const fuso = require("../fuso");
+const semana = require("../semana");
+const planilha = require("../planilha-analise");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { texto, num, hojeISO } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/* ------------------------------ O período ------------------------------ */
+
+const DATA = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Em que dia a semana do Tag.go fecha. Vem da configuração; padrão terça. */
+async function diaDaContagem(dados) {
+  const cfg = await dados.config.ler();
+  const dia = Number(cfg.diaDaContagem);
+  return Number.isInteger(dia) && dia >= 0 && dia <= 6 ? dia : semana.DIA_PADRAO;
+}
+
+/**
+ * Lê o período do endereço e devolve instantes, não dias.
+ *
+ * O padrão é a ÚLTIMA SEMANA FECHADA, e não os últimos 30 dias. A semana em
+ * curso tem as compras lançadas e ainda não teve as saídas todas, então o CMV
+ * dela parece sempre baixo — abrir a tela nela seria mostrar um número
+ * confortável que só quer dizer "a semana não acabou".
+ *
+ * AS PONTAS SÃO A MEIA-NOITE DA CASA, não a de Greenwich, e essa é a correção
+ * que fazia o CMV semanal chacoalhar. Um período que ia de `T00:00Z` a
+ * `T23:59Z` começava e terminava às 21h do fuso local: pegava as três últimas
+ * horas do dia ANTERIOR ao pedido e perdia as três últimas do dia final. Num
+ * café, onde o movimento é de noite, é serviço inteiro trocado de período.
+ *
+ * O fim continua sendo o último instante do dia, e não a meia-noite seguinte:
+ * o período é fechado nas duas pontas em todo o sistema, e a contagem da manhã
+ * do dia de fechamento precisa entrar.
+ */
+function periodoDe(query, dia) {
+  const temAmbas = DATA.test(String(query.de || "")) && DATA.test(String(query.ate || ""));
+  const padrao = semana.ultimaFechada(new Date(`${hojeISO()}T12:00:00.000Z`), dia);
+
+  const deDia = temAmbas ? String(query.de) : padrao.de;
+  const ateDia = temAmbas ? String(query.ate) : padrao.ate;
+
+  return {
+    de: fuso.inicioDoDia(deDia),
+    ate: fuso.fimDoDia(ateDia),
+    deDia,
+    ateDia,
+    /** Verdadeiro quando ninguém escolheu nada — a tela avisa qual semana está vendo. */
+    padrao: !temAmbas,
+  };
+}
+
+/**
+ * O faturamento do período.
+ *
+ * Ele é lançado POR SEMANA. Quando o período escolhido coincide com semanas
+ * inteiras, soma o que está lançado. Quando corta uma semana ao meio, NÃO
+ * reparte proporcionalmente: uma semana de restaurante não vende igual todo dia
+ * — dividir por 7 daria um CMV% inventado com cara de exato. Nesse caso o valor
+ * vem nulo e a tela explica por quê.
+ */
+async function faturamentoDoPeriodo(dados, { deDia, ateDia }, informado, dia) {
+  if (informado !== undefined && informado !== "" && informado !== null) {
+    return { valor: num(informado), origem: "informado" };
+  }
+
+  const semanas = semana.semanasEntre(deDia, ateDia, dia);
+  const fechaCertinho =
+    semanas.length > 0 && semanas[0].de === deDia && semanas[semanas.length - 1].ate === ateDia;
+
+  if (!fechaCertinho) return { valor: null, origem: "periodo-quebrado" };
+
+  const lancados = await dados.faturamentos.listar();
+  const ids = new Set(semanas.map((s) => s.id));
+  const achados = lancados.filter((f) => ids.has(f.semana));
+  if (achados.length === 0) return { valor: null, origem: "sem-lancamento" };
+
+  const faltando = semanas.filter((s) => !achados.some((f) => f.semana === s.id));
+
+  /**
+   * Faltando UMA semana, o total já não vale.
+   *
+   * Somar as que existem daria um CMV% alto por falta de receita, e não por
+   * excesso de custo — exatamente a leitura errada, e a que faz alguém apertar a
+   * cozinha por um problema que é de digitação.
+   */
+  if (faltando.length > 0) {
+    return {
+      valor: null,
+      origem: "sem-lancamento",
+      semanasSemLancamento: faltando.map((s) => ({ id: s.id, rotulo: s.rotulo })),
+    };
+  }
+
+  return {
+    valor: achados.reduce((s, f) => s + num(f.valor), 0),
+    origem: "lancado",
+    semanasSemLancamento: [],
+  };
+}
+
+/* ------------------------------ A tela ------------------------------ */
+
+router.get(
+  "/analise",
+  auth.exigir("relatorios.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const dia = await diaDaContagem(dados);
+    const periodo = periodoDe(req.query, dia);
+    const base = await dados.exportar();
+    const faturamento = await faturamentoDoPeriodo(dados, periodo, req.query.faturamento, dia);
+
+    const relatorio = analise.montar({
+      base,
+      de: periodo.de,
+      ate: periodo.ate,
+      faturamento: faturamento.valor,
+      diaDaContagem: dia,
+    });
+
+    res.json({
+      ...relatorio,
+      periodo: { de: periodo.deDia, ate: periodo.ateDia, padrao: periodo.padrao },
+      diaDaContagem: dia,
+      diaDaContagemNome: semana.nomeDoDia(dia),
+      faturamentoOrigem: faturamento.origem,
+      semanasSemLancamento: faturamento.semanasSemLancamento || [],
+    });
+  })
+);
+
+/* ------------------------------ O Excel ------------------------------ */
+
+/**
+ * A planilha do período.
+ *
+ * Vai como download com nome que ordena sozinho na pasta. `no-store` porque uma
+ * planilha em cache é pior que nenhuma: a pessoa baixa de novo depois de lançar
+ * uma nota e recebe o arquivo velho, sem nenhum sinal de que está velho.
+ */
+router.get(
+  "/analise.xlsx",
+  auth.exigir("relatorios.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const dia = await diaDaContagem(dados);
+    const periodo = periodoDe(req.query, dia);
+    const base = await dados.exportar();
+    const faturamento = await faturamentoDoPeriodo(dados, periodo, req.query.faturamento, dia);
+
+    const arquivo = planilha.montar({
+      base,
+      de: periodo.de,
+      ate: periodo.ate,
+      faturamento: faturamento.valor,
+      diaDaContagem: dia,
+    });
+
+    const nome = planilha.nomeDoArquivo(periodo.deDia, periodo.ateDia);
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader("Content-Disposition", `attachment; filename="${nome}"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(arquivo);
+  })
+);
+
+/* --------------------------- Faturamento --------------------------- */
+
+/**
+ * O faturamento é a única informação do sistema que não nasce da cozinha — ela
+ * vem do caixa. Fica atrás da permissão de relatórios porque é número de dono.
+ *
+ * A chave é a SEMANA, identificada pela data em que fecha ("2026-08-04"). Ver
+ * src/semana.js para por que o dia é fixo e por que o mês não é lançado.
+ */
+router.get(
+  "/faturamento",
+  auth.exigir("relatorios.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const dia = await diaDaContagem(dados);
+    const lista = await dados.faturamentos.listar();
+
+    /**
+     * Devolve também as semanas VAZIAS do período pedido.
+     *
+     * A tela precisa mostrar a linha de cada semana para a pessoa poder digitar —
+     * e semana sem lançamento é justamente a que ela precisa ver. Listar só o que
+     * já existe esconderia exatamente o que falta fazer.
+     */
+    const quantas = Math.min(104, Math.max(1, num(req.query.semanas, 12)));
+    const agora = new Date(`${hojeISO()}T12:00:00.000Z`);
+    const fechadas = semana.ultimasSemanas(quantas, agora, dia);
+
+    /**
+     * A semana EM CURSO entra na lista, mesmo sem poder receber lançamento.
+     *
+     * Sem ela, a pessoa abre a tela na quarta-feira, procura a semana que está
+     * vivendo e não encontra — e a conclusão natural é que o sistema perdeu
+     * alguma coisa. Aparecendo em cinza, com "em curso", a ausência do campo
+     * vira explicação em vez de dúvida.
+     */
+    const emCurso = semana.semanaDe(agora, dia);
+    const todas = fechadas.some((s) => s.id === emCurso.id) ? fechadas : [...fechadas, emCurso];
+
+    const semanas = todas;
+    const lancado = new Map(lista.filter((f) => f.semana).map((f) => [f.semana, f]));
+
+    res.json({
+      diaDaContagem: dia,
+      diaDaContagemNome: semana.nomeDoDia(dia),
+      semanas: semanas
+        .slice()
+        .reverse()
+        .map((s) => ({
+          semana: s.id,
+          rotulo: s.rotulo,
+          de: s.de,
+          ate: s.ate,
+          mes: s.mes,
+          valor: lancado.has(s.id) ? num(lancado.get(s.id).valor) : null,
+          atualizadoEm: lancado.has(s.id) ? lancado.get(s.id).atualizadoEm : null,
+        })),
+    });
+  })
+);
+
+router.put(
+  "/faturamento/:semana",
+  auth.exigir("relatorios.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const id = texto(req.params.semana);
+    if (!semana.idValido(id)) {
+      return res.status(400).json({ error: "A semana é identificada pela data em que fecha, tipo 2026-08-04." });
+    }
+
+    /**
+     * A data enviada é normalizada para o fechamento da semana em que ela cai.
+     *
+     * Assim mandar 30/07 (quinta) ou 04/08 (terça) grava no mesmo lugar, em vez
+     * de criar duas semanas para o mesmo período — que é o erro que dá quando
+     * alguém monta o endereço à mão ou o dia da contagem muda.
+     */
+    const dia = await diaDaContagem(dados);
+    const alvo = semana.semanaDe(id, dia);
+
+    const valor = num((req.body || {}).valor);
+    if (!(valor >= 0)) {
+      return res.status(400).json({ error: "Informe o faturamento da semana, em reais." });
+    }
+
+    const salvo = await dados.faturamentos.salvar({
+      semana: alvo.id,
+      de: alvo.de,
+      ate: alvo.ate,
+      mes: alvo.mes,
+      valor,
+      responsavel: req.usuario.nome,
+      atualizadoEm: new Date().toISOString(),
+    });
+    res.json({ ok: true, semana: salvo.semana, rotulo: alvo.rotulo, valor: num(salvo.valor) });
+  })
+);
+
+router.delete(
+  "/faturamento/:semana",
+  auth.exigir("relatorios.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const id = texto(req.params.semana);
+    if (!semana.idValido(id)) return res.status(400).json({ error: "Semana inválida." });
+    const dia = await diaDaContagem(dados);
+    await dados.faturamentos.apagarSemana(semana.semanaDe(id, dia).id);
+    res.json({ ok: true });
+  })
+);
+
+module.exports = router;

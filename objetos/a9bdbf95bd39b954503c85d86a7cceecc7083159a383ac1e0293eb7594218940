@@ -1,0 +1,141 @@
+"use strict";
+
+/**
+ * POR QUE a etiqueta saiu de circulação — e por que isso é uma lista, e não texto livre.
+ *
+ * Sem motivo, o sistema sabe que o item sumiu do estoque mas não sabe se foi vendido,
+ * jogado fora ou transformado em outra coisa. As três somem igual do estoque e
+ * significam coisas opostas para o negócio: consumo é receita, descarte é prejuízo,
+ * porcionamento não é nem um nem outro — é o mesmo produto mudando de forma.
+ *
+ * Texto livre não resolveria: "estragou", "estragado", "veio ruim" e "descarte"
+ * viram quatro categorias diferentes no relatório, e ninguém consegue somar quanto se
+ * perdeu no mês. Lista fechada é o que torna a pergunta respondível.
+ *
+ * `contaComoPerda` separa o que é prejuízo de verdade do que é saída normal. É por
+ * ele que o relatório consegue dizer "R$ 340 de descarte no mês" sem misturar com o
+ * consumo do dia a dia.
+ */
+const MOTIVOS_BAIXA = [
+  {
+    id: "consumo",
+    nome: "Consumo",
+    descricao: "Foi usado na produção ou serviço. É a saída normal da cozinha.",
+    icone: "🍽",
+    contaComoPerda: false,
+  },
+  {
+    id: "porcionamento",
+    nome: "Porcionou",
+    descricao: "Virou porções menores. O produto continua no estoque, em outra forma.",
+    icone: "🔪",
+    contaComoPerda: false,
+    // Lançado pelo próprio porcionamento, não escolhido à mão na lista
+    automatico: true,
+  },
+  {
+    id: "estragou",
+    nome: "Estragou",
+    descricao: "Perdeu qualidade antes de vencer: quebra de frio, embalagem violada, cheiro.",
+    icone: "🤢",
+    contaComoPerda: true,
+  },
+  {
+    id: "venceu",
+    nome: "Venceu",
+    descricao: "Passou da validade sem ser usado.",
+    icone: "📅",
+    contaComoPerda: true,
+  },
+  {
+    id: "sobra-producao",
+    nome: "Sobra de produção",
+    descricao: "Aparas e sobras que não dá para aproveitar.",
+    icone: "🥕",
+    contaComoPerda: true,
+  },
+  {
+    id: "devolucao",
+    nome: "Devolvido ao fornecedor",
+    descricao: "Voltou para quem entregou. Sai do estoque e deve gerar crédito na nota.",
+    icone: "↩",
+    contaComoPerda: false,
+  },
+  {
+    id: "cortesia",
+    nome: "Cortesia / consumo interno",
+    descricao: "Foi para a equipe ou para um cliente, sem venda.",
+    icone: "🎁",
+    contaComoPerda: false,
+  },
+];
+
+/**
+ * Motivos de EXCLUIR, que é outra coisa.
+ *
+ * Baixa é o item saindo do estoque de verdade. Exclusão é dizer "esta etiqueta nunca
+ * deveria ter existido" — e por isso ela DEVOLVE a quantidade ao estoque. Misturar as
+ * duas é o caminho mais curto para o estoque mentir: quem exclui achando que está
+ * dando baixa devolve mercadoria que já foi usada.
+ */
+const MOTIVOS_EXCLUSAO = [
+  {
+    id: "engano",
+    nome: "Criada por engano",
+    descricao: "Produto errado, peso errado, quantidade errada.",
+    icone: "✏",
+  },
+  {
+    id: "duplicada",
+    nome: "Duplicada",
+    descricao: "A mesma coisa foi etiquetada duas vezes.",
+    icone: "⧉",
+  },
+  {
+    id: "teste",
+    nome: "Teste de impressão",
+    descricao: "Etiqueta gerada só para conferir a impressora.",
+    icone: "🖨",
+  },
+];
+
+const MOTIVO_BAIXA_PADRAO = "consumo";
+
+function acharMotivoDeBaixa(id) {
+  return MOTIVOS_BAIXA.find((m) => m.id === id) || null;
+}
+
+/**
+ * Aceita o id da lista. Texto que não está na lista é recusado em vez de gravado —
+ * senão a lista fechada não serve para nada, e o relatório volta a não fechar.
+ */
+function normalizarMotivoDeBaixa(bruto) {
+  const id = String(bruto || "").trim().toLowerCase();
+  if (!id) return { id: MOTIVO_BAIXA_PADRAO, motivo: acharMotivoDeBaixa(MOTIVO_BAIXA_PADRAO) };
+  const motivo = acharMotivoDeBaixa(id);
+  if (!motivo) return { erro: `Motivo desconhecido: ${bruto}` };
+  return { id: motivo.id, motivo };
+}
+
+function normalizarMotivoDeExclusao(bruto) {
+  const id = String(bruto || "").trim().toLowerCase();
+  if (!id) return { erro: "Informe por que está excluindo a etiqueta." };
+  const motivo = MOTIVOS_EXCLUSAO.find((m) => m.id === id);
+  if (!motivo) return { erro: `Motivo de exclusão desconhecido: ${bruto}` };
+  return { id: motivo.id, motivo };
+}
+
+/** Os motivos que a tela oferece para escolher (os automáticos ficam de fora). */
+function motivosParaEscolher() {
+  return MOTIVOS_BAIXA.filter((m) => !m.automatico);
+}
+
+module.exports = {
+  MOTIVOS_BAIXA,
+  MOTIVOS_EXCLUSAO,
+  MOTIVO_BAIXA_PADRAO,
+  acharMotivoDeBaixa,
+  normalizarMotivoDeBaixa,
+  normalizarMotivoDeExclusao,
+  motivosParaEscolher,
+};

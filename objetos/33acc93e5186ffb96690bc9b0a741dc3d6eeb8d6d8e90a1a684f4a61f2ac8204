@@ -1,0 +1,184 @@
+import { api } from "../api.js";
+import { estado, ehAdmin } from "../state.js";
+import { recarregar } from "../bus.js";
+import { el, esc, dataHoraBR, toast } from "../util.js";
+
+let editandoId = null;
+
+export function render() {
+  const alvo = el("tab-funcionarios");
+  if (!ehAdmin()) {
+    alvo.innerHTML = `<div class="empty">Acesso restrito ao administrador.</div>`;
+    return;
+  }
+
+  const editando = estado.funcionarios.find((e) => e.id === editandoId);
+  const f = editando || { nome: "", cargo: "funcionario" };
+  const ativos = estado.funcionarios.filter((e) => e.ativo !== false);
+  const desativados = estado.funcionarios.filter((e) => e.ativo === false);
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h2 class="section">👤 ${editando ? "Editar funcionário" : "Novo funcionário"}</h2>
+        <div class="card">
+          <label class="field"><span>Nome</span><input id="fu_nome" value="${esc(f.nome)}"/></label>
+          <div class="row2">
+            <label class="field">
+              <span>Código de login ${editando ? "(deixe vazio para manter)" : "(6 a 10 dígitos)"}</span>
+              <input id="fu_pin" type="password" inputmode="numeric" autocomplete="new-password" placeholder="${editando ? "••••" : "Ex: 2345"}"/>
+            </label>
+            <!--
+              O QUE MANDA É O PERFIL, NÃO UM "CARGO".
+
+              Aqui havia um seletor de Cargo com "Funcionário" e "Administrador",
+              e ele NÃO FAZIA NADA: o servidor deriva o cargo do perfil
+              ("cargoDoPerfil") e nunca leu esse campo. Quem escolhia
+              "Administrador" e salvava recebia um funcionário comum, sem erro e
+              sem aviso — e a única forma de descobrir era tentar usar o sistema
+              com a conta nova.
+
+              Um controle que não controla nada é pior que controle nenhum:
+              ele ensina que o sistema mente.
+            -->
+            <label class="field"><span>Perfil de acesso</span>
+              <select id="fu_perfil">
+                ${(estado.perfis || [])
+                  .map(
+                    (p) =>
+                      `<option value="${esc(p.id)}" ${f.perfilId === p.id ? "selected" : ""}>${esc(p.nome)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </label>
+          </div>
+
+          <!--
+            A MATRÍCULA é o crachá, e não tem nada a ver com o código de login.
+
+            O código abre o sistema e por isso é secreto e criptografado. A
+            matrícula só diz QUEM pegou no posto de saída: é digitada num tablet
+            de corredor, à vista de todos, e não abre coisa nenhuma. Ficam lado a
+            lado na tela justamente para a diferença ficar clara na hora de
+            cadastrar — e o campo já vem preenchido para ninguém ter que escolher.
+          -->
+          <label class="field">
+            <span>Matrícula do posto de saída (3 dígitos, aparece no crachá)</span>
+            <input id="fu_matricula" inputmode="numeric" maxlength="3"
+                   value="${esc(f.matricula || "")}"
+                   placeholder="${editando ? "" : "deixe vazio: o sistema escolhe"}"/>
+          </label>
+
+          <div id="fu_msg"></div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-primary" id="fu_salvar">＋ ${editando ? "Salvar alterações" : "Cadastrar funcionário"}</button>
+            ${editando ? `<button type="button" class="btn btn-ghost" id="fu_cancelar">✕</button>` : ""}
+          </div>
+          <div class="subtle" style="margin-top:10px;">
+            Os códigos são guardados criptografados — nem o administrador consegue ver o código de alguém.
+            Se a pessoa esquecer, cadastre um código novo para ela.
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <h2 class="section">Equipe (${ativos.length})</h2>
+        ${ativos.length === 0 ? `<div class="empty">Nenhum funcionário ativo. Cada pessoa entra digitando o próprio código.</div>` :
+          ativos.map((e) => linha(e, false)).join("")}
+        ${desativados.length > 0 ? `
+          <div class="subtle" style="margin:16px 0 8px;">DESATIVADOS (${desativados.length})</div>
+          ${desativados.map((e) => linha(e, true)).join("")}` : ""}
+      </div>
+    </div>
+  `;
+
+  el("fu_salvar").addEventListener("click", () => salvar(el("fu_salvar")));
+  const cancelar = el("fu_cancelar");
+  if (cancelar) cancelar.addEventListener("click", () => { editandoId = null; render(); });
+
+  alvo.querySelectorAll("[data-editar]").forEach((b) =>
+    b.addEventListener("click", () => { editandoId = b.dataset.editar; render(); })
+  );
+  alvo.querySelectorAll("[data-desativar]").forEach((b) => b.addEventListener("click", () => desativar(b)));
+  alvo.querySelectorAll("[data-reativar]").forEach((b) => b.addEventListener("click", () => reativar(b)));
+}
+
+function linha(e, desativado) {
+  return `<div class="plain-row ${desativado ? "off" : ""}">
+    <div>
+      <div class="name">${esc(e.nome)} ${desativado ? `<span class="badge badge-off">desativado</span>` : ""}</div>
+      <div class="meta">
+        código ${esc(e.pinMascara || "••••")} ·
+        matrícula <strong>${esc(e.matricula || "—")}</strong> ·
+        ${e.cargo === "admin" ? "administrador" : "funcionário"}
+        ${e.criadoEm ? ` · desde ${dataHoraBR(e.criadoEm)}` : ""}
+      </div>
+    </div>
+    <div style="display:flex;gap:4px;">
+      ${desativado
+        ? `<button type="button" class="icon-btn" data-reativar="${e.id}" style="font-size:11px;">reativar</button>`
+        : `<button type="button" class="icon-btn" data-editar="${e.id}" style="font-size:11px;">editar</button>
+           <button type="button" class="icon-btn danger" data-desativar="${e.id}" title="Desativar acesso">🗑</button>`}
+    </div>
+  </div>`;
+}
+
+async function salvar(botao) {
+  const dados = {
+    nome: el("fu_nome").value.trim(),
+    pin: el("fu_pin").value.trim(),
+    perfilId: el("fu_perfil") ? el("fu_perfil").value : undefined,
+    matricula: el("fu_matricula").value.trim(),
+  };
+  const msg = el("fu_msg");
+
+  if (!dados.nome) {
+    msg.innerHTML = `<div class="msg error">Informe o nome.</div>`;
+    return;
+  }
+  if (!editandoId && !dados.pin) {
+    msg.innerHTML = `<div class="msg error">Informe o código de login.</div>`;
+    return;
+  }
+
+  botao.disabled = true;
+  try {
+    if (editandoId) await api.put(`/api/employees/${editandoId}`, dados);
+    else await api.post("/api/employees", dados);
+    editandoId = null;
+    await recarregar();
+    toast("Funcionário salvo.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function desativar(botao) {
+  const emp = estado.funcionarios.find((e) => e.id === botao.dataset.desativar);
+  if (!confirm(`Desativar o acesso de ${emp.nome}?\n\nO código dela para de funcionar na hora, mas o histórico é preservado.`)) return;
+  botao.disabled = true;
+  try {
+    await api.del(`/api/employees/${botao.dataset.desativar}`);
+    await recarregar();
+    toast("Acesso desativado.");
+  } catch (err) {
+    toast(err.message, "error");
+    botao.disabled = false;
+  }
+}
+
+async function reativar(botao) {
+  const emp = estado.funcionarios.find((e) => e.id === botao.dataset.reativar);
+  botao.disabled = true;
+  try {
+    await api.put(`/api/employees/${botao.dataset.reativar}`, { nome: emp.nome, cargo: emp.cargo, ativo: true });
+    await recarregar();
+    editandoId = botao.dataset.reativar;
+    render();
+    toast("Reativado — cadastre um código novo para essa pessoa poder entrar.", "warn");
+  } catch (err) {
+    toast(err.message, "error");
+    botao.disabled = false;
+  }
+}

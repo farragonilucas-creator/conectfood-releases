@@ -1,0 +1,160 @@
+"use strict";
+
+/**
+ * A BAIXA DE UMA ETIQUETA — em um lugar só.
+ *
+ * Existem quatro caminhos que tiram uma etiqueta de circulação: o botão na tela, o
+ * posto de saída, a contagem (o que não foi bipado) e o porcionamento. Enquanto cada
+ * um fazia a sua baixa, apareceu a lacuna que este módulo fecha: **marcar a etiqueta
+ * como baixada não tirava nada do estoque lançado.**
+ *
+ * O efeito disso demorava a aparecer e era feio. O recebimento somava 20 kg ao saldo
+ * do produto; as etiquetas saíam uma a uma; e o saldo continuava marcando 20 kg para
+ * sempre. Em duas semanas o "lançado" viraria um número de ficção, e a comparação
+ * entre ele e o etiquetado — que é o que mede o controle — não significaria mais nada.
+ *
+ * Agora a baixa é uma operação só: marca a etiqueta E lança a saída no livro. Com
+ * uma exceção que precisa existir:
+ *
+ *   Etiqueta que JÁ baixou estoque quando nasceu (`baixouEstoque`) não baixa de novo.
+ *   São as de manipulação, criadas com "baixar do estoque" marcado: a saída já foi
+ *   lançada ali. Descontar outra vez tiraria o dobro.
+ */
+
+const estoque = require("./estoque");
+const { num, qtd } = require("./util");
+
+/**
+ * Os campos que marcam a saída de circulação.
+ *
+ * `origem` separa por onde saiu — tela, posto de saída ou contagem — e é isso que
+ * permite ao relatório responder a pergunta que interessa: quanto está sendo baixado
+ * na hora certa, e quanto só aparece na contagem porque ninguém registrou.
+ */
+function camposDeBaixa({
+  motivo,
+  motivoNome,
+  contaComoPerda,
+  responsavel,
+  responsavelId,
+  matricula,
+  origem,
+  observacao,
+  quando,
+}) {
+  return {
+    baixaEm: quando,
+    baixaPor: responsavel,
+    /**
+     * O nome não basta como registro de quem foi.
+     *
+     * Duas Marias na equipe e "baixaPor: Maria" deixa de responder à pergunta.
+     * Pior: quem for renomeada no cadastro reescreve o próprio passado, porque o
+     * nome é um retrato, não um vínculo. O id amarra a pessoa; a matrícula é o
+     * que ela digitou no posto, guardada como foi digitada para a conferência
+     * poder ser feita sem depender do cadastro de hoje.
+     */
+    baixaPorId: responsavelId || null,
+    baixaMatricula: matricula || null,
+    baixaMotivo: motivo,
+    baixaMotivoNome: motivoNome,
+    baixaContaComoPerda: contaComoPerda === true,
+    baixaOrigem: origem || "tela",
+    baixaObservacao: observacao || null,
+  };
+}
+
+/** A etiqueta deve descontar do estoque lançado ao sair? */
+function deveDescontar(etiqueta) {
+  // Sem peso não há o que descontar; já descontado na criação, não desconta de novo
+  return !etiqueta.baixouEstoque && qtd(etiqueta.pesoQuantidade) > 0;
+}
+
+/**
+ * A movimentação de saída da baixa.
+ *
+ * O valor sai pelo custo da ETIQUETA quando ela tem um — é o custo da nota que a
+ * trouxe. Usar o custo médio do produto faria uma peça comprada cara sair pelo preço
+ * diluído das compras seguintes, e o relatório de consumo mentiria para baixo.
+ */
+function movimentacaoDaBaixa({ etiqueta, produto, motivoNome, responsavel, origem }) {
+  const quantidade = qtd(etiqueta.pesoQuantidade);
+  const custoUnitario =
+    num(etiqueta.custoUnitario) > 0 ? num(etiqueta.custoUnitario) : num(produto.custoMedio);
+
+  const calculo = estoque.calcularSaida({
+    estoqueAntes: produto.estoqueAtual,
+    custoMedio: custoUnitario,
+    quantidade,
+  });
+
+  return estoque.novaMovimentacao({
+    tipo: "saida",
+    productId: produto.id,
+    productNome: produto.nome,
+    unidade: produto.unidade,
+    quantidade: -calculo.quantidade,
+    estoqueAntes: calculo.estoqueAntes,
+    estoqueDepois: calculo.estoqueDepois,
+    custoUnitario: calculo.custoUnitario,
+    valor: -calculo.valor,
+    motivo: `Baixa de etiqueta — ${motivoNome || "saída"}${origem === "saida-rapida" ? " (posto de saída)" : ""}${origem === "contagem" ? " (não encontrada na contagem)" : ""}`,
+    origemTipo: "baixa-etiqueta",
+    origemId: etiqueta.id,
+    responsavel,
+  });
+}
+
+/** Os campos que devolvem a etiqueta à circulação. Espelho de `camposDeBaixa`. */
+function camposDeRestauro() {
+  return {
+    baixaEm: null,
+    baixaPor: null,
+    baixaPorId: null,
+    baixaMatricula: null,
+    baixaMotivo: null,
+    baixaMotivoNome: null,
+    baixaContaComoPerda: false,
+    baixaOrigem: null,
+    baixaObservacao: null,
+  };
+}
+
+/**
+ * A movimentação que devolve a quantidade ao estoque.
+ *
+ * Precisa existir porque a baixa TIROU do estoque lançado: restaurar a etiqueta sem
+ * devolver a quantidade deixaria o saldo menor para sempre, e o erro só apareceria na
+ * contagem seguinte — como uma falta que ninguém causou.
+ */
+function movimentacaoDoRestauro({ etiqueta, produto, responsavel, motivo }) {
+  const quantidade = qtd(etiqueta.pesoQuantidade);
+  const custoUnitario =
+    num(etiqueta.custoUnitario) > 0 ? num(etiqueta.custoUnitario) : num(produto.custoMedio);
+  const estoqueAntes = qtd(produto.estoqueAtual);
+  const estoqueDepois = qtd(estoqueAntes + quantidade);
+
+  return estoque.novaMovimentacao({
+    tipo: "ajuste",
+    productId: produto.id,
+    productNome: produto.nome,
+    unidade: produto.unidade,
+    quantidade,
+    estoqueAntes,
+    estoqueDepois,
+    custoUnitario,
+    valor: quantidade * custoUnitario,
+    motivo: motivo || "Etiqueta devolvida à circulação",
+    origemTipo: "restauro-etiqueta",
+    origemId: etiqueta.id,
+    responsavel,
+  });
+}
+
+module.exports = {
+  camposDeBaixa,
+  deveDescontar,
+  movimentacaoDaBaixa,
+  camposDeRestauro,
+  movimentacaoDoRestauro,
+};

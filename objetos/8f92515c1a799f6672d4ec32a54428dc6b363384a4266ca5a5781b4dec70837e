@@ -1,0 +1,334 @@
+/**
+ * Impressão manual da etiqueta, e o desenho dela na tela.
+ *
+ * Por que isso existe, mesmo havendo impressão pelo servidor: a impressão direta
+ * fala TSPL na porta da impressora. É melhor quando funciona — não depende de
+ * driver, margem nem escala. Mas depende da impressora entender TSPL, e etiquetadora
+ * OEM às vezes não entende. Quando não entende, sem este caminho não sai nada.
+ *
+ * São dois caminhos aqui, nesta ordem:
+ *
+ *   PDF   (principal) gerado pelo servidor, com o tamanho da página do ROLO dentro
+ *         do arquivo. É o único que sai na medida certa — ver imprimirPDF().
+ *   HTML  (reserva)   a mesma etiqueta em milímetros, impressa pela página. Depende
+ *         de a pessoa deixar a escala em 100%, e por isso não é o padrão.
+ *
+ * Este arquivo também é a ÚNICA definição do desenho da etiqueta no navegador: a
+ * pré-visualização da tela usa a mesma função da impressão, então o que se vê é o
+ * que sai.
+ */
+
+import { api, pedirBlob } from "./api.js";
+import { el, esc, formatBR } from "./util.js";
+
+/**
+ * A medida vem do ROLO configurado no servidor, não de um número fixo aqui.
+ *
+ * Foi uma impressora nova que ensinou isso: o rolo da Brother tem 62 mm de largura e
+ * o da Tomate 60 mm, e desenhar um na medida do outro sai fora de esquadro. O padrão
+ * abaixo é só o que vale até a primeira resposta do servidor chegar.
+ */
+let MEDIDA = { largura: 62, altura: 60, margem: 2.5, qr: 17 };
+let medidaLida = false;
+
+/** Lê a medida do rolo uma vez por sessão. Falha silenciosa mantém o padrão. */
+export async function garantirMedida() {
+  if (medidaLida) return;
+  try {
+    const cfg = await api.get("/api/impressao");
+    const rolo = (cfg.rolos || []).find((r) => r.id === cfg.rolo);
+    if (rolo) {
+      MEDIDA = {
+        largura: rolo.larguraMm,
+        altura: rolo.alturaMm,
+        margem: rolo.margemMm,
+        qr: rolo.qrMm,
+      };
+    }
+  } catch {
+    /* segue com o padrão */
+  }
+  medidaLida = true;
+}
+
+/** id da etiqueta -> svg. O mesmo QR não é pedido duas vezes. */
+const qrPorId = {};
+
+/**
+ * Busca de uma vez só os QR que ainda não estão em memória. Se o servidor falhar,
+ * a folha sai sem QR mas COM o código legível — melhor uma etiqueta imperfeita na
+ * mão do que nenhuma etiqueta.
+ */
+async function garantirQRs(etiquetas) {
+  const faltando = etiquetas.map((e) => e.id).filter((id) => id && !qrPorId[id]);
+  if (faltando.length === 0) return;
+  try {
+    const r = await api.post("/api/labels/qrs", { ids: faltando });
+    Object.assign(qrPorId, r.qrs || {});
+  } catch {
+    /* segue sem QR: o código impresso em texto ainda permite a contagem */
+  }
+}
+
+/** A medida do rolo, para quem quiser mostrar na tela. */
+export function medidaAtual() {
+  return { ...MEDIDA };
+}
+
+/** Guarda um QR que já veio de outra resposta (criação, reimpressão). */
+export function lembrarQR(id, svg) {
+  if (id && svg) qrPorId[id] = svg;
+}
+
+export function qrConhecido(id) {
+  return qrPorId[id] || "";
+}
+
+/**
+ * A página passa a ter EXATAMENTE o tamanho da etiqueta, com margem zero.
+ *
+ * É isso que faz sair só a etiqueta. Sem `@page`, o navegador imprime em A4: a
+ * etiqueta sai minúscula num canto, com cabeçalho, rodapé, data e endereço do
+ * site em volta — e o rolo de 60 mm entope tentando engolir uma página A4.
+ */
+function aplicarTamanhoDaPagina() {
+  let estilo = document.getElementById("folha-page");
+  if (!estilo) {
+    estilo = document.createElement("style");
+    estilo.id = "folha-page";
+    document.head.appendChild(estilo);
+  }
+  estilo.textContent = `@page { size: ${MEDIDA.largura}mm ${MEDIDA.altura}mm; margin: 0; }`;
+}
+
+function linha(rotulo, valor) {
+  if (valor === undefined || valor === null || valor === "" || valor === "—") return "";
+  return `<div class="l"><span class="k">${esc(rotulo)}</span><span class="v">${esc(valor)}</span></div>`;
+}
+
+/**
+ * O nome impresso: "Filé Mignon - Médio".
+ *
+ * Gêmeo de `nomeParaEtiqueta` em src/etiqueta.js, e a duplicação é inevitável:
+ * aquele é módulo do servidor (CommonJS) e este roda no navegador, e o projeto
+ * não tem passo de build para compartilhar código entre os dois. Um teste de
+ * interface confere que os dois continuam juntando do mesmo jeito.
+ *
+ * O tamanho vem de um campo separado (`porcaoNome`) e nunca é gravado dentro de
+ * `productNome`: se fosse, o relatório enxergaria "Filé Mignon" e "Filé Mignon -
+ * Médio" como produtos diferentes e a soma por produto pararia de fechar.
+ */
+export function nomeParaEtiqueta(etiqueta) {
+  const produto = String(etiqueta.productNome ?? "").trim();
+  const tamanho = String(etiqueta.porcaoNome ?? "").trim();
+  return tamanho ? `${produto} - ${tamanho}` : produto;
+}
+
+/**
+ * Uma etiqueta, em milímetros de verdade.
+ *
+ * ESTA É A ÚNICA DEFINIÇÃO DO LEIAUTE no navegador — a pré-visualização da tela usa
+ * exatamente esta função, então o que se vê é o que sai. `src/impressora.js`
+ * reproduz a mesma ordem em TSPL para o caminho da impressão direta; mexer aqui
+ * pede mexer lá, senão os dois caminhos voltam a divergir.
+ */
+export function etiquetaHTML(etiqueta) {
+  return `
+    <div class="etq" style="width:${MEDIDA.largura}mm;height:${MEDIDA.altura}mm;padding:${MEDIDA.margem}mm;">
+      <div class="etq-topo">
+        <span class="etq-marca">Tag.go</span>
+        <span class="etq-id">#${esc(etiqueta.id)}</span>
+      </div>
+      <div class="etq-nome">${esc(nomeParaEtiqueta(etiqueta))}</div>
+      <div class="etq-dados">
+        ${linha("Lote", etiqueta.lote)}
+        ${linha("Peso", etiqueta.peso)}
+        ${linha("Forn", etiqueta.fornecedor)}
+        ${etiqueta.sif ? linha("SIF", etiqueta.sif) : ""}
+        ${/**
+           * Em volume recebido a data é a da CHEGADA, com a temperatura medida ali
+           * junto — é o registro sanitário, e as duas informações só fazem sentido
+           * lado a lado. A mesma regra está em src/etiqueta.js, que é o que o papel
+           * usa; mexer numa pede mexer na outra.
+           */
+          ""}
+        ${linha(
+          etiqueta.tipo === "volume" ? "Receb" : "Manip",
+          [
+            formatBR(etiqueta.dataManipulacao),
+            etiqueta.temperatura !== null && etiqueta.temperatura !== undefined && etiqueta.temperatura !== ""
+              ? `${String(etiqueta.temperatura).replace(".", ",")} °C`
+              : "",
+          ].filter(Boolean).join("  ")
+        )}
+        ${linha("Resp", etiqueta.responsavel)}
+      </div>
+      <div class="etq-pe">
+        <div class="etq-val">
+          <span class="k">Validade</span>
+          <span class="d">${formatBR(etiqueta.validade)}</span>
+          <span class="etq-codigo">${esc(etiqueta.id)}</span>
+        </div>
+        <!-- O QR recua 3 mm além da margem: ver o comentário em src/etiqueta.js.
+             Texto cortado na borda ainda se lê; QR com pedaço faltando, não. -->
+        <div class="etq-qr" style="width:${MEDIDA.qr}mm;height:${MEDIDA.qr}mm;margin-right:3mm;">${qrPorId[etiqueta.id] || ""}</div>
+      </div>
+    </div>`;
+}
+
+/**
+ * A mesma etiqueta, para pré-visualizar na tela.
+ *
+ * Fica dentro de uma moldura que mostra a medida real. O aviso não é decoração: a
+ * tela antes mostrava um desenho bonito que não era o que a impressora produzia, e
+ * descobrir isso só depois de imprimir 40 etiquetas custa rolo.
+ */
+export function previewHTML(etiqueta) {
+  return `
+    <div class="etq-preview">
+      <div class="etq-preview-medida">${MEDIDA.largura} × ${MEDIDA.altura} mm · tamanho real</div>
+      ${etiquetaHTML(etiqueta)}
+      <div class="etq-preview-nota">É exatamente isto que sai impresso, pelos dois caminhos.</div>
+    </div>`;
+}
+
+/**
+ * Monta a folha e abre a caixa de diálogo.
+ *
+ * A área de impressão é a mesma `#print-area` que já existia — o navegador esconde
+ * o resto do app. Ao terminar, a área é limpa: etiqueta esquecida ali sairia
+ * grudada na próxima impressão de qualquer outra tela.
+ */
+export async function imprimirFolha(etiquetas) {
+  const lista = (Array.isArray(etiquetas) ? etiquetas : [etiquetas]).filter(Boolean);
+  if (lista.length === 0) return { ok: false, erro: "Nenhuma etiqueta para imprimir." };
+
+  await garantirMedida();
+  // Caminho principal: PDF no tamanho exato. Ver o comentário em imprimirPDF().
+  const viaPdf = await imprimirPDF(lista);
+  if (viaPdf.ok) return viaPdf;
+
+  return imprimirHTML(lista);
+}
+
+/**
+ * PDF, que é o caminho que sai no tamanho certo.
+ *
+ * O HTML saía pequeno e o motivo não estava no CSS: `@page size` é uma SUGESTÃO. Quando o papel escolhido no driver é outro — A4, quase sempre — o
+ * navegador encaixa a página inteira na área imprimível, e encaixar quer dizer
+ * reduzir. Nenhuma regra de CSS impede isso, porque a decisão é do diálogo de
+ * impressão, não da página.
+ *
+ * No PDF o tamanho da página está dentro do arquivo. O leitor imprime em tamanho
+ * real e o driver recebe a página na medida do rolo. É a mesma razão pela qual gráfica
+ * pede PDF e não HTML.
+ *
+ * No computador, o PDF entra num quadro escondido e a caixa de impressão abre
+ * sozinha. No celular, o quadro escondido não imprime de forma confiável, então o
+ * PDF abre em outra aba — de lá, "Imprimir" do próprio leitor resolve.
+ */
+/**
+ * No celular, o PDF abre por um BOTÃO que a pessoa toca — não sozinho.
+ *
+ * O iPhone recusa `window.open` que não venha de um toque direto, e a abertura aqui
+ * acontece depois de uma espera pela rede: para o Safari, isso não é mais "o dedo da
+ * pessoa", é código agindo por conta própria, e ele bloqueia sem avisar. Era por isso
+ * que no iPhone não acontecia nada.
+ *
+ * Um link de verdade, que a pessoa toca, nunca é bloqueado. Um toque a mais, mas
+ * funciona nos dois sistemas.
+ */
+function mostrarBotaoDoPdf(url, quantas) {
+  const anterior = document.getElementById("folha-toque");
+  if (anterior) anterior.remove();
+
+  const caixa = document.createElement("div");
+  caixa.id = "folha-toque";
+  caixa.className = "folha-toque no-print";
+  caixa.innerHTML = `
+    <div class="folha-toque-cartao">
+      <div class="folha-toque-titulo">${quantas} etiqueta${quantas > 1 ? "s" : ""} pronta${quantas > 1 ? "s" : ""}</div>
+      <a class="btn btn-primary" id="folha-toque-abrir" href="${url}" target="_blank" rel="noopener">
+        🖨 Abrir para imprimir
+      </a>
+      <div class="folha-toque-dica">
+        Abre o PDF no tamanho exato. Toque em compartilhar → Imprimir.
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="folha-toque-fechar">fechar</button>
+    </div>`;
+  document.body.appendChild(caixa);
+
+  const fechar = () => {
+    caixa.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  };
+  caixa.querySelector("#folha-toque-fechar").addEventListener("click", fechar);
+  // Depois de abrir, a caixa some sozinha — ninguém quer fechar duas coisas
+  caixa.querySelector("#folha-toque-abrir").addEventListener("click", () => setTimeout(fechar, 800));
+  caixa.addEventListener("click", (e) => {
+    if (e.target === caixa) fechar();
+  });
+}
+
+async function imprimirPDF(lista) {
+  try {
+    const blob = await pedirBlob("/api/impressao/pdf", { ids: lista.map((e) => e.id) });
+    const url = URL.createObjectURL(blob);
+    const noCelular = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+    if (noCelular) {
+      mostrarBotaoDoPdf(url, lista.length);
+      return { ok: true, quantidade: lista.length, via: "pdf-toque" };
+    }
+
+    const quadro = document.createElement("iframe");
+    quadro.style.cssText = "position:fixed;width:0;height:0;border:0;visibility:hidden;";
+    quadro.src = url;
+    document.body.appendChild(quadro);
+    await new Promise((pronto) => {
+      quadro.onload = pronto;
+      setTimeout(pronto, 4000); // não trava se o onload não vier
+    });
+    try {
+      quadro.contentWindow.focus();
+      quadro.contentWindow.print();
+    } catch {
+      window.open(url, "_blank");
+    }
+    setTimeout(() => {
+      quadro.remove();
+      URL.revokeObjectURL(url);
+    }, 60000);
+    return { ok: true, quantidade: lista.length, via: "pdf" };
+  } catch (err) {
+    return { ok: false, erro: err.message };
+  }
+}
+
+/**
+ * Reserva: a mesma etiqueta em HTML, impressa pela página.
+ *
+ * Serve para quando o PDF não pode ser gerado (servidor fora do ar, rota bloqueada).
+ * Sai correto se a pessoa escolher "Escala: 100%" na caixa de impressão — por isso
+ * não é o caminho principal.
+ */
+async function imprimirHTML(lista) {
+  await garantirQRs(lista);
+  aplicarTamanhoDaPagina();
+
+  const area = el("print-area");
+  area.innerHTML = `<div class="folha">${lista.map((e) => etiquetaHTML(e)).join("")}</div>`;
+  document.body.classList.add("imprimindo-folha");
+
+  const limpar = () => {
+    document.body.classList.remove("imprimindo-folha");
+    area.innerHTML = "";
+    window.removeEventListener("afterprint", limpar);
+  };
+  window.addEventListener("afterprint", limpar);
+  // Safari e alguns Android não disparam afterprint: rede de segurança.
+  setTimeout(limpar, 60000);
+
+  window.print();
+  return { ok: true, quantidade: lista.length, via: "html" };
+}

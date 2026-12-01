@@ -1,0 +1,103 @@
+"use strict";
+
+/**
+ * QR das etiquetas.
+ *
+ * O conteúdo do QR é curto de propósito: `TAGGO1:<id da etiqueta>`. O prefixo
+ * serve para o leitor da contagem reconhecer na hora que aquele QR é nosso e
+ * ignorar código de barras de embalagem de fornecedor, que é o que mais aparece
+ * na frente da câmera numa cozinha.
+ *
+ * O SVG é gerado na hora, não guardado no banco: são cerca de 1 KB por etiqueta,
+ * e com milhares de etiquetas isso inflaria a base sem necessidade. Um cache em
+ * memória evita gerar o mesmo QR duas vezes na mesma sessão.
+ */
+
+const QRCode = require("qrcode");
+
+/** O que vai dentro dos QR novos. */
+const PREFIXO = "TAGGO1:";
+
+/**
+ * OS PREFIXOS QUE O LEITOR ACEITA — e por que são mais de um.
+ *
+ * Etiqueta impressa é um objeto físico: ela fica na câmara fria por dias depois
+ * de o software mudar. Quando a marca passou de RITO para Tag.go, o prefixo
+ * gravado no QR mudou junto — e todas as etiquetas já coladas nos potes viraram
+ * papel que o sistema não reconhecia. O sintoma na cozinha foi o pior possível:
+ * "bipei e não deu baixa", sem explicação nenhuma.
+ *
+ * O leitor passa a aceitar os dois. Não custa nada e resolve o problema inteiro:
+ * quem escreve usa só o novo, quem lê entende os dois, e as etiquetas antigas
+ * vão saindo de circulação sozinhas conforme os produtos são consumidos.
+ *
+ * Aceitar prefixo antigo NÃO afrouxa a validação: o que protege contra bipar
+ * código de barras de fornecedor é a exigência dos 10 caracteres hexa logo
+ * abaixo, e ela continua igual.
+ */
+const PREFIXOS_ACEITOS = ["TAGGO1:", "RITO1:"];
+
+const cache = new Map();
+const LIMITE_CACHE = 500;
+
+/** Monta o conteúdo que vai dentro do QR. Sempre o prefixo atual. */
+function conteudoDoCodigo(id) {
+  return `${PREFIXO}${id}`;
+}
+
+/**
+ * Lê o que a câmera capturou e devolve o id da etiqueta, ou null se o código não
+ * é nosso. Aceita também o id digitado direto, para quando a câmera não estiver
+ * disponível e alguém precisar digitar o código impresso.
+ */
+function lerCodigo(bruto) {
+  const texto = String(bruto || "").trim();
+  if (!texto) return null;
+
+  /**
+   * Um caractere qualquer pode separar o prefixo do id. Um leitor de outro
+   * aparelho já trocou os `:` por `Ç` (ver src/impressora.js, qrTSPL), e o código
+   * ainda é o mesmo. O que vale é o id de 10 hexa, não o separador.
+   */
+  const solto = texto.toUpperCase().match(/^(?:TAGGO1|RITO1)[^0-9A-Z]?([0-9A-F]{10})$/);
+  const limpo = solto ? solto[1] : texto.trim().toUpperCase();
+
+  /**
+   * O id é `crypto.randomBytes(5)` em hexa: EXATAMENTE 10 caracteres de 0-9A-F.
+   *
+   * A medida é apertada de propósito. Antes aceitava de 6 a 16 caracteres, e um
+   * EAN-13 de embalagem — 7891000315507, treze dígitos — passava como se fosse id
+   * de etiqueta. Na contagem isso é pior que recusar: bipar a embalagem do
+   * fornecedor viraria "etiqueta não cadastrada" em vez de "esse código não é
+   * nosso", e a pessoa iria procurar uma etiqueta que nunca existiu.
+   */
+  return /^[0-9A-F]{10}$/.test(limpo) ? limpo : null;
+}
+
+/**
+ * SVG do QR. Correção de erro nível M: aguenta sujeira e gordura na etiqueta,
+ * que é a realidade de uma câmara fria, sem inflar o desenho.
+ */
+async function svg(id) {
+  if (cache.has(id)) return cache.get(id);
+
+  const desenho = await QRCode.toString(conteudoDoCodigo(id), {
+    type: "svg",
+    errorCorrectionLevel: "M",
+    margin: 0,
+    color: { dark: "#000000", light: "#0000" },
+  });
+
+  // Sem width/height fixos: quem exibe decide o tamanho pelo CSS
+  const limpo = desenho
+    .replace(/<\?xml[^>]*\?>/, "")
+    .replace(/\swidth="[^"]*"/, "")
+    .replace(/\sheight="[^"]*"/, "")
+    .trim();
+
+  if (cache.size >= LIMITE_CACHE) cache.clear();
+  cache.set(id, limpo);
+  return limpo;
+}
+
+module.exports = { svg, conteudoDoCodigo, lerCodigo, PREFIXO, PREFIXOS_ACEITOS };

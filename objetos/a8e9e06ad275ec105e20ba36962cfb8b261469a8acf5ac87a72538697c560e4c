@@ -1,0 +1,107 @@
+/**
+ * A pergunta "por quê?" na hora de tirar uma etiqueta de circulação.
+ *
+ * Sem motivo, o sistema sabe que o item sumiu do estoque mas não sabe se foi usado,
+ * jogado fora ou transformado em outra coisa — e as três somem igual, significando
+ * coisas opostas para o negócio. Consumo é receita; descarte é prejuízo;
+ * porcionamento não é nem um nem outro.
+ *
+ * A lista é fechada e vem do servidor (src/motivos.js), não digitada. Texto livre
+ * transformaria "estragou", "estragado", "veio ruim" e "descarte" em quatro
+ * categorias, e ninguém conseguiria somar quanto se perdeu no mês.
+ *
+ * Botões grandes, e não um menu suspenso: quem responde isso está de luva, em pé, na
+ * frente da câmara fria.
+ */
+
+import { api } from "./api.js";
+import { el, esc } from "./util.js";
+
+/** Cache por sessão: a lista não muda entre um clique e outro. */
+let cache = null;
+
+async function carregar() {
+  if (cache) return cache;
+  try {
+    cache = await api.get("/api/labels/motivos");
+  } catch {
+    // Reserva mínima, para a tela não travar se o servidor não responder
+    cache = {
+      baixa: [
+        { id: "consumo", nome: "Consumo", icone: "🍽", descricao: "Usado na produção." },
+        { id: "estragou", nome: "Estragou", icone: "🤢", descricao: "Perdeu qualidade." },
+        { id: "venceu", nome: "Venceu", icone: "📅", descricao: "Passou da validade." },
+      ],
+      exclusao: [{ id: "engano", nome: "Criada por engano", icone: "✏", descricao: "" }],
+      padrao: "consumo",
+    };
+  }
+  return cache;
+}
+
+/**
+ * Abre a pergunta e devolve `{ id, observacao }`, ou `null` se a pessoa desistiu.
+ *
+ * `qual` é "baixa" (o item saiu do estoque) ou "exclusao" (a etiqueta não deveria
+ * existir — e aí a quantidade VOLTA para o estoque). São coisas diferentes de
+ * propósito: quem exclui achando que está dando baixa devolve mercadoria que já foi
+ * embora, e o estoque passa a mentir para cima.
+ */
+export function perguntarMotivo({ qual = "baixa", titulo, subtitulo } = {}) {
+  return new Promise((resolver) => {
+    carregar().then((listas) => {
+      const opcoes = qual === "exclusao" ? listas.exclusao : listas.baixa;
+
+      const anterior = document.getElementById("motivo-dialogo");
+      if (anterior) anterior.remove();
+
+      const caixa = document.createElement("div");
+      caixa.id = "motivo-dialogo";
+      caixa.className = "motivo-fundo no-print";
+      caixa.innerHTML = `
+        <div class="motivo-cartao" role="dialog" aria-modal="true" aria-label="${esc(titulo || "Motivo")}">
+          <div class="motivo-titulo">${esc(titulo || (qual === "exclusao" ? "Por que excluir?" : "Por que está saindo?"))}</div>
+          ${subtitulo ? `<div class="motivo-sub">${esc(subtitulo)}</div>` : ""}
+          <div class="motivo-opcoes">
+            ${opcoes
+              .map(
+                (m) => `
+                <button type="button" class="motivo-opcao" data-motivo="${esc(m.id)}">
+                  <span class="ic">${m.icone || "•"}</span>
+                  <span>
+                    <strong>${esc(m.nome)}</strong>
+                    ${m.descricao ? `<span class="motivo-desc">${esc(m.descricao)}</span>` : ""}
+                  </span>
+                </button>`
+              )
+              .join("")}
+          </div>
+          <label class="field" style="margin:14px 0 0;"><span>Observação (opcional)</span>
+            <input id="motivo_obs" maxlength="200" placeholder="ex: caixa chegou aberta"/></label>
+          <button type="button" class="btn btn-ghost btn-sm" id="motivo_cancelar" style="margin-top:10px;">cancelar</button>
+        </div>`;
+      document.body.appendChild(caixa);
+
+      const fechar = (resposta) => {
+        caixa.remove();
+        document.removeEventListener("keydown", aoTeclar);
+        resolver(resposta);
+      };
+      const aoTeclar = (e) => {
+        if (e.key === "Escape") fechar(null);
+      };
+      document.addEventListener("keydown", aoTeclar);
+
+      caixa.querySelectorAll("[data-motivo]").forEach((b) =>
+        b.addEventListener("click", () => {
+          const campo = el("motivo_obs");
+          fechar({ id: b.dataset.motivo, observacao: campo ? campo.value.trim() : "" });
+        })
+      );
+      el("motivo_cancelar").addEventListener("click", () => fechar(null));
+      caixa.addEventListener("click", (e) => {
+        if (e.target === caixa) fechar(null);
+      });
+    });
+  });
+}

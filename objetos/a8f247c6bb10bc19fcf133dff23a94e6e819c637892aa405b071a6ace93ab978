@@ -1,0 +1,392 @@
+"use strict";
+
+/**
+ * O DESENHO DA ETIQUETA — uma definição, três destinos.
+ *
+ * Existiam três desenhos paralelos da mesma etiqueta: CSS na tela, PDF na impressão
+ * manual e TSPL na impressão direta. Cada um com suas medidas, e portanto três
+ * chances de divergir — o que aconteceu: a tela mostrava uma coisa e o papel saía
+ * outra. Agora este módulo devolve uma LISTA DE ITENS em milímetros, medidos a
+ * partir do canto superior esquerdo, e cada destino só traduz:
+ *
+ *   src/pdf.js         → operadores PDF (inverte o y, que no PDF cresce para cima)
+ *   src/impressora.js  → comandos TSPL (milímetro × 8 pontos) ou lista para o GDI
+ *   public/js/folha.js → o mesmo leiaute em CSS, para a tela e para o navegador
+ *
+ * Mudar a etiqueta é mudar aqui. Os destinos não têm opinião sobre leiaute.
+ *
+ * As larguras de fonte são as da tabela AFM do Helvetica (o Arial tem as mesmas
+ * medidas), em milésimos do corpo. Medir de verdade importa porque nenhum dos três
+ * destinos quebra linha sozinho nem avisa quando o texto passa da borda: eu já
+ * estimei "largura média" e o nome do produto saiu cortado no papel.
+ */
+
+const LARGURAS = {
+  normal: {
+    " ":278,"!":278,'"':355,"#":556,"$":556,"%":889,"&":667,"'":191,"(":333,")":333,
+    "*":389,"+":584,",":278,"-":333,".":278,"/":278,":":278,";":278,"<":584,"=":584,
+    ">":584,"?":556,"@":1015,"[":278,"\\":278,"]":278,"^":469,"_":556,"`":333,
+    "{":334,"|":260,"}":334,"~":584,
+    A:667,B:667,C:722,D:722,E:667,F:611,G:778,H:722,I:278,J:500,K:667,L:556,M:833,
+    N:722,O:778,P:667,Q:778,R:722,S:667,T:611,U:722,V:667,W:944,X:667,Y:667,Z:611,
+    a:556,b:556,c:500,d:556,e:556,f:278,g:556,h:556,i:222,j:222,k:500,l:222,m:833,
+    n:556,o:556,p:556,q:556,r:333,s:500,t:278,u:556,v:500,w:722,x:500,y:500,z:500,
+  },
+  negrito: {
+    " ":278,"!":333,'"':474,"#":556,"$":556,"%":889,"&":722,"'":238,"(":333,")":333,
+    "*":389,"+":584,",":278,"-":333,".":278,"/":278,":":333,";":333,"<":584,"=":584,
+    ">":584,"?":611,"@":975,"[":333,"\\":278,"]":333,"^":584,"_":556,"`":333,
+    "{":389,"|":280,"}":389,"~":584,
+    A:722,B:722,C:722,D:722,E:667,F:611,G:778,H:722,I:278,J:556,K:722,L:611,M:833,
+    N:722,O:778,P:667,Q:778,R:722,S:667,T:611,U:722,V:667,W:944,X:667,Y:667,Z:611,
+    a:556,b:611,c:556,d:611,e:556,f:333,g:611,h:611,i:278,j:278,k:556,l:278,m:889,
+    n:611,o:611,p:611,q:611,r:389,s:556,t:333,u:611,v:556,w:778,x:556,y:556,z:500,
+  },
+};
+for (const tabela of Object.values(LARGURAS)) {
+  for (const digito of "0123456789") tabela[digito] = 556;
+}
+
+/** Largura de um texto, em mm. Acento mede como a letra de base. */
+function medir(texto, peso, corpoMm) {
+  const tabela = LARGURAS[peso] || LARGURAS.normal;
+  let total = 0;
+  for (const caractere of String(texto)) {
+    const base = caractere.normalize("NFD").replace(/[̀-ͯ]/g, "");
+    total += tabela[base] ?? tabela[caractere] ?? 600;
+  }
+  return (total / 1000) * corpoMm;
+}
+
+function limpar(v) {
+  return String(v ?? "")
+    .replace(/[\r\n\t]/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+/** Quebra por largura medida, sem cortar palavra, em até `maximo` linhas. */
+function quebrar(texto, peso, corpoMm, larguraMax, maximo) {
+  const palavras = String(texto).split(/\s+/).filter(Boolean);
+  const saida = [];
+  let atual = "";
+  for (const palavra of palavras) {
+    const tentativa = atual ? `${atual} ${palavra}` : palavra;
+    if (medir(tentativa, peso, corpoMm) <= larguraMax) {
+      atual = tentativa;
+      continue;
+    }
+    if (atual) saida.push(atual);
+    if (saida.length >= maximo) return saida.slice(0, maximo);
+    atual = palavra;
+    while (atual && medir(atual, peso, corpoMm) > larguraMax) atual = atual.slice(0, -1);
+  }
+  if (atual && saida.length < maximo) saida.push(atual);
+  return saida.length ? saida : [""];
+}
+
+/** Corta um texto de uma linha no que cabe. */
+function ateCaber(texto, peso, corpoMm, larguraMax) {
+  let saida = String(texto);
+  while (saida && medir(saida, peso, corpoMm) > larguraMax) saida = saida.slice(0, -1);
+  return saida;
+}
+
+function dataBR(iso) {
+  if (!iso) return "";
+  const [a, m, d] = String(iso).slice(0, 10).split("-");
+  return d && m && a ? `${d}/${m}/${a}` : String(iso);
+}
+
+/**
+ * OS CAMPOS DE DADOS DA ETIQUETA, em ordem de importância.
+ *
+ * Fica aqui, e não dentro de `montarLayout`, porque o TSPL não usa o layout: ele
+ * posiciona em pontos de impressora com fontes de largura fixa, o que é geometria
+ * própria. Mas o CONTEÚDO tem que ser o mesmo — quando cada um montava sua lista, a
+ * temperatura de recebimento entrou no PDF e não entrou no TSPL, e ninguém teria
+ * percebido até uma etiqueta sair sem o registro sanitário.
+ *
+ * Sobre a linha da data: em etiqueta de VOLUME RECEBIDO ela é a data da chegada, e a
+ * temperatura medida na chegada vai junto — é o registro que a vigilância procura, e
+ * as duas informações só fazem sentido lado a lado. Dividem UMA linha porque a
+ * etiqueta já usa todo o espaço útil: em duas, a última a entrar seria empurrada para
+ * fora, e o que cairia é o responsável, que também é registro obrigatório.
+ */
+/**
+ * O NOME QUE VAI IMPRESSO — "Filé Mignon - Médio".
+ *
+ * A porção herda o nome do produto da peça de origem, e só isso não basta na
+ * prateleira: três sacos escritos "FILÉ MIGNON" lado a lado, com pesos
+ * diferentes, obrigam a pegar cada um para saber qual é qual. Com o tamanho no
+ * nome, a pessoa acha o que precisa de longe.
+ *
+ * O tamanho fica num campo SEPARADO (`porcaoNome`) e é juntado só na hora de
+ * imprimir — nunca gravado dentro de `productNome`. Se fosse gravado junto, o
+ * relatório passaria a enxergar "Filé Mignon", "Filé Mignon - Médio" e "Filé
+ * Mignon - Grande" como três produtos diferentes, e a soma por produto pararia
+ * de fechar.
+ *
+ * Vive aqui, e não em cada destino, pelo mesmo motivo de todo o resto deste
+ * arquivo: o PDF, o TSPL e o driver precisam imprimir exatamente a mesma coisa.
+ */
+function nomeParaEtiqueta(etiqueta) {
+  const produto = limpar(etiqueta.productNome);
+  const tamanho = limpar(etiqueta.porcaoNome);
+  return tamanho ? `${produto} - ${tamanho}` : produto;
+}
+
+function camposDeDados(etiqueta) {
+  const temperatura = etiqueta.temperatura;
+  const temTemperatura =
+    temperatura !== null && temperatura !== undefined && temperatura !== "";
+  // 0 °C é temperatura legítima de câmara fria: só `null` significa "não mediram"
+  const grausTexto = temTemperatura ? `${String(temperatura).replace(".", ",")} °C` : "";
+  const ehVolume = etiqueta.tipo === "volume";
+
+  return [
+    ["Lote", etiqueta.lote],
+    ["Peso", etiqueta.peso],
+    /**
+     * ONDE GUARDAR — logo depois do peso, e antes do fornecedor.
+     *
+     * A posição é a ordem de utilidade de quem está com a etiqueta na mão: lote e
+     * peso identificam, o local diz para onde levar. Fornecedor e SIF são
+     * registro, consultados raramente.
+     *
+     * ATENÇÃO: este campo é um RETRATO do momento da impressão. Quando o item
+     * muda de local pela tela de mover, o papel continua dizendo o lugar antigo —
+     * papel não se atualiza sozinho. A tela de mover avisa disso e oferece
+     * reimprimir. O local de verdade é sempre o do sistema.
+     */
+    ["Local", etiqueta.localNome],
+    ["Forn", etiqueta.fornecedor],
+    ["SIF", etiqueta.sif],
+    [
+      ehVolume ? "Receb" : "Manip",
+      [dataBR(etiqueta.dataManipulacao), grausTexto].filter(Boolean).join("  "),
+    ],
+    ["Resp", etiqueta.responsavel],
+  ];
+}
+
+/**
+ * Monta a lista de itens da etiqueta.
+ *
+ * `medida` traz largura, altura, margem e o lado do QR, todos em mm — vêm do rolo
+ * configurado, porque rolo de 62 mm da Brother e rolo de 60 mm da Tomate não têm a
+ * mesma área útil.
+ *
+ * O rodapé (validade + QR) é ancorado no PÉ. Se ele seguisse o fluxo do texto, um
+ * produto de nome comprido empurraria a validade para fora da etiqueta — e validade
+ * é a única informação que não pode faltar.
+ */
+/**
+ * A logo está em condições de ser desenhada?
+ *
+ * Guarda própria, e não uma chamada a src/logo.js, porque este módulo é o
+ * desenho e o desenho não pode ter opinião sobre configuração. Aqui a pergunta é
+ * só uma: dá para percorrer essa grade sem estourar? Logo meio gravada por uma
+ * base antiga vira etiqueta SEM logo — que é exatamente o que já funcionava — em
+ * vez de derrubar a impressão no meio do serviço.
+ */
+function logoValida(logo) {
+  if (!logo || typeof logo !== "object") return null;
+  const { largura, altura, bits } = logo;
+  if (!Number.isInteger(largura) || !Number.isInteger(altura)) return null;
+  if (largura < 1 || altura < 1) return null;
+  if (!Array.isArray(bits) || bits.length !== altura) return null;
+  if (bits.some((l) => typeof l !== "string" || l.length !== largura)) return null;
+  return logo;
+}
+
+/**
+ * A grade da logo virada em FAIXAS HORIZONTAIS de pontos acesos.
+ *
+ * O PDF e o driver do Windows desenham a logo como retângulos, do mesmo jeito
+ * que já desenham o QR. Só que o QR tem 25 módulos de lado e a logo tem 176 por
+ * 40 — sete mil pontos. Um retângulo por ponto encheria cada página com milhares
+ * de operações, e uma folha de trinta etiquetas viraria um PDF de megabytes que
+ * demora a abrir.
+ *
+ * Uma marca real tem poucos trechos contínuos por linha: um traço, um vão, outro
+ * traço. Juntando os pontos vizinhos, as sete mil operações caem para algumas
+ * centenas, e o desenho é exatamente o mesmo — nenhum ponto a mais, nenhum a
+ * menos.
+ *
+ * Devolve `{ linha, de, ate }`, com `ate` exclusivo, em coordenadas da grade.
+ */
+function faixasDoBitmap(item) {
+  const faixas = [];
+  for (let linha = 0; linha < item.bits.length; linha += 1) {
+    const bits = item.bits[linha];
+    let inicio = -1;
+    for (let coluna = 0; coluna <= bits.length; coluna += 1) {
+      const aceso = coluna < bits.length && bits[coluna] === "1";
+      if (aceso && inicio === -1) inicio = coluna;
+      else if (!aceso && inicio !== -1) {
+        faixas.push({ linha, de: inicio, ate: coluna });
+        inicio = -1;
+      }
+    }
+  }
+  return faixas;
+}
+
+function montarLayout(etiqueta, medida) {
+  const largura = Number(medida.largura);
+  const altura = Number(medida.altura);
+  const margem = Number(medida.margem ?? 2);
+  const util = largura - 2 * margem;
+  const qrLado = Math.min(Number(medida.qr ?? 18), altura / 3);
+  const itens = [];
+
+  /**
+   * A logo da loja, se a casa tiver enviado uma. Vem pela medida porque é ela que
+   * já atravessa os três destinos de impressão — ver `medidaDeImpressao`.
+   *
+   * 4 mm de altura: a grade guardada tem 40 pontos, então imprime a 10 pontos por
+   * milímetro numa cabeça de 8. Sobra resolução, que é o lado certo de errar —
+   * ampliar depois mostraria o serrilhado.
+   */
+  const logo = logoValida(medida.logo);
+  const LOGO_MM = 4;
+
+  const texto = (x, yBase, conteudo, corpo, peso = "normal") => {
+    if (!conteudo) return;
+    itens.push({ tipo: "texto", x, y: yBase, texto: String(conteudo), corpo, peso });
+  };
+
+  /* ---- orçamento vertical, decidido antes de desenhar ---- */
+  const CORPO_TOPO = 2.1;
+  const CORPO_NOME = 3.9;
+  const CORPO_DADO = 2.5;
+  const CORPO_CODIGO = 1.9;
+  const CORPO_VAL_ROTULO = 2.1;
+  const CORPO_VAL_DATA = 4.6;
+
+  /**
+   * O QR entra 3 mm A MAIS para dentro, além da margem.
+   *
+   * Ele é o elemento mais sensível da etiqueta: um texto cortado na borda ainda se
+   * lê pelo resto da frase, mas QR com um pedaço faltando não é lido por leitor
+   * nenhum — a correção de erro cobre sujeira e gordura, não pedaço ausente. Como
+   * ele vive no canto inferior direito, que é onde toda imprecisão de driver e de
+   * alinhamento de rolo se acumula, vale dar folga extra só a ele.
+   */
+  const RECUO_QR = 3;
+
+  /**
+   * O código legível saiu de baixo do QR e foi para a coluna da esquerda, embaixo da
+   * validade. Debaixo do QR ele custava quase 3 mm de altura ao rodapé inteiro, e
+   * eram justamente os 3 mm que faziam a última linha de dados (o responsável)
+   * deixar de caber. Na esquerda ele usa espaço que já estava sobrando.
+   */
+  const alturaRodape = qrLado + RECUO_QR;
+  const yRodapeTopo = altura - margem - alturaRodape;
+  const yRegua = yRodapeTopo - 1.4;
+
+  /* ---- topo: marca à esquerda, código à direita ---- */
+
+  /**
+   * A LOGO DA LOJA OCUPA O LUGAR DA PALAVRA "Tag.go", e é por isso que ela cabe.
+   *
+   * A etiqueta de 60×60 mm não tem espaço sobrando: cada milímetro já está
+   * comprometido com nome, dados, régua, validade, código e QR. Abrir uma faixa
+   * nova para a marca da casa custaria uma linha de dado — e a linha que cai é
+   * sempre a última da lista, que hoje é o responsável.
+   *
+   * Como o canto superior esquerdo já imprimia "Tag.go", a logo simplesmente
+   * assume esse posto. A faixa cresce de 3,3 mm para 4 mm — sete décimos de
+   * milímetro, que quase nunca chegam a custar uma linha.
+   *
+   * E o crédito do Tag.go não some: ele vai para o fim da linha do código
+   * legível, lá embaixo, onde já sobrava espaço. Casa em destaque, fornecedor
+   * discreto, ninguém perde nada.
+   */
+  const idTexto = `#${limpar(etiqueta.id)}`;
+  const xId = largura - margem - medir(idTexto, "normal", CORPO_TOPO);
+  let y;
+
+  if (logo) {
+    itens.push({
+      tipo: "bitmap",
+      x: margem,
+      y: margem,
+      largura: (logo.largura / logo.altura) * LOGO_MM,
+      altura: LOGO_MM,
+      colunas: logo.largura,
+      linhas: logo.altura,
+      bits: logo.bits,
+    });
+    /** O código fica no meio da faixa da logo — alinhado pelo olho, não pelo topo. */
+    texto(xId, margem + LOGO_MM / 2 + CORPO_TOPO / 2, idTexto, CORPO_TOPO);
+    y = margem + LOGO_MM;
+  } else {
+    y = margem + CORPO_TOPO;
+    texto(margem, y, "Tag.go", CORPO_TOPO, "negrito");
+    texto(xId, y, idTexto, CORPO_TOPO);
+    y += 1.2;
+  }
+
+  /* ---- nome do produto: até 2 linhas; se não couber, o corpo diminui ---- */
+  const nome = nomeParaEtiqueta(etiqueta).toUpperCase();
+  let corpoNome = CORPO_NOME;
+  let linhas = quebrar(nome, "negrito", corpoNome, util, 2);
+  while (corpoNome > 2.4 && linhas.join(" ").length < nome.length) {
+    corpoNome -= 0.3;
+    linhas = quebrar(nome, "negrito", corpoNome, util, 2);
+  }
+  for (const linha of linhas) {
+    y += corpoNome + 0.5;
+    texto(margem, y, linha, corpoNome, "negrito");
+  }
+  y += 0.6;
+
+  /* ---- dados: entram os que couberem, na ordem de importância ---- */
+  const dados = camposDeDados(etiqueta);
+  const alturaDado = CORPO_DADO + 0.7;
+  for (const [rotulo, valor] of dados) {
+    const limpo = limpar(valor);
+    if (!limpo || limpo === "—") continue;
+    if (y + alturaDado > yRegua - 0.5) break;
+    y += alturaDado;
+    texto(margem, y, ateCaber(`${rotulo}: ${limpo}`, "normal", CORPO_DADO, util), CORPO_DADO);
+  }
+
+  /* ---- régua ---- */
+  itens.push({ tipo: "caixa", x: margem, y: yRegua, largura: util, altura: 0.3 });
+
+  /* ---- coluna da esquerda do rodapé: validade e, abaixo, o código legível ---- */
+  let yPe = yRodapeTopo + CORPO_VAL_ROTULO;
+  texto(margem, yPe, "VALIDADE", CORPO_VAL_ROTULO);
+  yPe += 0.8 + CORPO_VAL_DATA;
+  texto(margem, yPe, dataBR(etiqueta.validade), CORPO_VAL_DATA, "negrito");
+  // O código vai impresso em texto porque a contagem não pode depender só da câmera
+  yPe += 1 + CORPO_CODIGO;
+  /** Com logo da loja no topo, o crédito do Tag.go pega carona aqui — espaço que já sobrava. */
+  texto(margem, yPe, logo ? `${limpar(etiqueta.id)} · Tag.go` : limpar(etiqueta.id), CORPO_CODIGO);
+
+  /* ---- QR, recuado dos dois lados que encostam na borda ---- */
+  itens.push({
+    tipo: "qr",
+    x: largura - margem - qrLado - RECUO_QR,
+    y: yRodapeTopo,
+    lado: qrLado,
+    conteudo: `TAGGO1:${limpar(etiqueta.id)}`,
+  });
+
+  return { largura, altura, margem, itens };
+}
+
+module.exports = {
+  montarLayout,
+  faixasDoBitmap,
+  camposDeDados,
+  nomeParaEtiqueta,
+  medir,
+  quebrar,
+  ateCaber,
+  dataBR,
+  LARGURAS,
+};

@@ -1,0 +1,42 @@
+"use strict";
+
+/**
+ * Tipos de etiqueta.
+ *
+ * A etiqueta é a UNIDADE FÍSICA rastreada, e ela nasce em três momentos
+ * diferentes da vida da mercadoria. Ter o tipo explícito é o que permite tudo
+ * conviver numa lista só — recebido, porcionado e manipulado — sem virar sopa.
+ *
+ * A genealogia (`paiId`) é o que dá nome ao sistema: da porção você chega na
+ * caixa, e da caixa na nota fiscal.
+ */
+
+const TIPOS = [
+  {
+    id: "volume",
+    nome: "Volume recebido",
+    descricao: "Nasce no recebimento: a caixa, o fardo, o engradado que chegou.",
+    // Rotulada na entrada, com a validade original do fabricante
+    validadePadrao: "original",
+  },
+  {
+    id: "porcao",
+    nome: "Porção",
+    descricao: "Nasce do porcionamento de um volume. Aponta para a etiqueta-mãe.",
+    validadePadrao: "manipulada",
+  },
+  {
+    id: "manipulacao",
+    nome: "Manipulação",
+    descricao: "Aberto, fracionado ou preparado na cozinha, sem vir de um volume.",
+    validadePadrao: "manipulada",
+  },
+];
+
+const IDS = TIPOS.map((t) => t.id);
+
+function acharTipo(id) {
+  return TIPOS.find((t) => t.id === id) || TIPOS.find((t) => t.id === "manipulacao");
+}
+
+module.exports = { TIPOS, IDS, acharTipo };

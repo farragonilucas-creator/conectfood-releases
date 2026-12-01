@@ -1,0 +1,214 @@
+"use strict";
+
+/**
+ * O FUSO DA CASA — em que dia cada coisa aconteceu.
+ *
+ * Todo instante do sistema é gravado em UTC (`new Date().toISOString()`), e isso
+ * está certo: UTC é o único jeito de dois aparelhos concordarem sobre a ordem
+ * dos fatos. O erro não estava em GRAVAR, estava em PERGUNTAR.
+ *
+ * Para saber a que dia — ou semana, ou mês — um instante pertence, o sistema
+ * cortava os dez primeiros caracteres do texto ISO. Isso responde "que dia era
+ * em Greenwich", e a cozinha não fica em Greenwich. Em Bauru, UTC−3, a meia-noite
+ * de Londres é 21h daqui:
+ *
+ *   Uma baixa às 22h30 de terça vira "quarta-feira" no relatório.
+ *   Como a semana do Tag.go FECHA na terça, essa baixa cai na semana SEGUINTE.
+ *
+ * Ou seja: as últimas três horas de todo dia de serviço — que num café é boa
+ * parte do movimento da noite — eram arquivadas no dia errado. No último dia do
+ * mês, no mês errado. No dia da contagem, na semana errada. Os totais fechavam
+ * com o livro (nada sumia), mas cada período recebia o pedaço de outro, e por
+ * isso o CMV semanal chacoalhava sem motivo aparente.
+ *
+ * Este módulo é a resposta certa para "que dia era AQUI". O fuso vem da
+ * configuração (`TAGGO_FUSO`), com padrão America/Sao_Paulo.
+ *
+ * POR QUE UM NOME DE FUSO E NÃO UM NÚMERO DE HORAS. Um deslocamento fixo (−3)
+ * seria menos código e estaria errado na primeira vez que o país voltasse a ter
+ * horário de verão, ou no primeiro cliente fora do horário de Brasília. O nome
+ * carrega as regras junto, e o próprio Node sabe aplicá-las.
+ */
+
+const config = require("./config");
+
+const PADRAO = "America/Sao_Paulo";
+
+/** Cache dos formatadores: criar um `Intl.DateTimeFormat` não é barato. */
+const formatadores = new Map();
+
+function zona(tz) {
+  return tz || config.fusoHorario || PADRAO;
+}
+
+function formatador(tz) {
+  const chave = zona(tz);
+  if (!formatadores.has(chave)) {
+    formatadores.set(
+      chave,
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: chave,
+        hour12: false,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      })
+    );
+  }
+  return formatadores.get(chave);
+}
+
+function pedacos(instante, tz) {
+  const partes = formatador(tz).formatToParts(instante);
+  const mapa = {};
+  for (const p of partes) if (p.type !== "literal") mapa[p.type] = p.value;
+  /** `hour12: false` devolve 24 para a meia-noite em alguns ambientes. */
+  const hora = Number(mapa.hour) % 24;
+  return {
+    ano: Number(mapa.year),
+    mes: Number(mapa.month),
+    dia: Number(mapa.day),
+    hora,
+    minuto: Number(mapa.minute),
+    segundo: Number(mapa.second),
+  };
+}
+
+/**
+ * VAZIO NÃO É UMA DATA — e o JavaScript discorda disso de um jeito perigoso.
+ *
+ * `new Date(null)` não dá inválido: dá 1º de janeiro de 1970, porque `null` vira
+ * zero e zero é a origem do tempo. `new Date("")` também. Sem esta guarda, todo
+ * campo de data em branco viraria "31/12/1969" no fuso de cá — uma data de
+ * aparência perfeitamente normal, que passaria por qualquer filtro de período
+ * sem levantar suspeita e apareceria no relatório como um lançamento antiquíssimo.
+ *
+ * O próprio teste desta guarda foi quem achou o defeito.
+ */
+function paraData(valor) {
+  if (valor === null || valor === undefined || valor === "") return null;
+  const d = valor instanceof Date ? valor : new Date(valor);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+/* ------------------------------ Perguntas ------------------------------ */
+
+/**
+ * Em que dia da casa este instante caiu. `"2026-08-12T01:30:00Z"` → `"2026-08-11"`.
+ *
+ * Devolve string vazia para entrada inválida, e não a data de hoje: um campo
+ * vazio que vira "hoje" é como um lançamento sem data aparece somado no mês
+ * corrente, e ninguém descobre que ele estava sem data.
+ */
+function dia(instante, tz) {
+  const d = paraData(instante);
+  if (!d) return "";
+  const p = pedacos(d, tz);
+  return `${p.ano}-${String(p.mes).padStart(2, "0")}-${String(p.dia).padStart(2, "0")}`;
+}
+
+/** `"2026-08-12T01:30:00Z"` → `"2026-08"`. */
+function mes(instante, tz) {
+  return dia(instante, tz).slice(0, 7);
+}
+
+/** O dia de hoje na casa. Substitui `hojeISO()` em tudo que é data de operação. */
+function hoje(tz) {
+  return dia(new Date(), tz);
+}
+
+/**
+ * Quanto o fuso está adiantado ou atrasado em relação ao UTC, NESTE instante.
+ *
+ * Precisa ser "neste instante" porque em país com horário de verão o
+ * deslocamento muda ao longo do ano — e é justamente na semana da virada que um
+ * relatório com deslocamento fixo erra.
+ */
+function deslocamentoMs(instante, tz) {
+  const p = pedacos(instante, tz);
+  const comoSeFosseUTC = Date.UTC(p.ano, p.mes - 1, p.dia, p.hora, p.minuto, p.segundo);
+  /** Segundos e abaixo não interessam: o deslocamento de fuso é sempre em minutos. */
+  const base = Math.floor(instante.getTime() / 1000) * 1000;
+  return comoSeFosseUTC - base;
+}
+
+/**
+ * O instante UTC em que um dia da casa COMEÇA. `"2026-08-11"` → `"...T03:00:00.000Z"`.
+ *
+ * As duas passadas não são zelo excessivo. O deslocamento depende do instante, e
+ * o instante é o que se está tentando descobrir — então o primeiro palpite usa o
+ * deslocamento do horário errado. Na virada do horário de verão os dois diferem
+ * de uma hora, e uma passada só devolveria 23h do dia anterior. A segunda passada
+ * corrige, e a partir daí o valor é estável.
+ */
+function inicioDoDia(diaISO, tz) {
+  const [ano, m, d] = String(diaISO).slice(0, 10).split("-").map(Number);
+  if (!Number.isFinite(ano) || !Number.isFinite(m) || !Number.isFinite(d)) return null;
+
+  const meiaNoiteIngenua = Date.UTC(ano, m - 1, d, 0, 0, 0, 0);
+  let instante = new Date(meiaNoiteIngenua - deslocamentoMs(new Date(meiaNoiteIngenua), tz));
+  instante = new Date(meiaNoiteIngenua - deslocamentoMs(instante, tz));
+  return instante.toISOString();
+}
+
+/**
+ * O último instante de um dia da casa — o fim de um período.
+ *
+ * Não é "início do dia seguinte": o período é fechado nas duas pontas em todo o
+ * sistema (`>= de && <= ate`), e trocar por aberto aqui faria a última bipada de
+ * 23:59:59 ficar de fora exatamente nos dias em que ela mais importa, que são os
+ * de fechamento.
+ */
+function fimDoDia(diaISO, tz) {
+  const comeco = inicioDoDia(diaISO, tz);
+  if (!comeco) return null;
+  const seguinte = new Date(new Date(comeco).getTime() + 26 * 3600 * 1000);
+  const proximo = inicioDoDia(dia(seguinte, tz), tz);
+  return new Date(new Date(proximo).getTime() - 1).toISOString();
+}
+
+/**
+ * O MESMO INSTANTE, ESCRITO COMO O RELÓGIO DA PAREDE MOSTRARIA — para o Excel.
+ *
+ * Uma planilha não tem fuso: cada célula de data guarda um número que quer dizer
+ * "tantos dias desde 1899", e o Excel mostra esse número como está. Mandar o
+ * instante UTC direto fazia a coluna Data/Hora exibir 12/08 01:30 para uma
+ * bipada das 22h30 do dia 11 — três horas adiantada, e no dia errado quando
+ * passava da meia-noite de Greenwich. Quem fosse conferir a planilha contra o
+ * caderno da cozinha não bateria uma linha.
+ *
+ * A conversão é de propósito só na SAÍDA para a planilha. O que está guardado
+ * continua em UTC; o que é exibido passa a ser o horário da casa.
+ */
+function relogioLocal(instante, tz) {
+  const d = paraData(instante);
+  if (!d) return null;
+  const p = pedacos(d, tz);
+  return new Date(Date.UTC(p.ano, p.mes - 1, p.dia, p.hora, p.minuto, p.segundo)).toISOString();
+}
+
+/** O fuso configurado existe? Um nome errado derrubaria todo relatório. */
+function valido(tz) {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zona(tz) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+module.exports = {
+  dia,
+  mes,
+  hoje,
+  inicioDoDia,
+  fimDoDia,
+  relogioLocal,
+  deslocamentoMs,
+  valido,
+  zona,
+  PADRAO,
+};

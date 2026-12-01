@@ -1,0 +1,249 @@
+"use strict";
+
+const express = require("express");
+const auth = require("../auth");
+const estoqueEtiquetas = require("../estoque-etiquetas");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto, num, qtd, chave } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/**
+ * "maço", "bdj" (bandeja), "rolo", "fardo" e "folha" entraram pelo Controle de
+ * Compras: hortaliça, cogumelo e embalagem de cozinha não se compram por
+ * peso — vêm contados assim na nota, e forçar "un" genérico perderia
+ * exatamente a informação que o relatório de Compras precisa mostrar.
+ */
+const UNIDADES = ["kg", "g", "un", "l", "ml", "maço", "bdj", "rolo", "fardo", "folha"];
+const CONSERVACOES = ["refrigerado", "congelado", "seco"];
+
+/**
+ * Categoria e fornecedor chegam como id e são resolvidos aqui contra o cadastro.
+ * O nome também é gravado no produto: é um retrato do momento, para a tela e o
+ * relatório não precisarem cruzar duas listas em cada linha. Se o cadastro for
+ * renomeado, a rota de cadastros propaga o novo nome para os produtos.
+ */
+async function resolverVinculos(dados, corpo, atual) {
+  const resultado = {};
+
+  if (corpo.categoriaId !== undefined) {
+    const id = texto(corpo.categoriaId);
+    if (!id) {
+      resultado.categoriaId = null;
+      resultado.categoria = "";
+    } else {
+      const categoria = await dados.categorias.achar(id);
+      if (!categoria) return { erro: "Categoria não encontrada" };
+      resultado.categoriaId = categoria.id;
+      resultado.categoria = categoria.nome;
+    }
+  } else {
+    resultado.categoriaId = atual.categoriaId ?? null;
+    resultado.categoria = atual.categoria || "";
+  }
+
+  if (corpo.fornecedorId !== undefined) {
+    const id = texto(corpo.fornecedorId);
+    if (!id) {
+      resultado.fornecedorId = null;
+      resultado.fornecedor = "";
+    } else {
+      const fornecedor = await dados.fornecedores.achar(id);
+      if (!fornecedor) return { erro: "Fornecedor não encontrado" };
+      resultado.fornecedorId = fornecedor.id;
+      resultado.fornecedor = fornecedor.nome;
+    }
+  } else {
+    resultado.fornecedorId = atual.fornecedorId ?? null;
+    resultado.fornecedor = atual.fornecedor || "";
+  }
+
+  /**
+   * O LOCAL PADRÃO — onde este produto costuma morar.
+   *
+   * Não é onde ele está: é o palpite que o recebimento usa para já vir
+   * preenchido. Quem decide onde o volume está de fato é a etiqueta.
+   *
+   * Guardar o padrão aqui é o que faz a nota de trinta itens ser lançada sem
+   * trinta escolhas de local. Sem isso, ou o lançamento fica lento e a pessoa
+   * desiste, ou o campo vira opcional e o relatório por local nasce furado.
+   */
+  if (corpo.localId !== undefined) {
+    const id = texto(corpo.localId);
+    if (!id) {
+      resultado.localId = null;
+      resultado.localNome = "";
+    } else {
+      const local = await dados.locais.achar(id);
+      if (!local) return { erro: "Local não encontrado" };
+      resultado.localId = local.id;
+      resultado.localNome = local.nome;
+    }
+  } else {
+    resultado.localId = atual.localId ?? null;
+    resultado.localNome = atual.localNome || "";
+  }
+
+  return resultado;
+}
+
+/**
+ * Código de barras (EAN/GTIN): só dígitos, de 8 a 14. Vazio ou inválido vira
+ * "" — um código quebrado não pode casar com nada na nota.
+ */
+function eanLimpo(bruto, atual = "") {
+  if (bruto === undefined) return atual;
+  const d = String(bruto || "").replace(/\D/g, "");
+  return d.length >= 8 && d.length <= 14 ? d : "";
+}
+
+function limpar(corpo, atual = {}) {
+  return {
+    nome: texto(corpo.nome, atual.nome || ""),
+    ean: eanLimpo(corpo.ean, atual.ean || ""),
+    sif: texto(corpo.sif, atual.sif || ""),
+    conservacao: CONSERVACOES.includes(corpo.conservacao)
+      ? corpo.conservacao
+      : atual.conservacao || "refrigerado",
+    unidade: UNIDADES.includes(corpo.unidade) ? corpo.unidade : atual.unidade || "kg",
+    validadeOriginalDias: Math.max(
+      0,
+      num(corpo.validadeOriginalDias, num(atual.validadeOriginalDias, 7))
+    ),
+    validadeManipuladaDias: Math.max(
+      0,
+      num(corpo.validadeManipuladaDias, num(atual.validadeManipuladaDias, 3))
+    ),
+    estoqueMinimo: Math.max(0, qtd(num(corpo.estoqueMinimo, num(atual.estoqueMinimo, 0)))),
+    porcoesPadrao: limparPorcoesPadrao(corpo.porcoesPadrao, atual.porcoesPadrao),
+  };
+}
+
+/**
+ * OS TAMANHOS DE PORÇÃO QUE A CASA USA.
+ *
+ * O filé sai em 120, 180 e 400 g porque são os pratos do cardápio. Cadastrando
+ * isso no produto, a tela de porcionamento já abre com os tamanhos certos e
+ * ninguém digita peso na correria — que é onde entra o erro de vírgula que
+ * transforma 0,180 kg em 1,80 kg e estoura o rendimento.
+ *
+ * O peso é guardado na UNIDADE DO PRODUTO (kg), não em gramas. A tela mostra em
+ * gramas porque é como a cozinha fala, mas guardar em duas unidades diferentes
+ * pelo sistema seria a origem garantida de um erro de mil vezes.
+ */
+function limparPorcoesPadrao(bruto, atual) {
+  if (bruto === undefined) return Array.isArray(atual) ? atual : [];
+  if (!Array.isArray(bruto)) return [];
+
+  return bruto
+    .map((p) => ({
+      nome: texto(p.nome).slice(0, 30),
+      pesoCada: qtd(num(p.pesoCada, 0)),
+    }))
+    .filter((p) => p.pesoCada > 0)
+    .slice(0, 12)
+    .sort((a, b) => a.pesoCada - b.pesoCada);
+}
+
+router.get(
+  "/",
+  auth.exigir("produtos.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const [lista, etiquetas] = await Promise.all([
+      dados.produtos.listar({ incluirInativos: req.query.inativos === "1" }),
+      dados.etiquetas.listar({ limite: 5000 }),
+    ]);
+    /**
+     * Cada produto vai com os DOIS números: o etiquetado (a verdade física) e o
+     * lançado (o que o sistema calculou). A diferença entre eles é a medida de quanto
+     * saiu sem baixa — ver src/estoque-etiquetas.js.
+     */
+    res.json(estoqueEtiquetas.anotarProdutos(lista, etiquetas));
+  })
+);
+
+router.post(
+  "/",
+  auth.exigir("produtos.cadastrar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const limpos = limpar(req.body || {});
+    if (!limpos.nome) return res.status(400).json({ error: "Nome do produto é obrigatório" });
+
+    const ativos = await dados.produtos.listar();
+    if (ativos.some((p) => chave(p.nome) === chave(limpos.nome))) {
+      return res.status(400).json({ error: "Já existe um produto ativo com esse nome" });
+    }
+
+    const vinculos = await resolverVinculos(dados, req.body || {}, {});
+    if (vinculos.erro) return res.status(400).json({ error: vinculos.erro });
+
+    const produto = await dados.produtos.criar({
+      ...limpos,
+      ...vinculos,
+      id: uid(),
+      estoqueAtual: 0,
+      custoMedio: 0,
+      ativo: true,
+      criadoEm: agora(),
+    });
+    res.json(produto);
+  })
+);
+
+router.put(
+  "/:id",
+  auth.exigir("produtos.cadastrar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const produto = await dados.produtos.achar(req.params.id);
+    if (!produto) return res.status(404).json({ error: "Produto não encontrado" });
+
+    const limpos = limpar(req.body || {}, produto);
+    if (!limpos.nome) return res.status(400).json({ error: "Nome do produto é obrigatório" });
+    if ((req.body || {}).ativo !== undefined) limpos.ativo = (req.body || {}).ativo !== false;
+
+    const vinculos = await resolverVinculos(dados, req.body || {}, produto);
+    if (vinculos.erro) return res.status(400).json({ error: vinculos.erro });
+
+    // estoqueAtual e custoMedio nunca são editados à mão: só por recebimento ou contagem
+    const atualizado = await dados.produtos.atualizar(produto.id, { ...limpos, ...vinculos });
+    res.json(atualizado);
+  })
+);
+
+/**
+ * Desativa em vez de apagar: o histórico de recebimentos, etiquetas e contagens
+ * continua apontando para um produto que existe.
+ */
+router.delete(
+  "/:id",
+  auth.exigir("produtos.desativar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const produto = await dados.produtos.achar(req.params.id);
+    if (!produto) return res.status(404).json({ error: "Produto não encontrado" });
+    await dados.produtos.atualizar(produto.id, { ativo: false, desativadoEm: agora() });
+    res.json({ ok: true, desativado: true });
+  })
+);
+
+router.post(
+  "/:id/reativar",
+  auth.exigir("produtos.desativar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const produto = await dados.produtos.achar(req.params.id);
+    if (!produto) return res.status(404).json({ error: "Produto não encontrado" });
+    const atualizado = await dados.produtos.atualizar(produto.id, {
+      ativo: true,
+      desativadoEm: null,
+    });
+    res.json(atualizado);
+  })
+);
+
+module.exports = router;

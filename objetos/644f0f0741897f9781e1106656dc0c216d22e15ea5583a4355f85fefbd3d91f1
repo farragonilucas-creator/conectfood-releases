@@ -1,0 +1,227 @@
+"use strict";
+
+/**
+ * PARA ONDE O BACKUP VAI.
+ *
+ * Este módulo existe por causa de um buraco que só aparecia depois de publicar.
+ *
+ * Rodando na cozinha, backup é fácil: grava numa pasta ao lado dos dados e numa
+ * segunda pasta dentro do OneDrive. Rodando no Firebase, as duas somem — a
+ * função da Google roda num disco somente-leitura e não existe OneDrive nenhum
+ * naquele computador. O resultado era o pior possível: o backup automático
+ * falhava de seis em seis horas em silêncio, o botão "Fazer backup agora" dava
+ * erro, e o "zerar o sistema" se recusava a rodar (isso pelo menos era seguro:
+ * ele aborta em vez de apagar sem cópia).
+ *
+ * A saída é tratar destino como PEÇA TROCÁVEL. Cada destino sabe fazer quatro
+ * coisas — gravar, ler de volta, listar e remover — e o backup não precisa saber
+ * se aquilo é uma pasta no Windows ou um balde na nuvem.
+ *
+ *   pasta(dir)  → cozinha: a pasta local e a do OneDrive
+ *   balde()     → Firebase: o Cloud Storage do próprio projeto
+ *
+ * O balde é escolhido sozinho quando DB=firestore. Não tem o que configurar.
+ */
+
+const fs = require("fs");
+const path = require("path");
+const config = require("./config");
+
+/* ------------------------------ Pasta no disco ------------------------------ */
+
+function pasta(dir, tipo = "local") {
+  return {
+    tipo,
+    onde: dir,
+
+    /** Gravação atômica: escreve temporário e renomeia. Ninguém lê meio arquivo. */
+    async gravar(nome, conteudo) {
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const alvo = path.join(dir, nome);
+      const temp = `${alvo}.tmp`;
+      fs.writeFileSync(temp, conteudo, "utf-8");
+      fs.renameSync(temp, alvo);
+    },
+
+    async ler(nome) {
+      return fs.readFileSync(path.join(dir, nome), "utf-8");
+    },
+
+    async listar() {
+      if (!fs.existsSync(dir)) return [];
+      return fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith(PREFIXO) && f.endsWith(".json"))
+        .map((nome) => {
+          const info = fs.statSync(path.join(dir, nome));
+          return { nome, bytes: info.size, modificadoEm: info.mtime.toISOString() };
+        });
+    },
+
+    async remover(nome) {
+      fs.unlinkSync(path.join(dir, nome));
+    },
+  };
+}
+
+/* --------------------------- Cloud Storage (nuvem) --------------------------- */
+
+const PREFIXO = "taggo-backup-";
+/** Uma "pasta" dentro do balde, para o backup não se misturar com outra coisa. */
+const PASTA_NO_BALDE = "backups/";
+
+/**
+ * Descobre o nome do balde sem pedir nada a ninguém.
+ *
+ * Dentro do Firebase, a própria plataforma injeta FIREBASE_CONFIG com o balde
+ * padrão do projeto. Fora dele (um teste, a máquina de alguém), dá para apontar
+ * na mão com BACKUP_BUCKET.
+ */
+function nomeDoBalde() {
+  if (process.env.BACKUP_BUCKET) return process.env.BACKUP_BUCKET;
+  try {
+    const cfg = JSON.parse(process.env.FIREBASE_CONFIG || "{}");
+    if (cfg.storageBucket) return cfg.storageBucket;
+  } catch {
+    /* config ilegível: cai no palpite abaixo */
+  }
+  const projeto = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT;
+  return projeto ? `${projeto}.firebasestorage.app` : null;
+}
+
+/**
+ * Traduz o erro da Google para uma frase que diz o que fazer.
+ *
+ * "404 Not Found" no meio de um log não ajuda ninguém a entender que falta
+ * apertar um botão no console — e essa é, de longe, a causa mais provável.
+ */
+function explicar(err) {
+  const texto = String((err && err.message) || err);
+  if (/404|does not exist|notFound/i.test(texto)) {
+    return (
+      "O espaço de arquivos do projeto ainda não foi criado. Abra o console do " +
+      "Firebase, entre em Storage e clique em Começar. Depois é automático."
+    );
+  }
+  if (/403|permission|forbidden/i.test(texto)) {
+    return (
+      "O servidor não tem permissão de gravar no espaço de arquivos do projeto. " +
+      "No console do Google Cloud, dê o papel Storage Object Admin à conta de serviço."
+    );
+  }
+  return texto;
+}
+
+/**
+ * O balde do projeto no Firebase.
+ *
+ * `admin` entra por parâmetro para o teste poder passar um balde de mentira —
+ * mesma ideia do repositório Firestore.
+ */
+function balde(opcoes = {}) {
+  const nome = opcoes.nome || nomeDoBalde();
+  let cache = opcoes.bucket || null;
+
+  function abrir() {
+    if (cache) return cache;
+    const admin = opcoes.admin || require("firebase-admin");
+    if (!admin.apps || admin.apps.length === 0) admin.initializeApp();
+    cache = nome ? admin.storage().bucket(nome) : admin.storage().bucket();
+    return cache;
+  }
+
+  return {
+    tipo: "nuvem",
+    onde: nome ? `gs://${nome}/${PASTA_NO_BALDE}` : "espaço de arquivos do projeto",
+
+    async gravar(arquivo, conteudo) {
+      try {
+        await abrir()
+          .file(PASTA_NO_BALDE + arquivo)
+          .save(conteudo, {
+            resumable: false,
+            contentType: "application/json; charset=utf-8",
+          });
+      } catch (err) {
+        throw new Error(explicar(err));
+      }
+    },
+
+    async ler(arquivo) {
+      try {
+        const [buffer] = await abrir()
+          .file(PASTA_NO_BALDE + arquivo)
+          .download();
+        return buffer.toString("utf-8");
+      } catch (err) {
+        throw new Error(explicar(err));
+      }
+    },
+
+    async listar() {
+      try {
+        const [arquivos] = await abrir().getFiles({ prefix: PASTA_NO_BALDE + PREFIXO });
+        return arquivos
+          .map((f) => {
+            const so = String(f.name).slice(PASTA_NO_BALDE.length);
+            const meta = f.metadata || {};
+            return {
+              nome: so,
+              bytes: Number(meta.size || 0),
+              modificadoEm: meta.updated || meta.timeCreated || null,
+            };
+          })
+          .filter((a) => a.nome.startsWith(PREFIXO) && a.nome.endsWith(".json"));
+      } catch (err) {
+        throw new Error(explicar(err));
+      }
+    },
+
+    async remover(arquivo) {
+      await abrir()
+        .file(PASTA_NO_BALDE + arquivo)
+        .delete();
+    },
+  };
+}
+
+/* ------------------------------ Quem entra ------------------------------ */
+
+/**
+ * Os destinos ativos, na ordem de importância.
+ *
+ * A regra é a mesma dos dois lados: SEMPRE existe pelo menos um destino que
+ * sobrevive ao sumiço da pasta do projeto.
+ *
+ *   cozinha (arquivo)  → pasta local + pasta do OneDrive
+ *   nuvem (firestore)  → balde do projeto (a pasta local nem é tentada: o disco
+ *                        da função é somente-leitura e some a cada publicação)
+ */
+/**
+ * Destinos fixados na mão. Serve ao teste, que precisa exercitar o driver do
+ * balde sem projeto no Firebase — do mesmo jeito que dados.definir() troca o
+ * Firestore por um de mentira.
+ */
+let forcados = null;
+function definir(destinos) {
+  forcados = destinos;
+}
+
+function lista(opcoes = {}) {
+  if (forcados) return forcados;
+  const naNuvem = (opcoes.db || config.db) === "firestore";
+
+  if (naNuvem) {
+    const destinos = [balde(opcoes.balde || {})];
+    // Se alguém apontar uma pasta gravável de propósito, ela entra como reforço.
+    if (process.env.BACKUP_DIR) destinos.push(pasta(process.env.BACKUP_DIR));
+    return destinos;
+  }
+
+  const destinos = [pasta(config.backupDir, "local")];
+  const nuvem = config.backupNuvemDir;
+  if (nuvem) destinos.push(pasta(nuvem, "nuvem"));
+  return destinos;
+}
+
+module.exports = { pasta, balde, lista, definir, nomeDoBalde, PREFIXO, PASTA_NO_BALDE };

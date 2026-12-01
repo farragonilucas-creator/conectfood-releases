@@ -1,0 +1,417 @@
+"use strict";
+
+/**
+ * PORCIONAMENTO — a peça vira N porções.
+ *
+ * A etapa que faltava para o sistema fechar o ciclo. Até aqui uma etiqueta nascia
+ * (recebimento) e morria (baixa), mas nada ligava uma à outra: dava para criar
+ * etiquetas de porção soltas, e elas não descontavam a peça de origem nem herdavam o
+ * custo dela. Na prática, ninguém conseguia porcionar pelo sistema.
+ *
+ * O modelo é o de etapas: cada mudança de estado gera etiqueta NOVA e retira a
+ * anterior, e o QR liga a filha à mãe. A caixa recebida some de circulação no momento
+ * em que vira dez porções, e cada porção sabe de que caixa veio, de que nota, de que
+ * fornecedor.
+ *
+ * As regras de dinheiro estão em src/estoque.js (`calcularPorcionamento`). O resumo:
+ * o valor da peça vai INTEIRO para as porções, e a apara concentra esse valor num
+ * peso menor. Este módulo cuida do que isso significa para o ESTOQUE, que é a parte
+ * contraintuitiva:
+ *
+ *   a quantidade cai pela apara     (1,2 kg de aparas saem do estoque)
+ *   o valor total NÃO cai           (os R$ 600 continuam lá)
+ *   logo, o custo médio SOBE        (de R$ 60,00 para R$ 68,18 por kg)
+ *
+ * Registrar a apara como perda em reais seria contar a mesma coisa duas vezes: o
+ * dinheiro sairia da peça e ainda apareceria embutido nas porções. Quem porciona não
+ * perde dinheiro — descobre que o quilo aproveitável custa mais do que o quilo comprado.
+ */
+
+const estoque = require("./estoque");
+const { uid, agora, qtd, custo, dinheiro, num } = require("./util");
+
+/** Etapas que podem ser porcionadas. Porção de porção existe: peça → posta → cubo. */
+const TIPOS_PORCIONAVEIS = ["volume", "porcao", "manipulacao", "descongelo"];
+
+/**
+ * Valida o pedido e calcula tudo, sem tocar em nada.
+ *
+ * Separado da gravação de propósito: é esta função que a TELA usa para mostrar o
+ * custo da porção e o rendimento ao vivo, enquanto a pessoa ainda está digitando. Se
+ * o cálculo morasse dentro da gravação, a tela teria que reimplementá-lo — e as duas
+ * contas divergiriam no primeiro ajuste.
+ */
+/**
+ * Normaliza as linhas de porção que vieram da tela.
+ *
+ * Aceita os dois formatos: a lista nova (`porcoes`) e o par antigo
+ * (`quantas` + `pesoCada`), que vira uma linha só. Manter os dois não é
+ * indecisão — é o que permite o resto do sistema e os testes continuarem
+ * funcionando enquanto a tela muda.
+ *
+ * `resto: true` numa linha significa "o que sobrar da peça vai nesta porção". É
+ * o caso de quem precisou parar no meio do corte: em vez de calcular na mão
+ * quanto restou, marca a linha e o sistema resolve. Só uma linha pode ser resto
+ * — duas seriam uma equação com duas incógnitas.
+ */
+function normalizarPorcoes({ porcoes, quantas, pesoCada, disponivel }) {
+  const lista = Array.isArray(porcoes) && porcoes.length > 0
+    ? porcoes
+    : [{ quantas, pesoCada }];
+
+  const limpas = lista
+    .map((l) => ({
+      nome: String(l.nome || "").slice(0, 30),
+      quantas: Math.floor(num(l.quantas, 0)),
+      pesoCada: qtd(l.pesoCada),
+      resto: l.resto === true,
+    }))
+    .filter((l) => l.quantas > 0 || l.resto);
+
+  if (limpas.length === 0) return { erro: "Informe quantas porções saíram." };
+  if (limpas.filter((l) => l.resto).length > 1) {
+    return { erro: "Só uma linha pode ser 'o que sobrar' — duas não teriam como ser calculadas." };
+  }
+
+  const fixas = limpas.filter((l) => !l.resto);
+  const resto = limpas.find((l) => l.resto);
+
+  if (resto) {
+    const usado = fixas.reduce((s, l) => s + l.quantas * l.pesoCada, 0);
+    const sobra = qtd(disponivel - usado);
+    if (sobra <= 0) {
+      return { erro: "As porções já usam a peça inteira — não sobrou nada para a última." };
+    }
+    resto.quantas = Math.max(1, resto.quantas || 1);
+    resto.pesoCada = qtd(sobra / resto.quantas);
+    resto.nome = resto.nome || "resto";
+  }
+
+  for (const l of limpas) {
+    if (l.quantas < 1) return { erro: "Cada linha precisa de pelo menos uma porção." };
+    if (l.pesoCada <= 0) {
+      return { erro: "Informe o peso de cada porção — é ele que mede o rendimento e divide o custo." };
+    }
+  }
+
+  const total = limpas.reduce((s, l) => s + l.quantas, 0);
+  if (total > 200) return { erro: "Máximo de 200 porções por vez." };
+
+  return { porcoes: limpas, total };
+}
+
+/* --------------------------- A conferência --------------------------- */
+
+/**
+ * Abaixo disto, o sistema para e pergunta. 85% é o piso do que se espera de uma
+ * peça bem aproveitada: filé limpo rende por volta de 88%, e cair para 70%
+ * costuma significar peso digitado errado, não faca pesada.
+ */
+const RENDIMENTO_MINIMO = 0.85;
+
+/**
+ * Folga de 1% para mais, e ela existe por causa da balança.
+ *
+ * Quarenta porções de 220 g raramente somam 8,800 kg exatos, e uma peça marcada
+ * como 10 kg pode ter 10,04 kg de verdade. Perguntar "tem certeza?" por 40 g de
+ * diferença ensinaria a equipe a clicar em "sim" sem ler — e aí o aviso deixa de
+ * valer para o caso em que ele realmente importa.
+ */
+const FOLGA_PARA_MAIS = 1.01;
+
+/**
+ * O SISTEMA NÃO RECUSA MAIS — ele pergunta.
+ *
+ * A versão anterior barrava qualquer soma acima do peso da peça, e isso estava
+ * errado na prática: o peso da etiqueta é o da nota, e a balança da cozinha
+ * discorda dela o tempo todo. Quem tinha 10,2 kg de verdade não conseguia lançar
+ * e acabava mentindo o peso para o sistema aceitar — que é o pior resultado
+ * possível, porque o número gravado deixa de ser o real.
+ *
+ * Agora quem decide é quem está com a peça na mão. O sistema só interrompe nos
+ * dois casos em que a diferença provavelmente é erro de digitação, e mesmo aí
+ * deixa seguir depois de confirmar:
+ *
+ *   soma MAIOR que a peça        saiu mais comida do que entrou
+ *   rendimento abaixo de 85%     muita coisa virou apara — ou o peso está errado
+ *
+ * Entre 85% e 100% passa direto, sem perguntar nada: é a faixa normal de uma
+ * peça limpa, e avisar aí seria ruído em todo porcionamento do dia.
+ */
+function conferir({ calculo, consumida, porcoes }) {
+  const soma = qtd(calculo.pesoAproveitado);
+  const rendimento = calculo.rendimento;
+  const resumo = porcoes.map((l) => `${l.quantas}×${l.pesoCada}`).join(" + ");
+
+  if (soma > consumida * FOLGA_PARA_MAIS) {
+    const sobrando = qtd(soma - consumida);
+    return {
+      precisaConfirmar: true,
+      motivoDaConferencia: "passou-do-peso",
+      aviso:
+        `As porções somam ${soma} — ${sobrando} a mais que os ${consumida} da peça (${resumo}). ` +
+        `Isso acontece quando a balança da cozinha discorda do peso da nota. Se foi isso, ` +
+        `pode seguir; se foi peso digitado errado, corrija antes de imprimir.`,
+    };
+  }
+
+  if (rendimento !== null && rendimento < RENDIMENTO_MINIMO) {
+    const porcento = Math.round(rendimento * 1000) / 10;
+    return {
+      precisaConfirmar: true,
+      motivoDaConferencia: "rendimento-baixo",
+      aviso:
+        `Rendimento de ${porcento}%: das ${consumida} da peça, só ${soma} viraram porção — ` +
+        `o resto (${qtd(consumida - soma)}) entra como apara. ` +
+        `Confira o peso de cada porção antes de imprimir; se a limpeza tirou tudo isso mesmo, pode seguir.`,
+    };
+  }
+
+  return { precisaConfirmar: false, motivoDaConferencia: null, aviso: null };
+}
+
+function planejar({ etiquetaMae, produto, quantas, pesoCada, porcoes, validadeDias }) {
+  if (!etiquetaMae) return { erro: "Etiqueta de origem não encontrada." };
+  if (etiquetaMae.baixaEm) {
+    return { erro: "Essa etiqueta já saiu de circulação — não dá para porcionar de novo." };
+  }
+  if (!TIPOS_PORCIONAVEIS.includes(etiquetaMae.tipo)) {
+    return { erro: "Só dá para porcionar etiqueta de volume, porção ou manipulação." };
+  }
+
+  const consumida = qtd(etiquetaMae.pesoQuantidade);
+  if (consumida <= 0) {
+    return {
+      erro: "A etiqueta de origem não tem peso registrado, então não há o que dividir. Etiquete a peça com o peso antes de porcionar.",
+    };
+  }
+
+  const linhas = normalizarPorcoes({ porcoes, quantas, pesoCada, disponivel: consumida });
+  if (linhas.erro) return { erro: linhas.erro };
+
+  /**
+   * O custo da origem vem da ETIQUETA quando ela tem um, não do custo médio do
+   * produto. A etiqueta carrega o custo da nota que a trouxe, e é isso que faz a
+   * porção saber quanto custou de verdade — se usasse o custo médio, uma peça
+   * comprada caro herdaria o custo diluído de compras antigas.
+   */
+  const custoOrigem = custo(etiquetaMae.custoUnitario) > 0
+    ? custo(etiquetaMae.custoUnitario)
+    : custo(produto ? produto.custoMedio : 0);
+
+  const calculo = estoque.calcularPorcionamento({
+    custoOrigem,
+    quantidadeConsumida: consumida,
+    linhas: linhas.porcoes,
+  });
+
+  const conferencia = conferir({ calculo, consumida, porcoes: linhas.porcoes });
+
+  const dias = Math.max(0, Math.floor(num(validadeDias, 0)));
+
+  return {
+    ok: true,
+    calculo,
+    custoOrigem,
+    consumida,
+    quantas: linhas.total,
+    porcoes: linhas.porcoes,
+    /** Mantido para quem só usa um tamanho — a tela antiga e os relatórios. */
+    pesoCada: linhas.porcoes.length === 1 ? linhas.porcoes[0].pesoCada : null,
+    validadeDias: dias,
+    ...conferencia,
+    /** Rendimento em % para a tela, já arredondado. */
+    rendimentoPorcento:
+      calculo.rendimento === null ? null : Math.round(calculo.rendimento * 1000) / 10,
+  };
+}
+
+/**
+ * Como o estoque fica depois da apara.
+ *
+ * A quantidade cai; o valor fica. É o que faz o custo médio subir sozinho, sem
+ * ninguém digitar o custo novo — e sem inventar prejuízo que não houve.
+ */
+function estoqueDepoisDaApara({ estoqueAtual, custoMedio, perda }) {
+  const antes = qtd(estoqueAtual);
+  const valorAntes = dinheiro(antes * custo(custoMedio));
+  const perdida = qtd(perda);
+
+  if (perdida <= 0) return { mudou: false, estoqueDepois: antes, custoDepois: custo(custoMedio) };
+
+  const depois = qtd(antes - perdida);
+
+  /**
+   * Se a apara zera (ou passa) o estoque, dividir para achar o custo novo daria
+   * infinito. Nesse caso o custo médio é preservado como estava: com estoque zero ele
+   * não multiplica nada, e no próximo recebimento o custo é recalculado do zero.
+   */
+  if (depois <= 0) {
+    return { mudou: true, estoqueDepois: depois, custoDepois: custo(custoMedio), zerou: true };
+  }
+
+  return {
+    mudou: true,
+    estoqueDepois: depois,
+    custoDepois: custo(valorAntes / depois),
+    valorPreservado: valorAntes,
+  };
+}
+
+/**
+ * As etiquetas filhas. Uma por porção, cada uma com id e QR próprios.
+ *
+ * Uma etiqueta por porção, e não uma etiqueta dizendo "40 porções": é isso que
+ * permite depois apontar QUAL porção não apareceu na contagem, e quanto ela valia.
+ */
+function montarFilhas({ mae, produto, plano, responsavel, responsavelId, rolo, dataISO, local }) {
+  const { calculo, quantas, validadeDias } = plano;
+  const validade = somarDias(dataISO, validadeDias);
+  const filhas = [];
+
+  /**
+   * Percorre as LINHAS, e não um contador só até o total.
+   *
+   * Cada linha tem o seu peso e o seu custo — que agora é diferente entre elas,
+   * porque a divisão passou a ser por peso. Um laço único usando "o peso da
+   * porção" daria a todas o tamanho da primeira, e ninguém notaria até pesar uma
+   * etiqueta de 400 g que diz 120 g.
+   */
+  let indice = 0;
+  for (const linha of calculo.porTamanho) {
+    for (let i = 0; i < linha.quantas; i += 1) {
+      indice += 1;
+      filhas.push(montarFilha({
+        mae, produto, rolo, responsavel, responsavelId, dataISO, validade, validadeDias,
+        linha, calculo, indice, total: quantas, local,
+      }));
+    }
+  }
+  return filhas;
+}
+
+function montarFilha({
+  mae, produto, rolo, responsavel, responsavelId, dataISO, validade, validadeDias,
+  linha, calculo, indice, total, local,
+}) {
+  return {
+      id: uid(),
+      tipo: "porcao",
+      /** O elo com a mãe. É o que faz a rastreabilidade andar para trás. */
+      paiId: mae.id,
+      paiTipo: mae.tipo,
+      productId: mae.productId,
+      productNome: mae.productNome,
+      /**
+       * ONDE AS PORÇÕES VÃO FICAR — escolhido na hora de porcionar.
+       *
+       * Não é sempre onde a peça estava. Porcionar acontece na bancada, e o
+       * destino das porções costuma ser OUTRO lugar: a peça sai da câmara de
+       * congelados e as porções vão para a geladeira da cozinha, prontas para o
+       * serviço. Forçar a herança mandaria a contagem procurar mercadoria numa
+       * sala onde ela ficou dez minutos.
+       *
+       * Quem não escolhe nada fica com o local da peça, que é o palpite certo
+       * quando a resposta é "voltou para o mesmo lugar".
+       */
+      localId: (local && local.localId) || null,
+      localNome: (local && local.localNome) || "",
+      categoria: mae.categoria || (produto ? produto.categoria : ""),
+      conservacao: mae.conservacao || (produto ? produto.conservacao : "refrigerado"),
+      fornecedor: mae.fornecedor || "",
+      sif: mae.sif || "",
+      unidade: mae.unidade || (produto ? produto.unidade : ""),
+      // O lote da mãe atravessa: é o que liga a porção à nota de compra
+      lote: mae.lote || "—",
+      numeroNF: mae.numeroNF || "",
+      pesoQuantidade: linha.pesoCada,
+      peso: `${linha.pesoCada} ${mae.unidade || (produto ? produto.unidade : "")}`,
+      /** O nome do tamanho ("média", "resto"), quando a cozinha deu um. */
+      porcaoNome: linha.nome || "",
+      /**
+       * O custo por unidade sobe: é o custo CONCENTRADO, e não o da compra. Já o
+       * valor da etiqueta é o custo DESTA porção — proporcional ao peso dela, e é
+       * ele que vale quando a porção se perde.
+       */
+      custoUnitario: calculo.custoPorUnidadeDeOrigem || linha.custoPorPorcao / linha.pesoCada,
+      valorEtiqueta: linha.custoPorPorcao,
+      dataManipulacao: dataISO,
+      validade,
+      diasValidade: validadeDias,
+      usarOriginal: false,
+      /**
+       * A temperatura da chegada NÃO atravessa. Ela é o registro de um momento — a
+       * conferência na descarga — e repetir na porção diria que alguém mediu a porção,
+       * o que não aconteceu.
+       */
+      temperatura: null,
+      tamanho: rolo,
+      rolo,
+      indiceNoLote: indice,
+      totalDoLote: total,
+      origemTipo: "porcionamento",
+      origemId: mae.id,
+      responsavel,
+      responsavelId,
+      baixaEm: null,
+      createdAt: agora(),
+  };
+}
+
+function somarDias(dataISO, dias) {
+  const d = new Date(`${String(dataISO).slice(0, 10)}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + num(dias, 0));
+  return d.toISOString().slice(0, 10);
+}
+
+/** A baixa da mãe. Ela sai de circulação por ter virado outra coisa, não por consumo. */
+function baixaDaMae({ quantas, responsavel }) {
+  return {
+    baixaEm: agora(),
+    baixaPor: responsavel,
+    baixaMotivo: `porcionada em ${quantas}`,
+    /** Fica registrado que virou porções, e não que foi consumida ou descartada. */
+    porcionadaEm: agora(),
+    porcoesGeradas: quantas,
+  };
+}
+
+/** A movimentação da apara: quantidade sai, valor fica, custo médio sobe. */
+function movimentacaoDaApara({ produto, plano, novo, responsavel, maeId }) {
+  return estoque.novaMovimentacao({
+    tipo: "ajuste",
+    productId: produto.id,
+    productNome: produto.nome,
+    unidade: produto.unidade,
+    quantidade: -qtd(plano.calculo.perdaDeProcesso),
+    estoqueAntes: qtd(produto.estoqueAtual),
+    estoqueDepois: novo.estoqueDepois,
+    custoUnitario: novo.custoDepois,
+    /**
+     * Valor ZERO, e é o ponto todo desta operação. A apara tira peso, não tira
+     * dinheiro: os reais continuam nas porções. Lançar valor aqui faria o mesmo
+     * dinheiro ser contado duas vezes — sairia da peça e ainda estaria nas porções.
+     */
+    valor: 0,
+    motivo:
+      `Apara de porcionamento (rendimento ${plano.rendimentoPorcento}%) — ` +
+      `custo médio ${produto.custoMedio} → ${novo.custoDepois}`,
+    origemTipo: "porcionamento",
+    origemId: maeId,
+    responsavel,
+  });
+}
+
+module.exports = {
+  TIPOS_PORCIONAVEIS,
+  RENDIMENTO_MINIMO,
+  FOLGA_PARA_MAIS,
+  normalizarPorcoes,
+  conferir,
+  planejar,
+  estoqueDepoisDaApara,
+  montarFilhas,
+  baixaDaMae,
+  movimentacaoDaApara,
+  somarDias,
+};

@@ -1,0 +1,24 @@
+/* Pequena ponte para as telas pedirem redesenho ou recarga sem importar o main
+   (evita import circular). */
+
+let _render = () => {};
+let _recarregar = async () => {};
+let _irPara = () => {};
+
+export function registrar({ render, recarregar, irPara }) {
+  if (render) _render = render;
+  if (recarregar) _recarregar = recarregar;
+  if (irPara) _irPara = irPara;
+}
+
+export function redesenhar() {
+  _render();
+}
+
+export async function recarregar() {
+  await _recarregar();
+}
+
+export function irPara(aba) {
+  _irPara(aba);
+}

@@ -1,0 +1,156 @@
+"use strict";
+
+/**
+ * Backup — só o administrador. O arquivo de backup contém a base inteira,
+ * inclusive os hashes dos códigos de acesso: não é segredo em texto puro, mas
+ * também não é coisa para circular.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const backup = require("../backup");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+
+const router = express.Router();
+router.use(auth.exigirLogin, auth.exigir("backup.gerenciar"));
+
+/** Estado do backup e o que existe em cada destino. */
+router.get(
+  "/",
+  rota(async (req, res) => {
+    res.json({ ...backup.estado(), destinosAtuais: await backup.listar() });
+  })
+);
+
+/** Backup manual, agora. */
+router.post(
+  "/",
+  rota(async (req, res) => {
+    const resultado = await backup.executar({ motivo: "manual" });
+    if (!resultado.ok) {
+      return res.status(500).json({ error: resultado.erro || "Backup falhou", ...resultado });
+    }
+    res.json({ ok: true, registro: resultado.registro });
+  })
+);
+
+/**
+ * Baixa a base completa como arquivo. Diferente do backup automático, este vai
+ * para o computador de quem clicou — serve para guardar uma cópia fora do
+ * OneDrive, que é o que protege contra a conta ser perdida.
+ */
+router.get(
+  "/baixar",
+  rota(async (req, res) => {
+    const repo = usar();
+    const exportado = await repo.exportar();
+    const corpo = {
+      versaoBackup: backup.VERSAO_BACKUP,
+      geradoEm: new Date().toISOString(),
+      motivo: "download",
+      origem: repo.tipo,
+      ...exportado,
+    };
+    const nome = backup.nomeDoArquivo("download");
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${nome}"`);
+    res.send(JSON.stringify(corpo, null, 2));
+  })
+);
+
+/**
+ * Restaura a base a partir de um backup. Exige a confirmação digitada para não
+ * acontecer por clique distraído. Antes de trocar, a base atual é guardada.
+ */
+router.post(
+  "/restaurar",
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    if (corpo.confirmar !== "RESTAURAR") {
+      return res.status(400).json({ error: 'Para restaurar, digite RESTAURAR para confirmar.' });
+    }
+    const resultado = await backup.restaurar({ nome: corpo.nome, dados: usar() });
+    if (!resultado.ok) return res.status(400).json({ error: resultado.erro });
+    res.json(resultado);
+  })
+);
+
+/* ---------------------- Backup completo (todos os módulos) ---------------------- */
+
+const config = require("../config");
+const backupCompleto = require("../backup-completo");
+const SENHA_MINIMA = 6;
+
+/**
+ * Gera o backup de TODOS os módulos para baixar. Sempre cifrado com a senha que a
+ * pessoa digita — o arquivo sai do servidor, então não sai em texto aberto.
+ * Credenciais bancárias entram só se ela marcar.
+ */
+router.post(
+  "/completo",
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const senha = String(corpo.senha || "");
+    if (senha.length < SENHA_MINIMA) {
+      return res.status(400).json({ error: `A senha do backup precisa de pelo menos ${SENHA_MINIMA} caracteres.` });
+    }
+    const exportado = await usar().exportar();
+    const buffer = backupCompleto.gerarCompleto({
+      dataDir: config.dataDir,
+      exportado,
+      senha,
+      incluirCredenciais: corpo.incluirCredenciais === true,
+      versao: require("../../package.json").version,
+      motivo: "download-completo",
+    });
+    const data = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Disposition", `attachment; filename="ConectFOOD-completo-${data}.tgbk"`);
+    res.send(buffer);
+  })
+);
+
+/**
+ * Importa um backup completo. Exige a senha (se o arquivo for cifrado) e a
+ * confirmação digitada. A base atual é guardada antes; os módulos só passam a
+ * valer depois de reiniciar o ConectFOOD.
+ */
+router.post(
+  "/completo/importar",
+  express.raw({ type: () => true, limit: "600mb" }),
+  rota(async (req, res) => {
+    if (req.get("x-confirmar") !== "RESTAURAR") {
+      return res.status(400).json({ error: "Para importar, digite RESTAURAR para confirmar." });
+    }
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ error: "Nenhum arquivo recebido." });
+    }
+    try {
+      const resultado = await backupCompleto.aplicarCompleto({
+        dataDir: config.dataDir,
+        backupDir: config.backupDir,
+        buffer: req.body,
+        // A senha vem percent-encoded no cabeçalho, para aceitar acento sem quebrar o HTTP
+        senha: decodeURIComponent(String(req.get("x-senha") || "")),
+        dados: usar(),
+        versao: require("../../package.json").version,
+      });
+      res.json(resultado);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  })
+);
+
+/** Grava a mãe agora, em todos os destinos. */
+router.post(
+  "/mae",
+  rota(async (req, res) => {
+    const backupMod = require("../backup");
+    const r = await backupMod.gravarMae();
+    res.status(r.ok ? 200 : 500).json(r);
+  })
+);
+
+module.exports = router;

@@ -1,0 +1,394 @@
+/* RITO Financeiro — regras de negócio (sem interface). Usado pela página e pelos testes. */
+(function (raiz) {
+  'use strict';
+  const L = {};
+
+  /* ---------- utilitários ---------- */
+  L.uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  L.r2 = v => Math.round((Number(v) || 0) * 100) / 100;
+  L.iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  L.hoje = () => L.iso(new Date());
+  L.data = s => new Date(s + 'T12:00:00');
+  L.addDias = (s, n) => { const d = L.data(s); d.setDate(d.getDate() + n); return L.iso(d); };
+  L.addMeses = (s, n) => { const [y, m, dd] = s.split('-').map(Number); const t = new Date(y, m - 1 + n, 1, 12); const ult = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate(); t.setDate(Math.min(dd, ult)); return L.iso(t); };
+  L.mes = s => String(s || '').slice(0, 7);
+  L.mesAdd = (ym, n) => L.addMeses(ym + '-01', n).slice(0, 7);
+  L.diasEntre = (a, b) => Math.round((L.data(b) - L.data(a)) / 864e5);
+  L.ultimoDia = ym => { const [y, m] = ym.split('-').map(Number); return L.iso(new Date(y, m, 0, 12)); };
+  L.diaUtil = (ym, n) => { let d = L.data(ym + '-01'), c = 0; for (;;) { const w = d.getDay(); if (w !== 0 && w !== 6) { c++; if (c === n) return L.iso(d); } d.setDate(d.getDate() + 1); } };
+  L.num = s => { if (typeof s === 'number') return s; s = String(s || '').trim().replace(/[R$\s]/g, ''); if (!s) return 0; const neg = /^\(.*\)$/.test(s) || /-$/.test(s); s = s.replace(/[()]/g, '').replace(/-$/, ''); if (/,\d{1,2}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.'); else s = s.replace(/,/g, ''); const v = parseFloat(s) || 0; return neg ? -Math.abs(v) : v; };
+  L.dataBR = s => { s = String(s || '').trim(); let m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/); if (m) { const y = m[3].length === 2 ? '20' + m[3] : m[3]; return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`; } m = s.match(/^(\d{4})-(\d{2})-(\d{2})/); if (m) return m[0]; m = s.match(/^(\d{4})(\d{2})(\d{2})/); if (m) return `${m[1]}-${m[2]}-${m[3]}`; return ''; };
+  L.normalizar = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\b(ltda|me|epp|eireli|s\/?a|sa|comercio|com|de|da|do|e)\b/g, ' ').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+  L.soDigitos = s => String(s || '').replace(/\D/g, '');
+
+  /* ---------- plano de categorias (Conta Azul + itens de café) ---------- */
+  const PLANO = [
+    ['3.01', 'Receitas de Vendas e de Serviços', 'receita', 'receita', ['Vendas no salão', 'Vendas no balcão e para levar', 'Vendas delivery (iFood)', 'Eventos e encomendas', 'Venda de café em grãos', 'Taxa de serviço (10%)', 'Fretes recebidos', 'Receitas de Serviços']],
+    ['3.02', 'Receitas Financeiras', 'receita', 'rec_fin', ['Rendimentos de Aplicações']],
+    ['3.03', 'Outras Receitas e Entradas', 'receita', 'rec_fin', ['Adiantamentos para futuros Aumentos de Capital - AFAC|nao_op_ent', 'Aporte de sócios|nao_op_ent', 'Descontos financeiros obtidos', 'Descontos incondicionais obtidos', 'Empréstimos de Bancos|nao_op_ent', 'Empréstimos de Instituições|nao_op_ent', 'Empréstimos de Sócios|nao_op_ent', 'Integralização de Capital Social|nao_op_ent', 'Juros recebidos', 'Multas recebidas', 'Receitas a Identificar']],
+    ['4.01', 'Impostos sobre Vendas e sobre Serviços', 'despesa', 'deducoes', ['Impostos retidos em vendas', 'Simples Nacional - DAS']],
+    ['4.02', 'Despesas com Vendas e Serviços', 'despesa', 'variaveis', ['Taxas de cartão e Pix', 'Comissão iFood', 'Comissões de Vendedores', 'Descontos incondicionais concedidos', 'Fretes pagos', 'Materiais Aplicados na Prestação de Serviços']],
+    ['4.12', 'Custo dos Insumos e Mercadorias (CMV)', 'despesa', 'cmv', ['Insumos de cozinha', 'Insumos de bar e cafés', 'Bebidas para revenda', 'Embalagens e descartáveis']],
+    ['4.03', 'Despesas com Salários e Encargos', 'despesa', 'pessoal', ['13º Salário - 1ª Parcela', '13º Salário - 2ª Parcela', 'Adiantamento Salarial', 'Férias', 'FGTS e Multa de FGTS', 'INSS sobre Salários - GPS', 'IRRF s/ Salários - DARF 0561', 'PLR - Participação nos Lucros e Resultados', 'Prestadores PJ', 'Remuneração de Autônomos', 'Remuneração de Estagiários', 'Repasse da taxa de serviço', 'Rescisões', 'Salários']],
+    ['4.04', 'Despesas com Colaboradores', 'despesa', 'pessoal', ['Confraternizações', 'Contribuição Sindical', 'Cursos e Treinamentos', 'Exames Médicos', 'Farmácia', 'Gratificações', 'Plano de Saúde Colaboradores', 'Plano Odontológico Colaboradores', 'Seguro de Vida', 'Uniformes', 'Vale-Alimentação', 'Vale-Transporte']],
+    ['4.05', 'Despesas Administrativas', 'despesa', 'admin', ['Bens de Pequeno Valor', 'Cartório', 'Copa e Cozinha', 'Correios', 'Honorários Advocatícios', 'Honorários Consultoria', 'Honorários Contábeis', 'Honorários (outros)', 'Lanches e Refeições', 'Manutenção de Equipamentos', 'Materiais de Escritório', 'Materiais de Limpeza e de Higiene', 'Retenção - Darf 1708 - IRRF', 'Retenção - Darf 5952 - PIS/COFINS/CSLL', 'Retenção - GPS 2631 - INSS', 'Retenção - ISS Serviços Tomados', 'Sistemas e software', 'Telefonia e Internet', 'Telefonia Móvel', 'Transporte Urbano (táxi, Uber)']],
+    ['4.06', 'Despesas Comerciais', 'despesa', 'comercial', ['Brindes para Clientes', 'Marketing e Publicidade', 'Programa de embaixadores', 'Viagens e Representações']],
+    ['4.07', 'Despesas com Imóvel', 'despesa', 'ocupacao', ['Água e Saneamento', 'Aluguel', 'Alvará de Funcionamento', 'Condomínio', 'Convênio de estacionamento', 'Energia Elétrica', 'Gás (GLP)', 'IPTU', 'Manutenção Predial', 'Retenção - Darf 3208 - IRRF Aluguel', 'Seguro de Imóveis', 'Taxa de Lixo', 'Vigilância e Segurança Patrimonial']],
+    ['4.08', 'Despesas com Veículos', 'despesa', 'admin', ['Combustíveis', 'Estacionamento', 'IPVA / DPVAT / Licenciamento', 'Manutenção de Veículos', 'Multas de Trânsito', 'Pedágios', 'Seguros de Veículos']],
+    ['4.09', 'Despesas com Diretoria', 'despesa', 'pessoal', ['Antecipação de Lucros|distribuicao', 'Despesas Pessoais dos Sócios|distribuicao', 'INSS sobre Pró-labore - GPS', 'IRRF sobre Pró-labore - Darf', 'Plano de Saúde Sócios', 'Plano Odontológico Sócios', 'Pró-labore']],
+    ['4.10', 'Despesas Financeiras', 'despesa', 'desp_fin', ['Descontos financeiros concedidos', 'Impostos sobre Aplicações', 'Juros pagos', 'Multas pagas', 'Tarifas', 'Tarifas Bancárias', 'Tarifas de Boletos', 'Tarifas de Cartões de Crédito', 'Tarifas DOC / TED']],
+    ['4.11', 'Outras Despesas', 'despesa', 'desp_fin', ['Despesas a identificar', 'Perdas']],
+    ['5.01', 'Bens Imobilizados da Empresa', 'despesa', 'investimentos', ['Benfeitorias em Bens de Terceiros', 'Computadores e Periféricos', 'Construções em Andamento - Imóvel Próprio', 'Edifícios e Construções', 'Leasing - Imóveis', 'Leasing - Máquinas, Equipamentos e Instalações Industriais', 'Leasing - Móveis, Utensílios e Instalações Administrativos', 'Leasing - Móveis, Utensílios e Instalações Comerciais', 'Leasing - Outras Imobilizações', 'Leasing - Veículos', 'Máquinas, Equipamentos e Instalações Industriais', 'Móveis, Utensílios e Instalações Administrativos', 'Móveis, Utensílios e Instalações Comerciais', 'Outras Imobilizações por Aquisição', 'Projetos e consultorias de implantação', 'Software / Licença de Uso', 'Terrenos', 'Veículos']],
+    ['5.02', 'Empréstimos e Financiamentos', 'despesa', 'dividas', ['Empréstimos de Bancos', 'Empréstimos de Outras Instituições', 'Empréstimos de Sócios', 'Juros Conta Garantida']],
+    ['5.03', 'Parcelamentos e Dívidas', 'despesa', 'dividas', ['Parcelamento do Simples Nacional']]
+  ];
+  L.GRUPOS = {
+    receita: 'Receita bruta de vendas', deducoes: 'Impostos sobre vendas', cmv: 'Custo dos insumos e mercadorias (CMV)', variaveis: 'Despesas variáveis de venda',
+    pessoal: 'Pessoal', ocupacao: 'Ocupação (imóvel, energia, gás)', admin: 'Administrativas', comercial: 'Comerciais e marketing',
+    rec_fin: 'Receitas financeiras e outras', desp_fin: 'Despesas financeiras e outras', nao_op_ent: 'Aportes e empréstimos recebidos',
+    investimentos: 'Investimentos', dividas: 'Empréstimos e parcelamentos pagos', distribuicao: 'Distribuição aos sócios'
+  };
+  L.planoPadrao = () => {
+    const out = [];
+    for (const [cod, nome, tipo, grupo, filhos] of PLANO) {
+      const idPai = 'c' + cod.replace('.', '');
+      out.push({ id: idPai, codigo: cod, nome, tipo, pai: null, grupo, ativa: true });
+      filhos.forEach((f, i) => { const [n, g] = f.split('|'); out.push({ id: idPai + '-' + String(i + 1).padStart(2, '0'), codigo: cod + '.' + String(i + 1).padStart(2, '0'), nome: n, tipo, pai: idPai, grupo: g || grupo, ativa: true }); });
+    }
+    return out;
+  };
+  L.catPorNome = (db, nome) => db.categorias.find(c => c.pai && L.normalizar(c.nome) === L.normalizar(nome));
+  L.grupoDe = (db, catId) => { const c = db.categorias.find(x => x.id === catId); if (!c) return null; if (c.grupo) return c.grupo; const p = db.categorias.find(x => x.id === c.pai); return p ? p.grupo : null; };
+
+  L.dbVazio = () => ({
+    versao: 1, rev: 0, criadoEm: new Date().toISOString(),
+    empresa: { fantasia: 'RITO CAFÉ BAURU', razao: 'RITO Cafeteria e Restaurante Ltda', cnpj: '68.769.490/0001-29', cidade: 'Bauru/SP' },
+    config: {
+      formas: [
+        { id: 'dinheiro', nome: 'Dinheiro', taxa: 0, prazo: 0, conta: 'caixa' },
+        { id: 'pix', nome: 'Pix', taxa: 0, prazo: 0, conta: 'banco' },
+        { id: 'debito', nome: 'Cartão de débito', taxa: 1.2, prazo: 1, conta: 'banco' },
+        { id: 'credito', nome: 'Cartão de crédito', taxa: 3.2, prazo: 30, conta: 'banco' },
+        { id: 'voucher', nome: 'Vale-refeição', taxa: 6, prazo: 30, conta: 'banco' },
+        { id: 'ifood', nome: 'iFood', taxa: 15, prazo: 0, regra: 'semanal-quarta', conta: 'banco' },
+        { id: 'boleto', nome: 'Boleto ou transferência', taxa: 0, prazo: 0, conta: 'banco' }
+      ],
+      metas: { cmv: 30, pessoal: 30 },
+      aliquotaSimples: 0
+    },
+    contas: [
+      { id: 'caixa', nome: 'Caixa da loja', tipo: 'caixa', banco: '', saldoInicial: 0, dataSaldo: L.hoje(), ativa: true },
+      { id: 'banco', nome: 'Conta corrente principal', tipo: 'corrente', banco: '', saldoInicial: 0, dataSaldo: L.hoje(), ativa: true }
+    ],
+    categorias: L.planoPadrao(),
+    centros: [{ id: 'cozinha', nome: 'Cozinha', ativo: true }, { id: 'bar', nome: 'Bar e cafés', ativo: true }, { id: 'salao', nome: 'Salão', ativo: true }, { id: 'adm', nome: 'Administrativo', ativo: true }],
+    pessoas: [], lancamentos: [], transferencias: [], extratos: [], fechamentos: [], boletos: [], importacoes: []
+  });
+
+  /* ---------- lançamentos ---------- */
+  L.pago = l => L.r2((l.baixas || []).reduce((s, b) => s + (Number(b.valor) || 0), 0));
+  L.aberto = l => Math.max(0, L.r2((Number(l.valor) || 0) - L.pago(l)));
+  L.status = (l, hoje = L.hoje()) => {
+    if (L.aberto(l) <= 0.004) return 'quitado';
+    if (l.vencimento < hoje) return 'atrasado';
+    if (l.vencimento === hoje) return 'hoje';
+    return L.pago(l) > 0 ? 'parcial' : 'aberto';
+  };
+  L.STATUS = { quitado: 'Quitado', atrasado: 'Atrasado', hoje: 'Vence hoje', parcial: 'Parcial', aberto: 'Em aberto' };
+  L.totalBaixa = b => L.r2((Number(b.valor) || 0) + (Number(b.juros) || 0) + (Number(b.multa) || 0) - (Number(b.desconto) || 0));
+  L.efeitoBaixa = (l, b) => L.r2((l.tipo === 'receita' ? 1 : -1) * L.totalBaixa(b) - (Number(b.tarifa) || 0));
+
+  L.criarLancamentos = (base, rep) => {
+    // rep: {modo:'unica'|'parcelada'|'recorrente', n}
+    const n = rep && rep.modo !== 'unica' ? Math.max(1, Math.min(120, parseInt(rep.n) || 1)) : 1;
+    const serie = n > 1 ? L.uid() : null;
+    const out = [];
+    let resto = L.r2(base.valor);
+    for (let i = 0; i < n; i++) {
+      let valor = base.valor;
+      if (rep && rep.modo === 'parcelada') { valor = i === n - 1 ? resto : L.r2(Math.floor(base.valor / n * 100) / 100); resto = L.r2(resto - valor); }
+      out.push(Object.assign({}, base, {
+        id: L.uid() + i, valor: L.r2(valor), baixas: [],
+        vencimento: L.addMeses(base.vencimento, i), competencia: L.addMeses(base.competencia || base.vencimento, rep && rep.modo === 'recorrente' ? i : 0),
+        descricao: n > 1 ? `${base.descricao} (${i + 1}/${n})` : base.descricao,
+        serie: serie ? { id: serie, n: i + 1, total: n, modo: rep.modo } : null, criadoEm: new Date().toISOString()
+      }));
+    }
+    return out;
+  };
+
+  /* ---------- contas, saldos e extrato ---------- */
+  L.movimentos = (db, filtro = {}) => {
+    const out = [];
+    for (const l of db.lancamentos) for (const b of l.baixas || []) {
+      if (filtro.contaId && b.contaId !== filtro.contaId) continue;
+      out.push({ data: b.data, valor: L.efeitoBaixa(l, b), descricao: l.descricao, pessoaId: l.pessoaId, categoriaId: l.categoriaId, contaId: b.contaId, tipo: l.tipo, lancId: l.id, baixaId: b.id });
+    }
+    for (const t of db.transferencias) {
+      if (!filtro.contaId || t.origemId === filtro.contaId) out.push({ data: t.data, valor: -L.r2(t.valor), descricao: 'Transferência: ' + (t.descricao || ''), contaId: t.origemId, tipo: 'transferencia', transfId: t.id });
+      if (!filtro.contaId || t.destinoId === filtro.contaId) out.push({ data: t.data, valor: L.r2(t.valor), descricao: 'Transferência: ' + (t.descricao || ''), contaId: t.destinoId, tipo: 'transferencia', transfId: t.id });
+    }
+    return out.filter(m => (!filtro.de || m.data >= filtro.de) && (!filtro.ate || m.data <= filtro.ate)).sort((a, b) => a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
+  };
+  L.saldoConta = (db, contaId, ate) => {
+    const c = db.contas.find(x => x.id === contaId); if (!c) return 0;
+    return L.r2((Number(c.saldoInicial) || 0) + L.movimentos(db, { contaId, ate }).reduce((s, m) => s + m.valor, 0));
+  };
+  L.saldoTotal = (db, ate) => L.r2(db.contas.filter(c => c.ativa !== false).reduce((s, c) => s + L.saldoConta(db, c.id, ate), 0));
+
+  /* ---------- relatórios ---------- */
+  // valores por grupo e categoria; regime 'competencia' (data de competência) ou 'caixa' (data da baixa)
+  L.apurar = (db, { de, ate, regime = 'competencia', centroId }) => {
+    const porCat = {};
+    const soma = (cat, v) => { porCat[cat] = L.r2((porCat[cat] || 0) + v); };
+    const catTarifa = (L.catPorNome(db, 'Tarifas Bancárias') || {}).id;
+    for (const l of db.lancamentos) {
+      if (centroId !== undefined && (l.centroId || '') !== centroId) continue;
+      if (l.foraDre) continue; // sangrias, aportes e movimentações internas: ficam no caixa, não no resultado
+      if (regime === 'competencia') {
+        const d = l.competencia || l.vencimento;
+        if (d >= de && d <= ate) soma(l.categoriaId, L.r2(l.valor));
+      }
+      for (const b of l.baixas || []) {
+        if (b.data < de || b.data > ate) continue;
+        if (regime === 'caixa') soma(l.categoriaId, L.totalBaixa(b));
+        if (Number(b.tarifa) && catTarifa) soma(catTarifa, L.r2(b.tarifa));
+      }
+    }
+    const porGrupo = {};
+    for (const [cat, v] of Object.entries(porCat)) { const g = L.grupoDe(db, cat) || (db.categorias.find(c => c.id === cat) || {}).tipo || 'desp_fin'; porGrupo[g] = L.r2((porGrupo[g] || 0) + v); }
+    const g = k => porGrupo[k] || 0;
+    const t = {};
+    t.receita = g('receita'); t.liquida = L.r2(t.receita - g('deducoes'));
+    t.margem = L.r2(t.liquida - g('cmv') - g('variaveis'));
+    t.operacional = L.r2(t.margem - g('pessoal') - g('ocupacao') - g('admin') - g('comercial'));
+    t.liquido = L.r2(t.operacional + g('rec_fin') - g('desp_fin'));
+    t.caixa = L.r2(t.liquido + g('nao_op_ent') - g('investimentos') - g('dividas') - g('distribuicao'));
+    return { porCat, porGrupo, totais: t };
+  };
+  L.LINHAS_DRE = [
+    ['g', 'receita', '+'], ['g', 'deducoes', '−'], ['t', 'liquida', 'Receita líquida'],
+    ['g', 'cmv', '−'], ['g', 'variaveis', '−'], ['t', 'margem', 'Margem de contribuição'],
+    ['g', 'pessoal', '−'], ['g', 'ocupacao', '−'], ['g', 'admin', '−'], ['g', 'comercial', '−'], ['t', 'operacional', 'Resultado operacional'],
+    ['g', 'rec_fin', '+'], ['g', 'desp_fin', '−'], ['t', 'liquido', 'Resultado líquido'],
+    ['g', 'nao_op_ent', '+'], ['g', 'investimentos', '−'], ['g', 'dividas', '−'], ['g', 'distribuicao', '−'], ['t', 'caixa', 'Resultado após investimentos e financiamentos']
+  ];
+  L.indicadores = ap => {
+    const r = ap.totais.receita || 0, g = k => ap.porGrupo[k] || 0;
+    const pct = v => r ? L.r2(v / r * 100) : null;
+    return { cmv: pct(g('cmv')), pessoal: pct(g('pessoal')), prime: pct(g('cmv') + g('pessoal')), margem: pct(ap.totais.margem), resultado: pct(ap.totais.liquido) };
+  };
+
+  /* ---------- importação: OFX e CSV ---------- */
+  L.lerOFX = texto => {
+    const campo = (bloco, n) => { const m = bloco.match(new RegExp('<' + n + '>([^<\\r\\n]*)', 'i')); return m ? m[1].trim() : ''; };
+    const conta = campo(texto, 'ACCTID'), banco = campo(texto, 'BANKID');
+    const itens = [];
+    const blocos = texto.split(/<STMTTRN>/i).slice(1);
+    for (const b0 of blocos) {
+      const b = b0.split(/<\/STMTTRN>/i)[0];
+      const data = L.dataBR(campo(b, 'DTPOSTED'));
+      const valor = L.r2(L.num(campo(b, 'TRNAMT').replace(',', '.')));
+      const descricao = [campo(b, 'NAME'), campo(b, 'MEMO')].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(' — ');
+      const fitid = campo(b, 'FITID') || `${data}|${valor}|${descricao}`;
+      if (data) itens.push({ data, valor, descricao, fitid });
+    }
+    return { conta, banco, itens };
+  };
+  L.lerCSV = texto => {
+    texto = texto.replace(/^﻿/, '');
+    const primeira = texto.split(/\r?\n/)[0] || '';
+    const sep = (primeira.match(/;/g) || []).length >= (primeira.match(/,/g) || []).length ? ';' : (primeira.includes('\t') ? '\t' : ',');
+    const linhas = []; let lin = [], campo = '', aspas = false;
+    for (let i = 0; i < texto.length; i++) {
+      const c = texto[i];
+      if (aspas) { if (c === '"') { if (texto[i + 1] === '"') { campo += '"'; i++; } else aspas = false; } else campo += c; }
+      else if (c === '"') aspas = true;
+      else if (c === sep) { lin.push(campo); campo = ''; }
+      else if (c === '\n' || c === '\r') { if (c === '\r' && texto[i + 1] === '\n') i++; lin.push(campo); campo = ''; if (lin.some(x => x.trim() !== '')) linhas.push(lin); lin = []; }
+      else campo += c;
+    }
+    lin.push(campo); if (lin.some(x => x.trim() !== '')) linhas.push(lin);
+    return { sep, cabecalho: linhas[0] || [], linhas: linhas.slice(1) };
+  };
+
+  /* ---------- conciliação bancária ---------- */
+  L.sugestoes = (db, item, contaId) => {
+    const tipo = item.valor >= 0 ? 'receita' : 'despesa';
+    const alvo = Math.abs(item.valor);
+    return db.lancamentos
+      .filter(l => l.tipo === tipo && L.aberto(l) > 0)
+      .map(l => ({ l, dif: Math.abs(L.aberto(l) - alvo), dias: Math.abs(L.diasEntre(l.vencimento, item.data)) }))
+      .filter(x => x.dif <= 0.01 && x.dias <= 10)
+      .sort((a, b) => (a.l.contaId === contaId ? 0 : 1) - (b.l.contaId === contaId ? 0 : 1) || a.dias - b.dias)
+      .slice(0, 5).map(x => x.l);
+  };
+
+  // Lotes de recebíveis (maquininha, iFood): um depósito líquido paga várias vendas menos a taxa.
+  // Agrupa receitas abertas criadas pelo fechamento do dia por forma de pagamento e data prevista.
+  L.lotesRecebiveis = db => {
+    const g = {};
+    for (const l of db.lancamentos) {
+      if (!l.origem || l.origem.sistema !== 'fechamento' || !l.forma || L.aberto(l) <= 0) continue;
+      const k = l.forma + '|' + l.vencimento;
+      const x = g[k] = g[k] || { forma: l.forma, vencimento: l.vencimento, receitas: [], taxas: [] };
+      (l.tipo === 'receita' ? x.receitas : x.taxas).push(l);
+    }
+    return Object.values(g).filter(x => x.receitas.length).map(x => {
+      x.bruto = L.r2(x.receitas.reduce((s, l) => s + L.aberto(l), 0));
+      x.taxa = L.r2(x.taxas.reduce((s, l) => s + L.aberto(l), 0));
+      x.liquido = L.r2(x.bruto - x.taxa);
+      return x;
+    });
+  };
+  // Procura o lote que explica um crédito do extrato. Exato: |dif| ≤ 0,05. Com diferença de taxa: até 5% do bruto.
+  L.sugerirLote = (db, item, lotes) => {
+    if (!(item.valor > 0)) return null;
+    const forma = id => (db.config.formas || []).find(f => f.id === id) || {};
+    const desc = L.normalizar(item.descricao);
+    const c = (lotes || L.lotesRecebiveis(db))
+      .filter(x => { const d = L.diasEntre(x.vencimento, item.data); return d >= -2 && d <= 5; })
+      .map(x => ({ x, dif: L.r2(item.valor - x.liquido), dias: Math.abs(L.diasEntre(x.vencimento, item.data)), nome: L.normalizar(forma(x.forma).nome).split(' ')[0] }))
+      .filter(o => Math.abs(o.dif) <= 0.05 || (Math.abs(o.dif) <= o.x.bruto * 0.05 && item.valor < o.x.bruto + 0.005))
+      .sort((a, b) => Math.abs(a.dif) - Math.abs(b.dif) || (desc.includes(b.nome) ? 1 : 0) - (desc.includes(a.nome) ? 1 : 0) || a.dias - b.dias);
+    if (!c.length) return null;
+    const exatos = c.filter(o => Math.abs(o.dif) <= 0.05);
+    return Object.assign({}, c[0], { exato: Math.abs(c[0].dif) <= 0.05, ambiguo: exatos.length > 1 });
+  };
+  // Baixa um lote: receitas inteiras; taxas ajustadas para a taxa real (bruto − crédito).
+  L.baixarLote = (db, lote, item, contaId, ref) => {
+    const ids = [];
+    const taxaReal = L.r2(lote.bruto - item.valor);
+    for (const l of lote.receitas) { l.baixas.push({ id: L.uid(), data: item.data, valor: L.aberto(l), juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId, extratoId: ref }); ids.push(l.id); }
+    if (lote.taxas.length) {
+      const dif = L.r2(taxaReal - lote.taxa);
+      if (Math.abs(dif) > 0.005) { const t = lote.taxas[0]; t.valor = L.r2(t.valor + dif); t.obs = ((t.obs || '') + ` Taxa ajustada pelo depósito: prevista ${lote.taxa.toFixed(2)}, cobrada ${taxaReal.toFixed(2)}.`).trim(); t.difTaxa = L.r2((t.difTaxa || 0) + dif); t.ajustes = Object.assign({}, t.ajustes, { [ref]: dif }); }
+      for (const t of lote.taxas) if (L.aberto(t) > 0) { t.baixas.push({ id: L.uid(), data: item.data, valor: L.aberto(t), juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId, extratoId: ref }); ids.push(t.id); }
+    } else if (taxaReal > 0.005) {
+      const r0 = lote.receitas[0];
+      const catTaxa = (L.catPorNome(db, lote.forma === 'ifood' ? 'Comissão iFood' : 'Taxas de cartão e Pix') || {}).id;
+      const t = { id: L.uid(), tipo: 'despesa', descricao: `Taxa cobrada no depósito · ${r0.descricao}`, valor: taxaReal, competencia: r0.competencia, vencimento: item.data, categoriaId: catTaxa, centroId: r0.centroId, contaId, forma: lote.forma, pessoaId: '', baixas: [{ id: L.uid(), data: item.data, valor: taxaReal, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId, extratoId: ref }], origem: { sistema: 'conciliacao', ref }, difTaxa: taxaReal, criadoEm: new Date().toISOString() };
+      db.lancamentos.push(t); ids.push(t.id);
+    }
+    return { ids, taxaPrevista: lote.taxa, taxaReal, diferenca: L.r2(taxaReal - lote.taxa) };
+  };
+
+  // Conciliação automática (regra: o banco nunca cria lançamento; só dá baixa no que já existe e bate sem dúvida).
+  // Candidatos: mesma direção, saldo em aberto igual ao valor (±0,01), vencimento até 5 dias da data.
+  // Desempate 1: documento (CNPJ/CPF) da contraparte igual ao do cliente/fornecedor. Desempate 2: vencimento no mesmo dia.
+  L.candidatosConciliacao = (db, item, cnpjProprio) => {
+    const tipo = item.valor >= 0 ? 'receita' : 'despesa', alvo = Math.abs(item.valor);
+    let doc = L.soDigitos(item.contraparteDoc);
+    if (doc && cnpjProprio && doc === L.soDigitos(cnpjProprio)) doc = '';
+    let c = db.lancamentos.filter(l => l.tipo === tipo && Math.abs(L.aberto(l) - alvo) < 0.01 && Math.abs(L.diasEntre(l.vencimento, item.data)) <= 5);
+    let motivo = 'valor e data';
+    if (c.length > 1 && doc) { const p = c.filter(l => { const pe = db.pessoas.find(x => x.id === l.pessoaId); return pe && L.soDigitos(pe.doc) === doc; }); if (p.length) { c = p; motivo = 'valor, data e CNPJ'; } }
+    if (c.length > 1) { const p = c.filter(l => l.vencimento === item.data); if (p.length) { c = p; motivo += ' (vencimento no mesmo dia)'; } }
+    return { candidatos: c, motivo };
+  };
+  L.conciliarAutomatico = (db, contaId, cnpjProprio) => {
+    const r = { baixados: 0, lotes: 0, ambiguos: 0, semLancamento: 0, difTaxa: [] };
+    for (const x of db.extratos.filter(e => e.contaId === contaId && e.status === 'pendente').sort((a, b) => a.data.localeCompare(b.data))) {
+      const { candidatos, motivo } = L.candidatosConciliacao(db, x, cnpjProprio);
+      if (candidatos.length === 1) {
+        const l = candidatos[0], b = { id: L.uid(), data: x.data, valor: L.aberto(l), juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId, extratoId: x.id, auto: true };
+        l.baixas.push(b); Object.assign(x, { status: 'conciliado', lancId: l.id, baixaId: b.id, auto: motivo }); r.baixados++; continue;
+      }
+      if (candidatos.length > 1) { x.ambiguo = candidatos.map(l => l.id); r.ambiguos++; continue; }
+      const lote = L.sugerirLote(db, x);
+      if (lote && lote.exato && !lote.ambiguo) {
+        const res = L.baixarLote(db, lote.x, x, contaId, x.id);
+        Object.assign(x, { status: 'conciliado', lancIds: res.ids, auto: 'lote de recebíveis' }); r.lotes++;
+        if (Math.abs(res.diferenca) > 0.005) r.difTaxa.push(res);
+        continue;
+      }
+      delete x.ambiguo; r.semLancamento++;
+    }
+    return r;
+  };
+
+  L.vencimentoRecebivel = (forma, data) => {
+    if (forma && forma.regra === 'semanal-quarta') {
+      // semana de segunda a domingo; paga na quarta seguinte (domingo + 3 dias)
+      const w = L.data(data).getDay(); const dom = L.addDias(data, w === 0 ? 0 : 7 - w);
+      return L.addDias(dom, 3);
+    }
+    return L.addDias(data, Number(forma && forma.prazo) || 0);
+  };
+
+  /* ---------- boletos (DDA) × notas fiscais ---------- */
+  L.lerLinhaDigitavel = linha => {
+    const d = L.soDigitos(linha);
+    if (d.length === 48 && d[0] === '8') {
+      // arrecadação (contas de consumo, tributos): valor nas posições 5–15 (sem dígitos verificadores dos blocos)
+      const semDv = d.slice(0, 11) + d.slice(12, 23) + d.slice(24, 35) + d.slice(36, 47);
+      const efetivo = ['6', '8'].includes(semDv[2]);
+      return { tipo: 'arrecadacao', valor: efetivo ? L.r2(parseInt(semDv.slice(4, 15), 10) / 100) : 0, vencimento: '', banco: '' };
+    }
+    if (d.length !== 47 && d.length !== 44) return null;
+    let fator, valor, banco;
+    if (d.length === 47) { banco = d.slice(0, 3); fator = parseInt(d.slice(33, 37), 10); valor = parseInt(d.slice(37, 47), 10) / 100; }
+    else { banco = d.slice(0, 3); fator = parseInt(d.slice(5, 9), 10); valor = parseInt(d.slice(9, 19), 10) / 100; }
+    // fator de vencimento: a partir de 22/02/2025 o fator voltou a 1000
+    const vencimento = fator ? L.addDias('2025-02-22', fator - 1000) : '';
+    return { tipo: 'bancario', banco, valor: L.r2(valor), vencimento };
+  };
+  L.semelhanca = (a, b) => { const A = new Set(L.normalizar(a).split(' ').filter(x => x.length > 2)), B = new Set(L.normalizar(b).split(' ').filter(x => x.length > 2)); if (!A.size || !B.size) return 0; let c = 0; for (const x of A) if (B.has(x)) c++; return c / Math.min(A.size, B.size); };
+  // devolve {situacao, nota, motivo}
+  L.verificarBoleto = (db, boleto, notas) => {
+    if (boleto.decisao === 'legitimo') return { situacao: 'confirmado', motivo: 'Marcado como legítimo por ' + (boleto.decisaoPor || 'usuário') };
+    if (boleto.decisao === 'fraude') return { situacao: 'fraude', motivo: 'Marcado como fraude' };
+    if (boleto.nfManual) return { situacao: 'nf-ok', motivo: 'Nota informada manualmente: ' + boleto.nfManual };
+    const pessoa = db.pessoas.find(p => (boleto.cnpj && L.soDigitos(p.doc) === L.soDigitos(boleto.cnpj)) || (p.nome && L.semelhanca(p.nome, boleto.beneficiario) >= 0.6));
+    if (boleto.tipo === 'arrecadacao') return { situacao: 'dispensado', motivo: 'Conta de consumo ou tributo (não tem NF-e)' };
+    /* O QUE O BANCO DIZ VALE MAIS QUE O PAPEL.
+       Golpe de boleto clássico: o PDF chega com o nome e o CNPJ do fornecedor
+       certo, mas o código de barras aponta para outra conta. Quem sabe o
+       beneficiário de verdade é o registro na Núclea, que o Bradesco consulta
+       (boleto.banco, ver motor.consultarBoletoBanco). Qualquer divergência
+       entre os dois é alerta, antes de olhar nota fiscal. */
+    const bk = boleto.banco && !boleto.banco.erro ? boleto.banco : null;
+    if (bk) {
+      const cnpjPapel = L.soDigitos(boleto.cnpj), cnpjBanco = L.soDigitos(bk.cnpjBeneficiario), cnpjRito = L.soDigitos(db.empresa && db.empresa.cnpj);
+      if (cnpjPapel && cnpjBanco && cnpjPapel !== cnpjBanco) return { situacao: 'divergente', motivo: `O banco diz que o beneficiário é ${bk.beneficiario || '?'} (CNPJ ${cnpjBanco}), não o CNPJ ${cnpjPapel} informado` };
+      if (!cnpjPapel && bk.beneficiario && boleto.beneficiario && L.semelhanca(bk.beneficiario, boleto.beneficiario) < 0.3 && L.semelhanca(bk.nomeFantasia || '', boleto.beneficiario) < 0.3) return { situacao: 'divergente', motivo: `O banco diz que o beneficiário é ${bk.beneficiario}, não ${boleto.beneficiario}` };
+      if (cnpjRito && bk.cnpjPagador && L.soDigitos(bk.cnpjPagador) !== cnpjRito && L.soDigitos(bk.cnpjPagador).slice(0, 8) !== cnpjRito.slice(0, 8)) return { situacao: 'divergente', motivo: `Este boleto não é contra o RITO: o pagador registrado é ${bk.pagador || ''} (${bk.cnpjPagador})` };
+      if (bk.valor > 0 && Math.abs(bk.valor - (Number(boleto.valor) || 0)) > 0.05) return { situacao: 'divergente', motivo: `O valor registrado no banco é R$ ${bk.valor.toFixed(2).replace('.', ',')}, diferente do informado` };
+    }
+    if (pessoa && pessoa.semNf) return { situacao: 'dispensado', motivo: `${pessoa.nome} está marcado como fornecedor sem NF-e (${pessoa.semNfMotivo || 'aluguel, serviço com NFS-e etc.'})` };
+    const cnpj = L.soDigitos((bk && bk.cnpjBeneficiario) || boleto.cnpj);
+    const candidatas = notas.filter(n => (cnpj && n.emitenteCnpj === cnpj) || (!cnpj && L.semelhanca(n.emitenteNome, boleto.beneficiario) >= 0.6));
+    if (!candidatas.length) return { situacao: 'sem-nf', motivo: cnpj ? 'Nenhuma nota fiscal deste CNPJ contra o RITO' : 'Nenhuma nota fiscal deste beneficiário contra o RITO' };
+    const v = Number(boleto.valor) || 0;
+    const janela = n => !boleto.vencimento || !n.emissao || (L.diasEntre(n.emissao, boleto.vencimento) >= -5 && L.diasEntre(n.emissao, boleto.vencimento) <= 180);
+    for (const n of candidatas) {
+      if (n.situacao === 'cancelada') continue;
+      if ((n.duplicatas || []).some(d => Math.abs(d.valor - v) <= 0.05)) return { situacao: 'nf-ok', nota: n, motivo: 'Valor bate com parcela da NF ' + (n.numero || n.chave.slice(25, 34)) };
+      if (Math.abs(n.valor - v) <= 0.05 && janela(n)) return { situacao: 'nf-ok', nota: n, motivo: 'Valor bate com a NF ' + (n.numero || n.chave.slice(25, 34)) };
+    }
+    const canc = candidatas.find(n => n.situacao === 'cancelada' && Math.abs(n.valor - v) <= 0.05);
+    if (canc) return { situacao: 'nf-cancelada', nota: canc, motivo: 'A nota com esse valor foi CANCELADA' };
+    const parcial = candidatas.find(n => n.situacao !== 'cancelada' && v < n.valor && janela(n));
+    if (parcial) return { situacao: 'verificar', nota: parcial, motivo: 'Há nota deste fornecedor, mas o valor não bate (pode ser parcela)' };
+    return { situacao: 'sem-nf', motivo: 'Há notas deste fornecedor, mas nenhuma com esse valor e data' };
+  };
+  L.SITUACAO_BOLETO = { divergente: 'Fraude provável: banco diverge', 'nf-ok': 'NF encontrada', confirmado: 'Confirmado', dispensado: 'Dispensado de NF', verificar: 'Verificar', 'sem-nf': 'Possível fraude: sem NF', 'nf-cancelada': 'Possível fraude: NF cancelada', fraude: 'Fraude' };
+
+  /* ---------- folha a partir do RITO Pessoas ---------- */
+  L.folhaDoMes = (funcionarios, ym, opcoes = {}) => {
+    const fim = L.ultimoDia(ym), ini = ym + '-01';
+    const venc = L.diaUtil(L.mesAdd(ym, 1), 5);
+    const out = [];
+    for (const f of funcionarios) {
+      if (!f.salario) continue;
+      if (f.admissao && f.admissao > fim) continue;
+      if (f.status === 'desligado' && f.desligamento && f.desligamento < ini) continue;
+      const pj = f.regime && f.regime !== 'CLT';
+      out.push({ ref: `pessoas:${f.id}:${ym}:sal`, descricao: `${pj ? 'Pagamento PJ' : 'Salário'} ${ym.slice(5)}/${ym.slice(0, 4)} — ${f.nome}`, valor: L.r2(f.salario), vencimento: venc, competencia: ini, categoria: pj ? 'Prestadores PJ' : 'Salários', pessoa: f.nome });
+      if (!pj && opcoes.fgts !== false) out.push({ ref: `pessoas:${f.id}:${ym}:fgts`, descricao: `FGTS ${ym.slice(5)}/${ym.slice(0, 4)} — ${f.nome}`, valor: L.r2(f.salario * 0.08), vencimento: L.mesAdd(ym, 1) + '-20', competencia: ini, categoria: 'FGTS e Multa de FGTS', pessoa: 'Caixa Econômica Federal' });
+    }
+    return out;
+  };
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = L; else raiz.L = L;
+})(typeof window !== 'undefined' ? window : globalThis);

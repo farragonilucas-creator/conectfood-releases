@@ -1,0 +1,184 @@
+"use strict";
+
+const express = require("express");
+const modulos = require("./nucleo/modulos");
+const path = require("path");
+const config = require("./config");
+const dados = require("./dados");
+
+function criarApp() {
+  dados.iniciar();
+
+  // Backup automático: um ao subir e depois a cada X horas. Nos testes não roda,
+  // para não ficar gravando arquivo em pasta temporária a cada execução.
+  if (config.ambiente !== "test") require("./backup").iniciarAutomatico();
+
+  const app = express();
+
+  // Atrás de proxy (Render, Railway, Fly, Nginx) para o IP real chegar no rate limit
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+
+  // Importação de planilha manda o arquivo em base64: precisa de limite maior
+  // que o padrão. Vem ANTES do JSON global, que não lê o corpo de novo.
+  app.use("/api/importacao", express.json({ limit: "9mb" }));
+  // O Fin.go grava o banco inteiro do financeiro num PUT só (é como o motor
+  // dele controla versão e conflito entre aparelhos) — 1 MB não chega.
+  app.use("/api/fin", express.json({ limit: "60mb" }));
+  // O posto de ponto manda a foto da webcam em base64 (~100–300 KB).
+  app.use("/api/ponto", express.json({ limit: "4mb" }));
+  app.use(express.json({ limit: "1mb" }));
+
+  // Registro de acessos: anota quem mudou o quê (ver src/nucleo/registro.js)
+  app.use(require("./nucleo/registro").registrarRequisicoes);
+
+  // Cabeçalhos de segurança básicos, sem depender de biblioteca externa
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader(
+      "Content-Security-Policy",
+      [
+        "default-src 'self'",
+        "img-src 'self' data:",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com",
+        "script-src 'self'",
+        "connect-src 'self'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+        /**
+         * `blob:` liberado só para quadro e objeto: é como o PDF das etiquetas é
+         * aberto para imprimir. O arquivo é gerado pelo próprio servidor e vira
+         * blob no navegador; sem esta linha a CSP bloqueia o quadro e a impressão
+         * manual para de funcionar — silenciosamente, com erro só no console.
+         */
+        "frame-src 'self' blob:",
+        "object-src 'self' blob:",
+      ].join("; ")
+    );
+    if (config.producao) {
+      res.setHeader("Strict-Transport-Security", "max-age=15552000; includeSubDomains");
+    }
+    next();
+  });
+
+  // Healthcheck aberto (sem dados sensíveis) para o provedor de hospedagem
+  app.get("/health", (req, res) => res.json({ ok: true, ts: new Date().toISOString() }));
+
+  // API
+  /**
+   * O AGENTE DE IMPRESSÃO vem primeiro, antes de qualquer roteador montado em "/api".
+   *
+   * Não é preferência de organização: `cadastros.js` e companhia fazem
+   * `router.use(auth.exigirLogin)`, e um `use` desses monta middleware para TODO
+   * caminho que chegue naquele ponto — inclusive `/api/agente/...`, que não é de
+   * pessoa nenhuma. Montado depois, o agente levava 401 antes de a chave ser
+   * conferida. Ver src/routes/agente.js.
+   */
+  app.use("/api/agente", require("./routes/agente"));
+
+  /**
+   * O POSTO DE SAÍDA entra aqui pelo mesmo motivo do agente: o tablet na porta da
+   * câmara se identifica por chave de aparelho, não por sessão de pessoa, e um
+   * `router.use(auth.exigirLogin)` montado antes o cortaria com 401 sem nem olhar
+   * a chave. Ver src/routes/posto.js.
+   */
+  /* ------------------------------------------------------------
+     A PLATAFORMA (ConectFOOD) VEM ANTES DOS MÓDULOS.
+
+     Não é hierarquia: é ordem de resolução do Express, e ela tem uma
+     consequência concreta.
+
+     Quase todo roteador deste sistema faz `router.use(auth.exigirLogin)`, e um
+     `use` desses vale para TODO caminho que chegar naquele ponto — não só para
+     as rotas que o roteador de fato atende. O roteador de cadastros está
+     montado em "/api"; montado antes do de sessão, ele exigiria login para
+     `/api/login`, e ninguém mais entraria no sistema.
+
+     Os roteadores da plataforma (sessão e painel) são os únicos que pedem
+     login POR ROTA, e não no roteador inteiro. Por isso podem vir primeiro sem
+     bloquear nada: um pedido que eles não atendem passa reto.
+     ------------------------------------------------------------ */
+
+  app.use("/api", require("./routes/sessao"));
+  app.use("/api", require("./routes/painel"));
+  app.use("/api/employees", require("./routes/funcionarios"));
+  app.use("/api/perfis", require("./routes/perfis"));
+  app.use("/api/backup", require("./routes/backup"));
+  app.use("/api/atualizacao", require("./routes/atualizacao"));
+  app.use("/api/pessoas", require("./routes/pessoas"));
+  app.use("/api/importacao", require("./routes/importacao"));
+  app.use("/api/registro", require("./routes/registro"));
+  app.use("/api/zerar", require("./routes/zerar"));
+
+  /* ------------------------------------------------------------
+     OS MÓDULOS.
+
+     Antes esta lista era fixa aqui dentro, e acrescentar o Spec.go significaria
+     editar o coração do servidor. Agora cada módulo declara as próprias rotas
+     (ver src/modulos/) e a plataforma só as pendura, do caminho mais comprido
+     para o mais curto — senão uma rota genérica engole a específica.
+     ------------------------------------------------------------ */
+
+  require("./modulos").iniciar();
+  /**
+   * O PORTÃO VAI JUNTO. Ver `auth.portaoDeModulo`: ele tranca o módulo inteiro
+   * para quem não tem acesso, sem o módulo precisar saber que isso existe.
+   */
+  modulos.montarRotas(app, { portao: require("./auth").portaoDeModulo });
+
+  app.use("/api", (req, res) => res.status(404).json({ error: "Rota não encontrada" }));
+
+  /**
+   * A INTERFACE NÃO PODE FICAR PRESA NA VERSÃO ANTIGA.
+   *
+   * `maxAge: 0` sozinho não bastou. Ele diz "já venceu", e o navegador *deveria*
+   * revalidar — mas "deveria" não é garantia: Chrome e Safari guardam módulos
+   * ES na memória da aba e reaproveitam sem sequer perguntar ao servidor
+   * enquanto a aba não é recarregada com força.
+   *
+   * O estrago é silencioso e caro de diagnosticar. A tela antiga continua
+   * conversando com a API nova: um botão que passou a existir não aparece, um
+   * campo novo chega sempre vazio, e nada na tela indica que a causa é cache.
+   * Já se gastou meia hora aqui consertando algo que estava consertado — foi por
+   * isso que o posto ganhou `?v=` no endereço.
+   *
+   * Mas `?v=` resolve pela metade e é fácil de esquecer: `main.js?v=7` é
+   * buscado de novo, e os módulos que ELE importa (`./views/config.js`) são
+   * pedidos com o endereço próprio, sem versão nenhuma — então continuam vindo
+   * do cache. É preciso carimbar o grafo inteiro, ou não carimbar nada.
+   *
+   * `no-cache` é a resposta certa e não tem manutenção: o navegador PODE
+   * guardar, mas é OBRIGADO a perguntar antes de usar. Com o ETag, a resposta
+   * quase sempre é 304 sem corpo — o custo é uma ida à rede local, e o ganho é
+   * que atualizar o sistema passa a bastar.
+   *
+   * Imagem e fonte ficam de fora: mudam raramente e pesam.
+   */
+  const ESTATICOS_VOLATEIS = /\.(?:html|js|css|json)$/i;
+
+  app.use(
+    express.static(path.join(__dirname, "..", "public"), {
+      etag: true,
+      maxAge: 0,
+      setHeaders(res, caminho) {
+        if (ESTATICOS_VOLATEIS.test(caminho)) {
+          res.setHeader("Cache-Control", "no-cache");
+        }
+      },
+    })
+  );
+
+  // Erro inesperado nunca vaza detalhe interno para a tela
+  app.use((err, req, res, next) => {
+    console.error("[tag.go] erro:", err);
+    if (res.headersSent) return next(err);
+    res.status(500).json({ error: "Algo deu errado no servidor. Tente novamente." });
+  });
+
+  return app;
+}
+
+module.exports = { criarApp };

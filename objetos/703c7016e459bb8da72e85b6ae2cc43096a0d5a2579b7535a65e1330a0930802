@@ -1,0 +1,163 @@
+"use strict";
+
+/**
+ * O ESTOQUE É A SOMA DAS ETIQUETAS EM CIRCULAÇÃO.
+ *
+ * Esta é a decisão que muda a natureza do sistema, então vale explicar o que ela
+ * significa e o que ela custa.
+ *
+ * ANTES, a verdade era um número por produto (`produto.estoqueAtual`), somado no
+ * recebimento e subtraído nas saídas. Esse número tem um problema: ele é uma
+ * afirmação sem prova. Se alguém pegar duas peças e só lançar uma, o número continua
+ * bonito e ninguém descobre até a contagem — e na contagem a diferença aparece sem
+ * nome nem dono.
+ *
+ * AGORA, a verdade é física: cada etiqueta é uma unidade que existe, com peso, custo
+ * e origem. O estoque é o que está etiquetado e ainda não saiu. Isso muda o que o
+ * sistema consegue responder: em vez de "faltam 12 kg", ele diz QUAIS doze etiquetas
+ * não apareceram, de que nota vieram e quanto valiam.
+ *
+ * O QUE ISSO CUSTA, e é preciso ser franco: **o que não for etiquetado vale zero.**
+ * Saco de açúcar sem etiqueta não existe para o sistema. Foi uma escolha consciente —
+ * a alternativa (metade por etiqueta, metade por quantidade) daria dois números
+ * concorrentes e a pergunta "quanto tenho em estoque?" voltaria a ter duas respostas.
+ *
+ * O número LANÇADO não foi jogado fora. Ele continua sendo mantido e vira o segundo
+ * sinal: a diferença entre "o que o sistema achava" e "o que está etiquetado" é
+ * exatamente a medida de quão bem a equipe está dando baixa. É disso que vive o
+ * relatório de controle.
+ */
+
+const { qtd, custo, dinheiro, num } = require("./util");
+
+/** Uma etiqueta conta para o estoque enquanto não tiver baixa. */
+function estaEmCirculacao(etiqueta) {
+  return Boolean(etiqueta) && !etiqueta.baixaEm;
+}
+
+/**
+ * Quanto vale uma etiqueta.
+ *
+ * `valorEtiqueta` é gravado quando a etiqueta nasce de um recebimento ou de um
+ * porcionamento — é o valor real daquela unidade, com o custo da nota que a trouxe.
+ * Quando não existe (etiqueta antiga, ou criada à mão), cai para peso × custo, que é
+ * a melhor aproximação disponível. Preferir o gravado importa porque o custo médio do
+ * produto muda com o tempo: uma peça comprada cara não deve herdar o custo diluído de
+ * compras posteriores.
+ */
+function valorDaEtiqueta(etiqueta, produto) {
+  const gravado = num(etiqueta.valorEtiqueta);
+  if (gravado > 0) return dinheiro(gravado);
+
+  const peso = qtd(etiqueta.pesoQuantidade);
+  const custoUnitario =
+    custo(etiqueta.custoUnitario) > 0
+      ? custo(etiqueta.custoUnitario)
+      : custo(produto ? produto.custoMedio : 0);
+  return dinheiro(peso * custoUnitario);
+}
+
+/**
+ * O estoque de cada produto, calculado pelas etiquetas.
+ *
+ * Devolve um mapa `productId -> { quantidade, valor, etiquetas }`. Produtos sem
+ * nenhuma etiqueta em circulação simplesmente não aparecem — quem chama decide se
+ * isso vira "zero" ou "não rastreado".
+ */
+function porProduto(etiquetas, produtos = []) {
+  const porId = new Map(produtos.map((p) => [p.id, p]));
+  const mapa = new Map();
+
+  for (const etiqueta of etiquetas) {
+    if (!estaEmCirculacao(etiqueta)) continue;
+    const id = etiqueta.productId;
+    if (!id) continue;
+
+    const atual = mapa.get(id) || { productId: id, quantidade: 0, valor: 0, etiquetas: 0 };
+    atual.quantidade += qtd(etiqueta.pesoQuantidade);
+    atual.valor += valorDaEtiqueta(etiqueta, porId.get(id));
+    atual.etiquetas += 1;
+    mapa.set(id, atual);
+  }
+
+  for (const item of mapa.values()) {
+    item.quantidade = qtd(item.quantidade);
+    item.valor = dinheiro(item.valor);
+  }
+  return mapa;
+}
+
+/**
+ * Junta cada produto com o que as etiquetas dizem sobre ele.
+ *
+ * `estoqueAtual` continua sendo o número LANÇADO (recebimentos menos saídas
+ * registradas) e `estoqueEtiquetado` é o número FÍSICO (o que está etiquetado e não
+ * saiu). A diferença entre os dois não é erro do sistema: é a medida de quanto saiu
+ * sem ninguém registrar. Guardar os dois é o que permite medir isso.
+ */
+function anotarProdutos(produtos, etiquetas) {
+  const mapa = porProduto(etiquetas, produtos);
+
+  return produtos.map((produto) => {
+    const doEtiquetado = mapa.get(produto.id) || { quantidade: 0, valor: 0, etiquetas: 0 };
+    const lancado = qtd(produto.estoqueAtual);
+    const diferenca = qtd(doEtiquetado.quantidade - lancado);
+
+    return {
+      ...produto,
+      /** O que está etiquetado e em circulação. É esta a verdade do estoque. */
+      estoqueEtiquetado: doEtiquetado.quantidade,
+      valorEtiquetado: doEtiquetado.valor,
+      etiquetasAtivas: doEtiquetado.etiquetas,
+      /**
+       * `estoqueLancado` é o nome honesto do antigo `estoqueAtual`: o que o sistema
+       * calculou a partir dos lançamentos. Fica visível de propósito — é ele que,
+       * comparado com o etiquetado, mostra se a equipe está dando baixa.
+       */
+      estoqueLancado: lancado,
+      diferencaDeControle: diferenca,
+      /**
+       * Produto sem nenhuma etiqueta mas com saldo lançado é o caso que precisa
+       * gritar: pelo critério do sistema ele vale zero, e alguém vai procurar
+       * mercadoria que o estoque diz não ter.
+       */
+      semEtiqueta: doEtiquetado.etiquetas === 0 && lancado > 0,
+    };
+  });
+}
+
+/** O valor total em estoque, pelas etiquetas em circulação. */
+function valorTotal(etiquetas, produtos = []) {
+  let total = 0;
+  for (const item of porProduto(etiquetas, produtos).values()) total += item.valor;
+  return dinheiro(total);
+}
+
+/**
+ * Os produtos que somem do estoque por não terem etiqueta.
+ *
+ * Existe porque a regra "o que não está etiquetado vale zero" é dura e precisa de um
+ * lugar que a torne visível. Sem isso, o açúcar simplesmente desapareceria do valor
+ * em estoque e ninguém saberia dizer por quê.
+ */
+function semRastreio(produtos, etiquetas) {
+  return anotarProdutos(produtos, etiquetas)
+    .filter((p) => p.ativo !== false && p.semEtiqueta)
+    .map((p) => ({
+      id: p.id,
+      nome: p.nome,
+      unidade: p.unidade,
+      estoqueLancado: p.estoqueLancado,
+      valorQueSumiu: dinheiro(p.estoqueLancado * custo(p.custoMedio)),
+    }))
+    .sort((a, b) => b.valorQueSumiu - a.valorQueSumiu);
+}
+
+module.exports = {
+  estaEmCirculacao,
+  valorDaEtiqueta,
+  porProduto,
+  anotarProdutos,
+  valorTotal,
+  semRastreio,
+};

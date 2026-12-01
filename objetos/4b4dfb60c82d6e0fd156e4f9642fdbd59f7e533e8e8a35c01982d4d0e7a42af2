@@ -1,0 +1,113 @@
+"use strict";
+
+/**
+ * ZERAR O SISTEMA — sair do teste e entrar no operacional.
+ *
+ * Existe porque o começo de todo sistema é um período de teste: cadastra produto
+ * inventado, lança nota de mentira, imprime etiqueta para ver como fica. Quando chega
+ * a hora de valer, esse lixo precisa sair — e sem ele sair, o primeiro relatório de
+ * verdade vem contaminado por números que nunca existiram.
+ *
+ * SÃO DOIS ESCOPOS, e a diferença importa mais do que parece:
+ *
+ *   movimento  apaga o que ACONTECEU (etiquetas, recebimentos, contagens, o livro de
+ *              movimentações) e zera estoque e custo dos produtos. Mantém o que foi
+ *              CADASTRADO: produtos, categorias, fornecedores, equipe.
+ *              É o caso comum. Depois de um mês testando, o cadastro de produtos já
+ *              está certo — refazê-lo à mão seria jogar fora trabalho bom junto com
+ *              o ruim.
+ *
+ *   tudo       apaga também os cadastros e devolve as categorias iniciais. Para
+ *              quando o teste foi feito com produtos de outra operação.
+ *
+ * O QUE NUNCA É APAGADO, em nenhum dos dois:
+ *
+ *   - o código do administrador e os perfis de acesso. Zerar isso trancaria a pessoa
+ *     do lado de fora do próprio sistema, e num sistema publicado na internet isso
+ *     significaria voltar ao código de fábrica — que é público neste repositório.
+ *   - a configuração da impressora, do rolo e do agente. É instalação, não dado: quem
+ *     zera o movimento não quer reconfigurar a etiquetadora.
+ *
+ * E ANTES DE QUALQUER COISA, um backup completo é gravado. Não é opcional e não é
+ * pergunta. Zerar é a operação mais destrutiva do sistema; a diferença entre um susto
+ * e um desastre é ter para onde voltar.
+ */
+
+/** O que cada escopo leva. */
+const ESCOPOS = {
+  movimento: {
+    id: "movimento",
+    nome: "Zerar o movimento",
+    descricao:
+      "Apaga etiquetas, recebimentos, contagens e o livro de movimentações, e zera o estoque " +
+      "e o custo médio de todos os produtos. Mantém o cadastro de produtos, categorias, " +
+      "fornecedores e a equipe.",
+    /**
+     * O faturamento vai junto com o movimento, e não com o cadastro.
+     *
+     * Ele é histórico da operação, igual às movimentações — e é justamente por
+     * isso que precisa sair: quem zera para entrar no operacional de verdade não
+     * pode ficar com o faturamento de teste no meio, senão o primeiro CMV real
+     * viria comparado contra uma receita inventada.
+     */
+    apaga: ["labels", "recebimentos", "contagens", "movimentacoes", "faturamentos"],
+    zeraProdutos: true,
+    apagaCadastros: false,
+  },
+  tudo: {
+    id: "tudo",
+    nome: "Zerar tudo",
+    descricao:
+      "Além do movimento, apaga produtos, categorias e fornecedores, e devolve as categorias " +
+      "iniciais. A equipe, os perfis de acesso e a configuração da impressora continuam.",
+    apaga: ["labels", "recebimentos", "contagens", "movimentacoes", "faturamentos", "products", "categorias", "fornecedores"],
+    zeraProdutos: false,
+    apagaCadastros: true,
+  },
+};
+
+function acharEscopo(id) {
+  return ESCOPOS[String(id || "").toLowerCase()] || null;
+}
+
+/**
+ * A frase que precisa ser digitada.
+ *
+ * Não é burocracia: é a diferença entre um clique e uma decisão. Um botão vermelho
+ * com "tem certeza?" é clicado no automático por quem está com pressa; digitar a
+ * palavra obriga a ler o que ela significa. É o mesmo motivo pelo qual serviço sério
+ * pede o nome do projeto antes de apagá-lo.
+ */
+const CONFIRMACAO = "ZERAR";
+
+function conferirConfirmacao(texto) {
+  return String(texto || "").trim().toUpperCase() === CONFIRMACAO;
+}
+
+/** O resumo do que existe hoje, para a tela mostrar ANTES de zerar. */
+function resumoDoQueVaiSumir(contagens, escopo) {
+  const linhas = [];
+  const rotulos = {
+    labels: "etiquetas",
+    recebimentos: "recebimentos",
+    contagens: "contagens",
+    movimentacoes: "movimentações",
+    products: "produtos",
+    categorias: "categorias",
+    fornecedores: "fornecedores",
+    faturamentos: "faturamentos",
+  };
+  for (const chave of escopo.apaga) {
+    const quantos = Number(contagens[chave] || 0);
+    if (quantos > 0) linhas.push({ chave, rotulo: rotulos[chave] || chave, quantos });
+  }
+  return linhas;
+}
+
+module.exports = {
+  ESCOPOS,
+  CONFIRMACAO,
+  acharEscopo,
+  conferirConfirmacao,
+  resumoDoQueVaiSumir,
+};

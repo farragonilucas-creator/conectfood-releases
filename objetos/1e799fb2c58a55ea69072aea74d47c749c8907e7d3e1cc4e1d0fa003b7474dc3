@@ -1,0 +1,84 @@
+"use strict";
+
+/**
+ * ONDE A MERCADORIA ESTÁ.
+ *
+ * O sistema já sabia O QUE tem (produto), QUANTO tem (etiquetas ativas) e ATÉ
+ * QUANDO dura (validade). Faltava ONDE — e sem isso a contagem é um caça-tesouro:
+ * a pessoa recebe uma lista geral, anda pela casa inteira atrás de cada item e
+ * acaba marcando como faltante o que estava na sala do lado.
+ *
+ * ------------------------------------------------------------------
+ * A REGRA QUE ORGANIZA TUDO: O LOCAL É DA ETIQUETA, NÃO DO PRODUTO.
+ *
+ * Quem se desloca pela casa é o volume físico, não o cadastro. O mesmo Filé
+ * Mignon está na câmara fria de manhã e na bancada da cozinha ao meio-dia, sem
+ * deixar de ser o mesmo produto. Guardar o local no produto obrigaria a escolher
+ * uma mentira: ou todo filé está na câmara, ou todo filé está na cozinha.
+ *
+ * O produto guarda só um PADRÃO — o palpite que o lançamento usa para já vir
+ * preenchido. É o que permite lançar uma nota de trinta itens sem trinta
+ * escolhas de local, sem tornar o campo opcional e furar o relatório.
+ *
+ * ------------------------------------------------------------------
+ * POR QUE O NOME É GRAVADO JUNTO COM O ID
+ *
+ * Toda etiqueta carrega `localId` e `localNome`. Guardar os dois parece
+ * redundante e não é: sem o nome, cada linha de tela e cada linha de relatório
+ * precisaria cruzar a lista de locais, e a contagem de uma câmara com trezentas
+ * etiquetas faria trezentos cruzamentos para exibir a mesma palavra.
+ *
+ * O preço disso é que renomear um local precisa propagar — e é exatamente o que
+ * a rota de cadastros faz. É a mesma escolha já feita para categoria e
+ * fornecedor, e ela se paga na contagem.
+ */
+
+const { texto } = require("./util");
+
+/**
+ * Decide o local de uma etiqueta que está nascendo.
+ *
+ * A ordem é: o que veio no pedido, senão o padrão do produto, senão nada.
+ *
+ * NADA É UM DESFECHO LEGÍTIMO, e não um erro. Um produto cadastrado antes desta
+ * mudança não tem padrão, e recusar o lançamento por isso pararia a cozinha por
+ * causa de um cadastro incompleto. A etiqueta nasce sem local, aparece na
+ * contagem como "sem local definido", e é endereçada na primeira passada.
+ *
+ * Devolve `{ localId, localNome }`, ou `{ erro }` quando o id pedido não existe
+ * — aí é engano de quem chamou, e engano cala mais alto que ausência.
+ */
+async function resolver(dados, pedido, produto = {}) {
+  const pedidoId = texto(pedido);
+
+  if (pedidoId) {
+    const local = await dados.locais.achar(pedidoId);
+    if (!local) return { erro: "Local não encontrado" };
+    if (local.ativo === false) return { erro: `O local "${local.nome}" está desativado.` };
+    return { localId: local.id, localNome: local.nome };
+  }
+
+  if (produto && produto.localId) {
+    return { localId: produto.localId, localNome: texto(produto.localNome) };
+  }
+
+  return { localId: null, localNome: "" };
+}
+
+/**
+ * O rótulo que a tela mostra. Etiqueta sem local não fica em branco: fica com
+ * uma frase que diz o que fazer, porque campo vazio numa lista parece defeito
+ * do sistema e não pendência de cadastro.
+ */
+const SEM_LOCAL = "Sem local definido";
+
+function rotulo(etiqueta) {
+  return texto(etiqueta && etiqueta.localNome) || SEM_LOCAL;
+}
+
+/** A chave de agrupamento. `null` e string vazia têm que cair no mesmo balde. */
+function chaveDe(etiqueta) {
+  return (etiqueta && etiqueta.localId) || "";
+}
+
+module.exports = { resolver, rotulo, chaveDe, SEM_LOCAL };

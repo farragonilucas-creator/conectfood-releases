@@ -1,0 +1,136 @@
+"use strict";
+
+/**
+ * PAREAMENTO — como o computador da cozinha se liga ao sistema pela primeira vez.
+ *
+ * O problema é humano, não técnico. A chave do agente tem 43 caracteres em
+ * base64url, com maiúsculas, minúsculas, hífen e sublinhado. Mandar isso por
+ * WhatsApp e pedir para colar funciona uma vez; na décima instalação, alguém cola
+ * com um espaço no fim, ou o corretor troca um caractere, e o resultado é uma
+ * hora de telefone tentando entender por que "não está conectando".
+ *
+ * Então o instalador não pede a chave. Ele pede SEIS DÍGITOS, que dá para ditar
+ * por telefone sem errar, e troca esses dígitos pela chave sozinho.
+ *
+ * SEIS DÍGITOS SÃO SEGUROS AQUI, e vale explicar por quê — porque em outro
+ * contexto não seriam. São um milhão de combinações, o que um computador testa em
+ * segundos. O que torna isso seguro são três limites juntos:
+ *
+ *   1. VALE 15 MINUTOS. Fora da janela, não existe código nenhum para adivinhar.
+ *   2. VALE UMA VEZ. Usado, morre na hora.
+ *   3. CINCO ERROS E ACABOU. E a contagem é GLOBAL, não por endereço de rede:
+ *      só existe um código vivo de cada vez, então cinco tentativas erradas já
+ *      são alguém tentando adivinhar, não alguém digitando mal.
+ *
+ * Com isso, quem quiser adivinhar tem cinco chances em um milhão dentro de uma
+ * janela de quinze minutos que ele não sabe quando abre. E mesmo acertando, o
+ * prêmio é a chave do agente — que só serve para ler a fila de impressão e
+ * imprimir etiqueta.
+ */
+
+const crypto = require("crypto");
+
+/** Quinze minutos: o tempo de uma ligação, com folga para achar o PC da cozinha. */
+const VALIDADE_MINUTOS = 15;
+
+/**
+ * Cinco erros e o código morre.
+ *
+ * Não é por endereço de rede de propósito. Limitar por IP protegeria contra uma
+ * máquina insistindo, mas não contra mil máquinas tentando uma vez cada — e o
+ * segundo caso é justamente o que vale a pena para quem ataca. Como só existe um
+ * código vivo por vez, contar erro global não atrapalha ninguém de verdade: o
+ * instalador legítimo erra uma ou duas vezes, nunca cinco.
+ */
+const ERROS_ATE_MORRER = 5;
+
+const CODIGO = /^\d{6}$/;
+
+/**
+ * Gera um código de seis dígitos com sorteio criptográfico.
+ *
+ * `Math.random()` seria previsível o suficiente para valer a pena atacar: quem
+ * souber a hora aproximada da geração consegue reduzir muito o espaço de busca.
+ * `randomInt` custa o mesmo e não tem esse problema.
+ */
+function gerarCodigo() {
+  return String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+}
+
+/** O registro que fica guardado na configuração enquanto o código está vivo. */
+function novoPareamento({ agora = new Date() } = {}) {
+  return {
+    codigo: gerarCodigo(),
+    criadoEm: agora.toISOString(),
+    expiraEm: new Date(agora.getTime() + VALIDADE_MINUTOS * 60 * 1000).toISOString(),
+    erros: 0,
+    usadoEm: null,
+  };
+}
+
+/**
+ * Confere um código digitado contra o pareamento guardado.
+ *
+ * Devolve `{ ok }` ou `{ erro, motivo }` — e o `motivo` é para o LOG, não para a
+ * tela do instalador. Dizer "esse código já foi usado" a quem está adivinhando
+ * entrega que o palpite estava certo; a mensagem que volta ao instalador é
+ * sempre a mesma, e a distinção fica do lado de dentro.
+ */
+function conferir(pareamento, digitado, { agora = new Date() } = {}) {
+  const texto = String(digitado || "").trim();
+
+  if (!pareamento || !pareamento.codigo) {
+    return { erro: true, motivo: "nenhum-codigo-gerado" };
+  }
+  if (pareamento.usadoEm) {
+    return { erro: true, motivo: "ja-usado" };
+  }
+  if (Number(pareamento.erros) >= ERROS_ATE_MORRER) {
+    return { erro: true, motivo: "erros-demais" };
+  }
+  if (new Date(pareamento.expiraEm).getTime() < agora.getTime()) {
+    return { erro: true, motivo: "expirado" };
+  }
+  if (!CODIGO.test(texto)) {
+    return { erro: true, motivo: "formato", contaErro: true };
+  }
+
+  /**
+   * Comparação em tempo constante. O código é curto e a diferença de tempo é
+   * minúscula, mas medir tempo de resposta em rede local é viável — e não custa
+   * nada fazer certo.
+   */
+  const a = Buffer.from(texto);
+  const b = Buffer.from(String(pareamento.codigo));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { erro: true, motivo: "nao-confere", contaErro: true };
+  }
+
+  return { ok: true };
+}
+
+/** Quanto tempo ainda resta, em minutos, para a tela mostrar. */
+function minutosRestantes(pareamento, agora = new Date()) {
+  if (!pareamento || !pareamento.expiraEm) return 0;
+  const resta = new Date(pareamento.expiraEm).getTime() - agora.getTime();
+  return Math.max(0, Math.ceil(resta / 60000));
+}
+
+/** Está vivo e utilizável? É o que decide se a tela mostra o código ou o botão. */
+function estaVivo(pareamento, agora = new Date()) {
+  if (!pareamento || !pareamento.codigo) return false;
+  if (pareamento.usadoEm) return false;
+  if (Number(pareamento.erros) >= ERROS_ATE_MORRER) return false;
+  return new Date(pareamento.expiraEm).getTime() >= agora.getTime();
+}
+
+module.exports = {
+  VALIDADE_MINUTOS,
+  ERROS_ATE_MORRER,
+  CODIGO,
+  gerarCodigo,
+  novoPareamento,
+  conferir,
+  minutosRestantes,
+  estaVivo,
+};

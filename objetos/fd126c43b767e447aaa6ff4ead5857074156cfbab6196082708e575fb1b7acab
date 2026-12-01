@@ -1,0 +1,268 @@
+"use strict";
+
+const acesso = require("../nucleo/acesso");
+const registro = require("../nucleo/registro");
+const modulos = require("../nucleo/modulos");
+const express = require("express");
+const config = require("../config");
+const auth = require("../auth");
+const senha = require("../senha");
+const impressora = require("../impressora");
+const semana = require("../semana");
+const logoLoja = require("../logo");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+
+const router = express.Router();
+
+/** Login por código. Não diz se o código existe — só se entrou. */
+router.post(
+  "/login",
+  rota(async (req, res) => {
+    if (auth.bloqueado(req)) {
+      return res.status(429).json({
+        error: `Muitas tentativas. Tente novamente em ${auth.minutosParaLiberar(req)} min.`,
+      });
+    }
+
+    const pin = String((req.body || {}).pin || "");
+    if (!pin) return res.status(400).json({ error: "Digite seu código." });
+
+    const usuario = await auth.autenticar(pin);
+    if (!usuario) {
+      auth.registrarFalha(req);
+      // Nunca o código digitado: só o fato, e de onde veio
+      registro.registrar({ pessoaId: null, pessoaNome: "—", acao: "tentativa de entrada recusada", resultado: "recusado", ip: auth.ipDe(req) });
+
+      /**
+       * O ATRASO ANTES DE RESPONDER é o que encarece o chute.
+       *
+       * Sem ele, cada tentativa custa milissegundos e dez mil tentativas cabem
+       * num café. Com ele, a décima tentativa já espera quatro segundos — e dez
+       * mil passam a levar horas, tempo de sobra para o disjuntor fechar e para
+       * alguém perceber.
+       *
+       * Quem só errou o próprio código nem nota: o atraso aparece a partir da
+       * terceira falha seguida, e some assim que o login dá certo.
+       */
+      const espera = auth.atrasoDeFalha(req);
+      if (espera > 0) await new Promise((pronto) => setTimeout(pronto, espera));
+
+      return res.status(401).json({ error: "Código não encontrado" });
+    }
+
+    auth.limparFalhas(req);
+    const token = await auth.criarSessao(usuario);
+    registro.registrar({ pessoaId: usuario.id, pessoaNome: usuario.nome, acao: "entrou no sistema", resultado: "ok", ip: auth.ipDe(req) });
+    const cfg = await usar().config.ler();
+
+    res.json({
+      ok: true,
+      token,
+      user: {
+        id: usuario.id,
+        nome: usuario.nome,
+        cargo: usuario.cargo,
+        perfilId: usuario.perfilId,
+        perfilNome: usuario.perfilNome,
+        permissoes: usuario.permissoes,
+        /**
+         * ONDE ESTA PESSOA CAI. Vazio = a tela de módulos; um id = direto no
+         * módulo. Quem decide é o administrador, na tela de Pessoas do
+         * ConectFOOD. Ver src/nucleo/acesso.js.
+         */
+        telaInicial: acesso.telaInicialDe(usuario, modulos.listar().ativos),
+        modulos: acesso.modulosDe(usuario, modulos.listar().ativos),
+        precisaTrocarPin: usuario.precisaTrocarPin === true,
+        mestre: auth.ehMestre(usuario),
+      },
+      nomeSistema: cfg.nomeSistema,
+    });
+  })
+);
+
+router.post(
+  "/logout",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    registro.registrar({ pessoaId: req.usuario.id, pessoaNome: req.usuario.nome, acao: "saiu do sistema", resultado: "ok", ip: auth.ipDe(req) });
+    await auth.encerrarSessao(req.token);
+    res.json({ ok: true });
+  })
+);
+
+/** Confirma se o token guardado no navegador ainda vale (evita relogin a cada F5). */
+router.get(
+  "/sessao",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    res.json({
+      ok: true,
+      user: {
+        ...req.usuario,
+        telaInicial: acesso.telaInicialDe(req.usuario, modulos.listar().ativos),
+        modulos: acesso.modulosDe(req.usuario, modulos.listar().ativos),
+        mestre: auth.ehMestre(req.usuario),
+        precisaTrocarPin:
+          req.usuario.cargo === "admin" &&
+          config.exigirTrocaDePinPadrao &&
+          cfg.adminPinPadrao === true,
+      },
+      nomeSistema: cfg.nomeSistema,
+    });
+  })
+);
+
+/* ------------------------- Configurações ------------------------- */
+
+/**
+ * O que a tela precisa saber sobre a logo — e nada além disso.
+ *
+ * A grade de pontos fica de fora de propósito: são 40 linhas de texto que só
+ * interessam a quem imprime, e mandá-las em toda leitura de configuração
+ * engordaria a resposta sem nenhum uso do outro lado. A tela mostra o PNG.
+ */
+function resumoDaLogo(cfg) {
+  const logo = logoLoja.daConfig(cfg);
+  if (!logo) return null;
+  return {
+    nome: logo.nome,
+    largura: logo.largura,
+    altura: logo.altura,
+    png: logo.png,
+    enviadaEm: logo.enviadaEm || null,
+  };
+}
+
+router.get(
+  "/config",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    res.json({
+      nomeSistema: cfg.nomeSistema,
+      logoLoja: resumoDaLogo(cfg),
+      logoAlturaPontos: logoLoja.ALTURA_PONTOS,
+      logoLarguraMaxima: logoLoja.LARGURA_MAXIMA_PONTOS,
+      adminPinPadrao: req.usuario.cargo === "admin" ? cfg.adminPinPadrao === true : undefined,
+      impressora: cfg.impressora || "",
+      rolo: cfg.rolo || impressora.ROLO_PADRAO,
+      etiquetaTamanho: cfg.rolo || impressora.ROLO_PADRAO,
+      rolos: impressora.ROLOS,
+      tamanhos: impressora.ROLOS,
+      /** Em que dia a semana do Tag.go fecha — é o dia da contagem. Ver src/semana.js. */
+      diaDaContagem: Number.isInteger(cfg.diaDaContagem) ? cfg.diaDaContagem : semana.DIA_PADRAO,
+      diasDaSemana: semana.NOMES,
+    });
+  })
+);
+
+router.put(
+  "/config",
+  auth.exigirLogin,
+  auth.exigirAdmin,
+  rota(async (req, res) => {
+    const dados = usar();
+    const cfg = await dados.config.ler();
+    const { nomeSistema, adminPinAtual, adminPinNovo, diaDaContagem } = req.body || {};
+    const patch = {};
+
+    /**
+     * Trocar o dia da contagem redesenha TODAS as semanas do histórico.
+     *
+     * Não é problema: as semanas são calculadas na hora, não guardadas. Mas os
+     * faturamentos já lançados ficam presos às chaves antigas — é por isso que a
+     * tela avisa antes, em vez de trocar em silêncio e o CMV das semanas
+     * anteriores aparecer sem receita no dia seguinte.
+     */
+    if (diaDaContagem !== undefined) {
+      const dia = Number(diaDaContagem);
+      if (!Number.isInteger(dia) || dia < 0 || dia > 6) {
+        return res.status(400).json({ error: "Dia da contagem inválido." });
+      }
+      patch.diaDaContagem = dia;
+    }
+
+    if (adminPinNovo !== undefined && adminPinNovo !== "") {
+      const novo = String(adminPinNovo);
+      if (!senha.conferir(String(adminPinAtual || ""), cfg.adminPinHash)) {
+        return res.status(403).json({ error: "Código atual incorreto" });
+      }
+      /** Mesma regra dos funcionários — ver o porquê em src/routes/funcionarios.js. */
+      if (!/^\d{6,10}$/.test(novo)) {
+        return res.status(400).json({ error: "O novo código deve ter de 6 a 10 dígitos." });
+      }
+      if (novo === config.adminPinInicial) {
+        return res.status(400).json({ error: "Escolha um código diferente do código padrão." });
+      }
+      const funcionarios = await dados.funcionarios.listar();
+      if (funcionarios.some((e) => e.pinHash && senha.conferir(novo, e.pinHash))) {
+        return res.status(400).json({ error: "Esse código já está em uso por um funcionário." });
+      }
+      patch.adminPinHash = senha.gerarHash(novo);
+      patch.adminPinPadrao = false;
+    }
+
+    if (nomeSistema) patch.nomeSistema = String(nomeSistema).slice(0, 60);
+
+    const corpo = req.body || {};
+    if (corpo.impressora !== undefined) patch.impressora = String(corpo.impressora).slice(0, 120);
+    // Aceita os dois nomes; quem manda é `rolo`
+    const roloPedido = corpo.rolo !== undefined ? corpo.rolo : corpo.etiquetaTamanho;
+    if (roloPedido !== undefined) {
+      patch.rolo = impressora.acharRolo(roloPedido).id;
+      patch.etiquetaTamanho = patch.rolo;
+    }
+
+    /**
+     * Papel escolhido na lista do driver. Guarda a medida junto: se o driver for
+     * reinstalado e o papel desaparecer, o desenho continua com a medida certa e a
+     * impressão avisa em vez de imprimir em qualquer papel.
+     */
+    if (corpo.papel !== undefined) {
+      const papel = corpo.papel;
+      patch.papel =
+        papel && Number(papel.larguraMm) > 0
+          ? {
+              nome: String(papel.nome || "").slice(0, 120),
+              larguraMm: Number(papel.larguraMm),
+              alturaMm: Number(papel.alturaMm),
+            }
+          : null;
+    }
+    if (corpo.margemMm !== undefined) {
+      // Teto de 10 mm: acima disso não sobraria etiqueta para o conteúdo
+      const m = Number(corpo.margemMm);
+      patch.margemMm = Number.isFinite(m) ? Math.max(0, Math.min(10, m)) : 0;
+    }
+
+    /**
+     * A LOGO DA LOJA. `null` remove; objeto substitui.
+     *
+     * A conferência recusa com 400 e uma frase, em vez de gravar torto e o
+     * problema aparecer só na impressora — que é longe da tela onde dá para
+     * consertar, e no meio do serviço. Ver src/logo.js.
+     */
+    if (corpo.logoLoja !== undefined) {
+      const { logo, erro } = logoLoja.conferir(corpo.logoLoja);
+      if (erro) return res.status(400).json({ error: erro });
+      patch.logoLoja = logo;
+    }
+
+    const atualizado = await dados.config.salvar(patch);
+    res.json({
+      ok: true,
+      nomeSistema: atualizado.nomeSistema,
+      adminPinPadrao: atualizado.adminPinPadrao,
+      impressora: atualizado.impressora || "",
+      rolo: atualizado.rolo || impressora.ROLO_PADRAO,
+      etiquetaTamanho: atualizado.rolo || impressora.ROLO_PADRAO,
+      papel: atualizado.papel || null,
+      margemMm: atualizado.margemMm || 0,
+      logoLoja: resumoDaLogo(atualizado),
+    });
+  })
+);
+
+module.exports = router;

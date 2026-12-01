@@ -1,0 +1,11 @@
+"use strict";
+
+/**
+ * Embrulha um handler assíncrono para que qualquer erro caia no tratador de
+ * erros do Express, em vez de derrubar o processo com uma promessa rejeitada.
+ */
+function rota(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+module.exports = { rota };

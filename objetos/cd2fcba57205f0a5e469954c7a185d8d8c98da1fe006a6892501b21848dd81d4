@@ -1,0 +1,145 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  A MUDANÇA DE CASA: Tag.go  →  ConectFOOD
+ * ============================================================
+ *
+ * O instalador virou ConectFOOD, e com ele a pasta de dados:
+ * `C:\ProgramData\Tag.go` passou a ser `C:\ProgramData\ConectFOOD`.
+ *
+ * SEM ESTE ARQUIVO, A VIRADA APAGA A COZINHA. O serviço novo sobe apontando
+ * para uma pasta que não existe, o `data.json` é criado vazio, e o sistema
+ * abre limpo: nenhum produto, nenhuma etiqueta, nenhuma contagem. Pior, nada
+ * dá erro — a tela entra bonita, com o estoque zerado, e quem olha conclui que
+ * o sistema perdeu tudo. Os dados continuam no disco, na pasta antiga, mas
+ * ninguém sabe disso no meio do serviço.
+ *
+ * POR QUE AQUI, E NÃO NO MSI.
+ *
+ * Mover pasta por ação customizada do Windows Installer é possível e é o
+ * caminho mais frágil que existe: roda como SYSTEM numa ordem difícil de
+ * prever, não tem como ser testada fora de uma instalação de verdade, e quando
+ * falha, falha no meio da instalação — com rollback pela metade. Aqui é código
+ * normal, roda no servidor, e tem teste.
+ *
+ * AS REGRAS, todas pensadas para que rodar duas vezes não cause estrago:
+ *
+ *   1. SÓ MUDA PARA CASA VAZIA. Se o destino já tem `data.json`, não toca em
+ *      nada. Isso é o que faz a função poder rodar a cada partida do serviço.
+ *   2. COPIA, NÃO MOVE. A pasta antiga fica inteira onde está. Se algo der
+ *      errado depois, os dados originais continuam lá — e `Permanent="yes"` no
+ *      instalador garante que o desinstalador do Tag.go não os leve.
+ *   3. NUNCA DERRUBA O SERVIDOR. Qualquer falha é anotada e devolvida; o
+ *      sistema sobe do mesmo jeito, vazio, que é o que aconteceria sem a
+ *      mudança. Travar a partida por causa da migração seria trocar um
+ *      problema por um pior.
+ */
+
+const fs = require("fs");
+const path = require("path");
+
+/** O que vale a pena trazer. Registro de log e cache ficam. */
+const TRAZER = ["data.json", "backups", "logo", "uploads"];
+
+/**
+ * Onde o Tag.go guardava os dados nesta máquina.
+ *
+ * `ProgramData` é lido do ambiente de propósito: em máquina com Windows
+ * instalado em outra unidade, `C:\ProgramData` não existe.
+ */
+function pastaAntigaPadrao() {
+  if (process.platform !== "win32") return null;
+  const comum = process.env.ProgramData || process.env.ALLUSERSPROFILE;
+  return comum ? path.join(comum, "Tag.go") : null;
+}
+
+function copiarEntrada(de, para) {
+  const info = fs.statSync(de);
+  if (info.isDirectory()) {
+    fs.mkdirSync(para, { recursive: true });
+    for (const nome of fs.readdirSync(de)) {
+      copiarEntrada(path.join(de, nome), path.join(para, nome));
+    }
+    return;
+  }
+  fs.copyFileSync(de, para);
+}
+
+/**
+ * Traz os dados da instalação antiga, se houver, e devolve o que aconteceu.
+ *
+ * Devolve sempre um objeto — nunca lança. `{ feita: false, motivo }` é o caso
+ * normal, e os motivos são todos legítimos: a casa nova já tem dados, não
+ * existe instalação antiga, ou o sistema não roda no Windows.
+ */
+function trazerDadosAntigos({ destino, origem = pastaAntigaPadrao() } = {}) {
+  try {
+    if (!destino) return { feita: false, motivo: "sem destino" };
+    if (!origem) return { feita: false, motivo: "sem instalação antiga" };
+    if (path.resolve(origem) === path.resolve(destino)) {
+      return { feita: false, motivo: "mesma pasta" };
+    }
+
+    /**
+     * A GUARDA QUE TORNA ISSO SEGURO DE REPETIR.
+     *
+     * Se a pasta nova já tem `data.json`, o sistema já rodou aqui — e trazer o
+     * arquivo antigo por cima apagaria tudo que foi feito desde a virada. O
+     * dado novo sempre ganha.
+     */
+    if (fs.existsSync(path.join(destino, "data.json"))) {
+      return { feita: false, motivo: "a casa nova já tem dados" };
+    }
+    if (!fs.existsSync(path.join(origem, "data.json"))) {
+      return { feita: false, motivo: "a casa antiga não tem dados" };
+    }
+
+    fs.mkdirSync(destino, { recursive: true });
+
+    const trazidos = [];
+    for (const nome of TRAZER) {
+      const de = path.join(origem, nome);
+      if (!fs.existsSync(de)) continue;
+      copiarEntrada(de, path.join(destino, nome));
+      trazidos.push(nome);
+    }
+
+    /**
+     * Um bilhete na pasta antiga, para quem for olhar depois.
+     *
+     * A pasta velha continua ali com um `data.json` desatualizado, e é exatamente
+     * o tipo de coisa que alguém encontra meses depois, acha que é o bom, e
+     * restaura por cima do atual. A nota evita isso por escrito.
+     */
+    try {
+      fs.writeFileSync(
+        path.join(origem, "LEIA-ME.txt"),
+        [
+          "Esta pasta é do Tag.go, a versão anterior do sistema.",
+          "",
+          `Os dados foram copiados para: ${destino}`,
+          `Data da cópia: ${new Date().toISOString()}`,
+          "",
+          "O sistema em uso é o ConectFOOD e lê APENAS a pasta nova.",
+          "O que está aqui é uma foto do dia da mudança e está desatualizado.",
+          "Não restaure nada daqui sem ter certeza: você perderia tudo que foi",
+          "lançado depois da mudança.",
+          "",
+          "Pode apagar esta pasta depois de conferir que o sistema novo está",
+          "com o estoque certo.",
+          "",
+        ].join("\n"),
+        "utf-8"
+      );
+    } catch {
+      /* o bilhete é cortesia; não ter permissão de escrever nele não é falha */
+    }
+
+    return { feita: true, origem, destino, trazidos };
+  } catch (err) {
+    return { feita: false, erro: err.message, motivo: "falhou ao copiar" };
+  }
+}
+
+module.exports = { trazerDadosAntigos, pastaAntigaPadrao, TRAZER };

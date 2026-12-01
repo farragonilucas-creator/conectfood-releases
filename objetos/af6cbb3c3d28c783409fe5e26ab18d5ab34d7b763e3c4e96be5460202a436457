@@ -1,0 +1,437 @@
+"use strict";
+
+const crypto = require("crypto");
+const config = require("./config");
+const senha = require("./senha");
+const permissoesCatalogo = require("./permissoes");
+const acesso = require("./nucleo/acesso");
+const { usar } = require("./dados");
+const { agora } = require("./util");
+
+/** ip -> { falhas, reiniciaEm } — fica na memória de cada instância. */
+const tentativas = new Map();
+
+const DURACAO_SESSAO = config.sessaoHoras * 60 * 60 * 1000;
+
+/* ---------------------- Sessões ---------------------- */
+
+async function criarSessao(usuario) {
+  const token = crypto.randomBytes(32).toString("hex");
+  const sessao = {
+    token,
+    userId: usuario.id,
+    nome: usuario.nome,
+    cargo: usuario.cargo,
+    perfilId: usuario.perfilId || null,
+    perfilNome: usuario.perfilNome || "",
+    // As permissões ficam na sessão para não consultar o perfil a cada clique.
+    // Trocar o perfil de alguém derruba a sessão dela, então isso não envelhece.
+    permissoes: usuario.permissoes || [],
+    /** Ver `lerSessao` para o porquê de isto viajar junto. */
+    modulos: usuario.modulos === undefined ? null : usuario.modulos,
+    telaInicial: usuario.telaInicial || "",
+    criadaEm: agora(),
+    expiraEm: new Date(Date.now() + DURACAO_SESSAO).toISOString(),
+  };
+  await usar().sessoes.criar(sessao);
+  return token;
+}
+
+async function encerrarSessao(token) {
+  await usar().sessoes.apagar(token);
+}
+
+/** Se o cargo ou o código de alguém mudar, as sessões dela caem. */
+async function encerrarSessoesDoUsuario(userId) {
+  await usar().sessoes.apagarDoUsuario(userId);
+}
+
+/* ---------------------- Limite de tentativas ----------------------
+ *
+ * ESTA PARTE FOI REESCRITA PARA O SISTEMA PODER SER ALCANÇADO DE FORA.
+ *
+ * Na rede da casa, o limite antigo bastava: quem está lá dentro já passou pela
+ * porta. Exposto à internet — que é o que o acesso remoto faz — ele tinha um
+ * buraco que anulava a proteção inteira, e três fatos juntos o tornavam grave.
+ *
+ *   1. A CONTAGEM ERA POR UM ENDEREÇO QUE O CLIENTE ESCREVIA.
+ *
+ *      `ipDe` lia o PRIMEIRO item de `x-forwarded-for`, e esse cabeçalho é
+ *      texto que quem chama escolhe. Trocando o valor a cada tentativa, cada
+ *      chute caía num balde novo e o bloqueio nunca chegava. Não era um limite:
+ *      era um limite para quem não soubesse disso.
+ *
+ *   2. O CÓDIGO PODIA TER 4 DÍGITOS — dez mil combinações.
+ *
+ *   3. Com (1) e (2), um programa simples percorre as dez mil em minutos.
+ *
+ * O que mudou:
+ *
+ *   - o endereço vem de `req.ip`, que o Express calcula respeitando o
+ *     `trust proxy` e NÃO aceita do cliente;
+ *   - cada falha acrescenta ATRASO na resposta, o que encarece o chute sem
+ *     trancar ninguém que só errou o código;
+ *   - um DISJUNTOR GLOBAL fecha o login para todos quando o total de falhas
+ *     dispara, porque ataque distribuído não se vê olhando um endereço de cada
+ *     vez — só olhando o conjunto.
+ */
+
+/**
+ * De onde veio o pedido.
+ *
+ * `req.ip` e não o cabeçalho cru: o Express já resolve a cadeia de proxies de
+ * acordo com o `trust proxy` configurado em src/app.js, e descarta o que o
+ * cliente inventou. Ler o cabeçalho à mão é devolver ao atacante a chave do
+ * próprio limite.
+ */
+function ipDe(req) {
+  return req.ip || req.socket?.remoteAddress || "local";
+}
+
+/**
+ * O DISJUNTOR GLOBAL.
+ *
+ * Um ataque sério não vem de um endereço só — vem de centenas, com uma
+ * tentativa cada. Olhando endereço por endereço, nenhum passa do limite e tudo
+ * parece normal; olhando o conjunto, o padrão é óbvio.
+ *
+ * O teto é alto de propósito: numa casa com quinze pessoas, cinquenta erros em
+ * cinco minutos não acontece por acaso. E o efeito colateral — todo mundo
+ * esperando — é aceitável, porque é exatamente o que se quer quando alguém está
+ * chutando códigos.
+ */
+const FALHAS_ATE_O_DISJUNTOR = 50;
+const disjuntor = { falhas: 0, reiniciaEm: 0, abertoAte: 0 };
+
+/** Atraso que cada falha acrescenta, com teto. Encarece o chute sem trancar. */
+const ATRASO_POR_FALHA_MS = 400;
+const ATRASO_MAXIMO_MS = 4000;
+
+function janelaMs() {
+  return config.loginJanelaMinutos * 60 * 1000;
+}
+
+function bloqueado(req) {
+  const agoraMs = Date.now();
+
+  if (disjuntor.abertoAte > agoraMs) return true;
+
+  const registro = tentativas.get(ipDe(req));
+  if (!registro) return false;
+  if (agoraMs > registro.reiniciaEm) {
+    tentativas.delete(ipDe(req));
+    return false;
+  }
+  return registro.falhas >= config.loginMaxTentativas;
+}
+
+/**
+ * Quanto esperar antes de responder a este pedido.
+ *
+ * O atraso é devolvido para quem chama aplicar, em vez de aplicado aqui, para
+ * esta função continuar pura — e para o teste conseguir medir a política sem
+ * esperar quatro segundos de verdade.
+ */
+function atrasoDeFalha(req) {
+  const registro = tentativas.get(ipDe(req));
+  const falhas = registro && Date.now() <= registro.reiniciaEm ? registro.falhas : 0;
+  return Math.min(falhas * ATRASO_POR_FALHA_MS, ATRASO_MAXIMO_MS);
+}
+
+function registrarFalha(req) {
+  const ip = ipDe(req);
+  const agoraMs = Date.now();
+  const registro = tentativas.get(ip);
+
+  if (!registro || agoraMs > registro.reiniciaEm) {
+    tentativas.set(ip, { falhas: 1, reiniciaEm: agoraMs + janelaMs() });
+  } else {
+    registro.falhas += 1;
+  }
+
+  /* ---- e a mesma falha conta para o conjunto ---- */
+  if (agoraMs > disjuntor.reiniciaEm) {
+    disjuntor.falhas = 1;
+    disjuntor.reiniciaEm = agoraMs + janelaMs();
+  } else {
+    disjuntor.falhas += 1;
+  }
+  if (disjuntor.falhas >= FALHAS_ATE_O_DISJUNTOR) {
+    disjuntor.abertoAte = agoraMs + janelaMs();
+  }
+
+  /**
+   * A MEMÓRIA NÃO PODE CRESCER SEM FIM.
+   *
+   * Um atacante que troca de endereço a cada tentativa criaria uma entrada por
+   * tentativa. Sem esta limpeza, a defesa contra força bruta viraria o caminho
+   * para derrubar o servidor por falta de memória — trocar um ataque por outro.
+   */
+  if (tentativas.size > 5000) {
+    for (const [chave, valor] of tentativas) {
+      if (agoraMs > valor.reiniciaEm) tentativas.delete(chave);
+    }
+    /** Ainda grande depois da limpeza: é ataque, e aí o disjuntor é quem responde. */
+    if (tentativas.size > 5000) tentativas.clear();
+  }
+}
+
+function limparFalhas(req) {
+  tentativas.delete(ipDe(req));
+}
+
+function minutosParaLiberar(req) {
+  const agoraMs = Date.now();
+  if (disjuntor.abertoAte > agoraMs) {
+    return Math.max(1, Math.ceil((disjuntor.abertoAte - agoraMs) / 60000));
+  }
+  const registro = tentativas.get(ipDe(req));
+  if (!registro) return 0;
+  return Math.max(1, Math.ceil((registro.reiniciaEm - agoraMs) / 60000));
+}
+
+/** Só para os testes: devolve tudo ao estado inicial. */
+function zerarLimites() {
+  tentativas.clear();
+  disjuntor.falhas = 0;
+  disjuntor.reiniciaEm = 0;
+  disjuntor.abertoAte = 0;
+}
+
+/* ---------------------- Autenticação ---------------------- */
+
+/**
+ * Confere o código digitado contra o admin e contra cada funcionário ativo.
+ * Percorre a lista inteira mesmo depois de achar, para não vazar informação
+ * pelo tempo de resposta.
+ */
+async function autenticar(pin) {
+  const dados = usar();
+  const [cfg, funcionarios, perfis] = await Promise.all([
+    dados.config.ler(),
+    dados.funcionarios.listar(),
+    dados.perfis.listar(),
+  ]);
+
+  const perfilPor = (id) => perfis.find((p) => p.id === id) || null;
+  let encontrado = null;
+
+  if (senha.conferir(pin, cfg.adminPinHash)) {
+    // O administrador da instalação não depende de perfil cadastrado: se
+    // dependesse, um perfil mal editado trancaria todo mundo fora do sistema.
+    encontrado = {
+      id: "admin",
+      nome: "Administrador",
+      cargo: "admin",
+      perfilId: "PERFILADMIN",
+      perfilNome: "Administrador",
+      permissoes: permissoesCatalogo.TODAS,
+      precisaTrocarPin: config.exigirTrocaDePinPadrao && cfg.adminPinPadrao === true,
+    };
+  }
+
+  for (const emp of funcionarios) {
+    if (emp.ativo === false || !emp.pinHash) continue;
+    if (senha.conferir(pin, emp.pinHash) && !encontrado) {
+      const perfil = perfilPor(emp.perfilId);
+      encontrado = {
+        id: emp.id,
+        nome: emp.nome,
+        cargo: emp.cargo === "admin" ? "admin" : "funcionario",
+        perfilId: emp.perfilId || null,
+        perfilNome: perfil ? perfil.nome : "sem perfil",
+        /**
+         * O perfil protegido é "acesso total" e vale o catálogo de HOJE, não o
+         * do dia em que foi gravado. Sem isto, cada módulo novo (Spec.go,
+         * Fin.go) chegava sem permissão para quem usa o perfil Administrador —
+         * e a tela de Perfis nem deixa marcar, porque o perfil é protegido.
+         */
+        permissoes: perfil ? (perfil.protegido ? permissoesCatalogo.TODAS : perfil.permissoes) : [],
+        /** O acesso aos módulos é da pessoa, não do perfil. Ver nucleo/acesso.js. */
+        modulos: emp.modulos === undefined ? null : emp.modulos,
+        telaInicial: emp.telaInicial || "",
+        precisaTrocarPin: false,
+      };
+
+      /**
+       * O SISTEMA APRENDE O TAMANHO DO CÓDIGO NO LOGIN.
+       *
+       * O que fica guardado é o resumo criptográfico, e resumo não diz quantos
+       * dígitos tinha a origem. Então, para avisar quem ainda usa código curto,
+       * não há como olhar a base: é preciso ver o código, e o único momento em
+       * que o sistema o vê é agora, quando alguém acerta o dele.
+       *
+       * Assim a informação se completa sozinha conforme a equipe trabalha, sem
+       * pedir nada a ninguém e sem guardar o código em lugar nenhum — só o
+       * número de dígitos, que é o que o aviso precisa.
+       */
+      if (Number(emp.pinDigitos || 0) !== pin.length) {
+        dados.funcionarios
+          .atualizar(emp.id, { pinDigitos: pin.length })
+          .catch(() => {
+            /* Não é crítico: o aviso espera o próximo login. Login não falha por isso. */
+          });
+      }
+    }
+  }
+
+  return encontrado;
+}
+
+/* ---------------------- Middlewares ---------------------- */
+
+function tokenDe(req) {
+  const header = req.headers.authorization || "";
+  if (header.startsWith("Bearer ")) return header.slice(7).trim();
+  return null;
+}
+
+/**
+ * Põe `req.usuario` se houver sessão válida, e segue adiante de qualquer jeito.
+ *
+ * Existe porque o PORTÃO DOS MÓDULOS precisa saber quem é a pessoa sem poder
+ * exigir que ela exista: ele é montado antes dos roteadores, e algumas rotas
+ * de módulo não são de pessoa nenhuma — o posto de saída se identifica por
+ * chave de aparelho, não por sessão. Um portão que exigisse login cortaria o
+ * posto com 401 sem olhar a chave dele.
+ *
+ * Devolve `true` se achou alguém. Não responde nada ao navegador: quem decide
+ * o que fazer sem sessão é quem chamou.
+ */
+async function lerSessao(req) {
+  if (req.usuario) return true;
+
+  const token = tokenDe(req);
+  const sessao = token ? await usar().sessoes.ler(token) : null;
+  if (!sessao) return false;
+
+  req.usuario = {
+    id: sessao.userId,
+    nome: sessao.nome,
+    cargo: sessao.cargo,
+    perfilId: sessao.perfilId,
+    perfilNome: sessao.perfilNome,
+    permissoes: sessao.permissoes || [],
+    /**
+     * Os módulos e a tela inicial viajam na sessão pelo mesmo motivo das
+     * permissões: para não consultar o cadastro a cada clique. Mudar isso de
+     * alguém derruba as sessões dela, então o dado não envelhece. Ver
+     * `encerrarSessoesDoUsuario` e src/routes/funcionarios.js.
+     */
+    modulos: sessao.modulos === undefined ? null : sessao.modulos,
+    telaInicial: sessao.telaInicial || "",
+  };
+  req.token = token;
+  return true;
+}
+
+async function exigirLogin(req, res, next) {
+  try {
+    if (!(await lerSessao(req))) {
+      return res.status(401).json({ error: "Sessão expirada. Entre novamente." });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * O PORTÃO DE UM MÓDULO.
+ *
+ * Montado pela plataforma antes do roteador de cada módulo (ver
+ * `montarRotas`), então ele vale para toda rota daquele módulo sem que o
+ * módulo precise fazer nada.
+ *
+ * SEM SESSÃO, PASSA RETO — de propósito. O posto de saída se identifica por
+ * chave de aparelho e não tem usuário; barrar aqui o cortaria com a mensagem
+ * errada, mandando procurar permissão quando o problema seria outro. Quem
+ * exige login é o roteador logo adiante, com a regra dele.
+ */
+function portaoDeModulo(moduloId) {
+  return async (req, res, next) => {
+    try {
+      if (!(await lerSessao(req))) return next();
+
+      const instalados = require("./nucleo/modulos").listar().ativos;
+      if (acesso.podeEntrar(req.usuario, moduloId, instalados)) return next();
+
+      const modulo = instalados.find((m) => m.id === moduloId);
+      return res.status(403).json({
+        error: `Seu acesso não inclui o módulo ${modulo ? modulo.nome : moduloId}.`,
+        moduloNecessario: moduloId,
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+/**
+ * Trava por PERMISSÃO, no servidor. Esconder o botão na tela é conveniência;
+ * quem souber o endereço da API chamaria direto — a decisão real é aqui.
+ */
+function exigir(chave) {
+  return (req, res, next) => {
+    const permissoes = (req.usuario && req.usuario.permissoes) || [];
+    if (!permissoes.includes(chave)) {
+      return res.status(403).json({
+        error: `Seu perfil não permite: ${permissoesCatalogo.nomeDaPermissao(chave)}.`,
+        permissaoNecessaria: chave,
+      });
+    }
+    next();
+  };
+}
+
+/** Mantido para as rotas mais sensíveis: perfis, funcionários, configuração. */
+function exigirAdmin(req, res, next) {
+  const permissoes = (req.usuario && req.usuario.permissoes) || [];
+  if (!permissoes.includes("config.gerenciar") && req.usuario.cargo !== "admin") {
+    return res.status(403).json({ error: "Ação restrita ao administrador." });
+  }
+  next();
+}
+
+/**
+ * O MESTRE é a pessoa que instalou e administra a casa: o administrador de
+ * fábrica (id "admin"), o único que vê o registro de acessos. Outro
+ * administrador, mesmo com config.gerenciar, não vê — o registro guarda quem
+ * fez o quê, e quem é fiscalizado não deve poder apagar a fiscalização.
+ */
+function ehMestre(usuario) {
+  return Boolean(usuario && usuario.id === "admin");
+}
+
+/**
+ * Confere uma senha de ADMINISTRADOR para uma ação sensível (ex.: desconsiderar
+ * uma nota). Aceita o administrador da instalação ou qualquer pessoa com
+ * config.gerenciar. Devolve quem autorizou, ou null.
+ */
+async function confirmarAdmin(pin) {
+  const quem = await autenticar(pin);
+  if (!quem) return null;
+  const pode = quem.id === "admin" || quem.cargo === "admin" || (quem.permissoes || []).includes("config.gerenciar");
+  return pode ? { id: quem.id, nome: quem.nome } : null;
+}
+
+module.exports = {
+  confirmarAdmin,
+  ehMestre,
+  ipDe,
+  criarSessao,
+  lerSessao,
+  portaoDeModulo,
+  encerrarSessao,
+  encerrarSessoesDoUsuario,
+  autenticar,
+  exigirLogin,
+  exigirAdmin,
+  exigir,
+  bloqueado,
+  registrarFalha,
+  atrasoDeFalha,
+  zerarLimites,
+  limparFalhas,
+  minutosParaLiberar,
+};

@@ -1,0 +1,257 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  ATUALIZAÇÃO AUTOMÁTICA — a parte que decide
+ * ============================================================
+ *
+ * Lê o manifesto publicado, confere se ele é confiável, e diz se há versão
+ * nova. Não baixa nada e não instala nada: isso é do `instalador.js`, e a
+ * separação é proposital — esta metade precisa ser testável sem Windows,
+ * sem rede e sem msiexec.
+ *
+ * ------------------------------------------------------------
+ *  O QUE ESTÁ EM JOGO AQUI
+ * ------------------------------------------------------------
+ *
+ * Quem controla o manifesto controla a máquina. É um arquivo na internet que
+ * diz a um serviço rodando como LocalSystem qual programa baixar e executar
+ * com privilégio de administrador. Se alguém trocar esse arquivo, ou se o
+ * endereço cair na mão errada, o estrago não é "o sistema não atualiza": é
+ * código arbitrário rodando como SYSTEM no servidor da casa.
+ *
+ * Três travas, e nenhuma delas é opcional:
+ *
+ *   1. SÓ HTTPS, SÓ HOST CONHECIDO. Um manifesto em http pode ser trocado por
+ *      qualquer um na mesma rede — inclusive na rede da cozinha. E um host
+ *      fora da lista significa que alguém mexeu na configuração.
+ *   2. SHA-256 OBRIGATÓRIO NO MANIFESTO. Sem ele não há o que conferir depois
+ *      do download, então um manifesto sem hash é descartado inteiro — não
+ *      "aceito com aviso". Hash opcional é hash que ninguém confere.
+ *   3. SÓ PARA FRENTE. Ver `src/nucleo/versao.js`. Retroceder versão é
+ *      trabalho manual, de quem está na máquina.
+ *
+ * Isso NÃO é assinatura de código. O hash garante que o arquivo baixado é o
+ * mesmo que o manifesto descreve; garantir que o manifesto é nosso depende de
+ * o endereço ser nosso e estar em https. Assinar o MSI com certificado é o
+ * passo seguinte, e é dinheiro, não código.
+ */
+
+const config = require("../config");
+const versao = require("./versao");
+
+/** Hosts de onde se aceita um manifesto ou um instalador. */
+const HOSTS_PADRAO = [
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "raw.githubusercontent.com",
+];
+
+/** Quanto tempo a resposta vale antes de perguntar de novo. */
+const VALIDADE_MS = 6 * 60 * 60 * 1000;
+
+/** Rede de cozinha cai; não vale travar a tela esperando. */
+const ESPERA_MS = 8000;
+
+/** O manifesto é pequeno. Qualquer coisa maior que isso não é um manifesto. */
+const MANIFESTO_MAXIMO_BYTES = 64 * 1024;
+
+let cache = null; // { em, resposta }
+
+function hostsPermitidos() {
+  const extra = String(process.env.ATUALIZACAO_HOSTS || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  return [...HOSTS_PADRAO, ...extra];
+}
+
+/**
+ * O endereço é de um lugar em que confiamos?
+ *
+ * Compara o host INTEIRO, nunca por "termina com": `github.com.invasor.net`
+ * termina com nada suspeito aos olhos de um `endsWith("github.com")` mal
+ * escrito, e é um domínio de outra pessoa. Subdomínio legítimo entra pela
+ * lista, um por um.
+ */
+function enderecoConfiavel(url) {
+  let u;
+  try {
+    u = new URL(String(url));
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:") return false;
+  return hostsPermitidos().includes(u.hostname.toLowerCase());
+}
+
+/**
+ * Confere o manifesto e devolve `{ ok, erro, manifesto }`.
+ *
+ * Nunca lança, e nunca devolve um manifesto pela metade: ou ele passa inteiro,
+ * ou é descartado. Aceitar um manifesto incompleto "para não perder a
+ * atualização" é exatamente como se acaba instalando um arquivo que ninguém
+ * conferiu.
+ */
+function conferir(bruto) {
+  if (!bruto || typeof bruto !== "object") return { ok: false, erro: "manifesto vazio" };
+
+  const m = {
+    versao: String(bruto.versao || "").trim(),
+    url: String(bruto.url || "").trim(),
+    sha256: String(bruto.sha256 || "").trim().toLowerCase(),
+    notas: String(bruto.notas || "").slice(0, 4000),
+    data: String(bruto.data || "").slice(0, 40),
+    tamanho: Number(bruto.tamanho) || 0,
+  };
+
+  if (!versao.ehVersao(m.versao)) return { ok: false, erro: `versão inválida: "${m.versao}"` };
+  if (!/^[0-9a-f]{64}$/.test(m.sha256)) {
+    return { ok: false, erro: "sem SHA-256 de 64 dígitos — sem ele não há o que conferir no download" };
+  }
+  if (!enderecoConfiavel(m.url)) {
+    return { ok: false, erro: `endereço do instalador não é https de um host conhecido: ${m.url}` };
+  }
+  if (!/\.msi(\?|$)/i.test(m.url)) {
+    return { ok: false, erro: "o endereço não aponta para um .msi" };
+  }
+
+  /**
+   * O PACOTE LEVE É OPCIONAL, e um pacote leve malformado não derruba o
+   * manifesto: a casa simplesmente cai no .msi, que continua conferido acima.
+   * Cada endereço passa pela mesma régua do .msi (https, host conhecido), e
+   * os hashes precisam ter 64 dígitos — é o SHA-256 do índice que garante,
+   * em src/nucleo/leve.js, que nenhum arquivo trocado no caminho é instalado.
+   */
+  const lv = bruto.leve;
+  const hex = (x) => /^[0-9a-f]{64}$/.test(String(x || "").toLowerCase());
+  m.leve =
+    lv && typeof lv === "object" && enderecoConfiavel(String(lv.indice || "")) && enderecoConfiavel(String(lv.objetos || "")) &&
+    hex(lv.sha256) && hex(lv.base) && hex(lv.lock)
+      ? {
+          indice: String(lv.indice),
+          objetos: String(lv.objetos),
+          sha256: String(lv.sha256).toLowerCase(),
+          base: String(lv.base).toLowerCase(),
+          lock: String(lv.lock).toLowerCase(),
+        }
+      : null;
+
+  return { ok: true, manifesto: m };
+}
+
+/**
+ * Pergunta ao servidor de atualização. `buscar` entra por fora para o teste
+ * poder responder sem rede.
+ */
+async function lerManifesto(buscar = globalThis.fetch) {
+  const endereco = config.atualizacaoUrl;
+  if (!endereco) return { ok: false, erro: "atualização automática desligada" };
+  if (!enderecoConfiavel(endereco)) {
+    return { ok: false, erro: `endereço do manifesto não é https de um host conhecido: ${endereco}` };
+  }
+  if (typeof buscar !== "function") return { ok: false, erro: "este Node não tem fetch" };
+
+  const corta = AbortSignal.timeout ? AbortSignal.timeout(ESPERA_MS) : undefined;
+
+  let texto;
+  try {
+    const r = await buscar(endereco, {
+      signal: corta,
+      headers: { accept: "application/json", "user-agent": "ConectFOOD-atualizador" },
+      redirect: "follow",
+    });
+    if (!r.ok) return { ok: false, erro: `o servidor de atualização respondeu ${r.status}` };
+    texto = await r.text();
+  } catch (err) {
+    return { ok: false, erro: `não consegui falar com o servidor de atualização: ${err.message}` };
+  }
+
+  /**
+   * Um manifesto gigante é sinal de que o endereço não é o manifesto — é uma
+   * página de erro, um redirecionamento para login, uma listagem. Cortar aqui
+   * evita um JSON.parse em megabytes de HTML.
+   */
+  if (texto.length > MANIFESTO_MAXIMO_BYTES) {
+    return { ok: false, erro: "a resposta não parece um manifesto (grande demais)" };
+  }
+
+  let bruto;
+  try {
+    bruto = JSON.parse(texto);
+  } catch {
+    return { ok: false, erro: "o manifesto não é um JSON válido" };
+  }
+
+  return conferir(bruto);
+}
+
+/** A versão que está rodando nesta máquina. */
+function versaoInstalada() {
+  return require("../../package.json").version;
+}
+
+/**
+ * A pergunta que a tela faz: tem atualização?
+ *
+ * Devolve sempre um objeto desenhável, inclusive quando deu errado. Uma falha
+ * aqui é informação ("não consegui checar"), nunca um erro que derruba a tela
+ * inicial — é por ela que se entra no sistema.
+ */
+async function checar({ forcar = false, buscar } = {}) {
+  const agora = Date.now();
+  if (!forcar && cache && agora - cache.em < VALIDADE_MS) return cache.resposta;
+
+  const instalada = versaoInstalada();
+  const r = await lerManifesto(buscar);
+
+  const resposta = r.ok
+    ? {
+        instalada,
+        disponivel: versao.maisNova(r.manifesto.versao, instalada),
+        versao: r.manifesto.versao,
+        notas: r.manifesto.notas,
+        data: r.manifesto.data,
+        tamanho: r.manifesto.tamanho,
+        checadoEm: new Date(agora).toISOString(),
+      }
+    : {
+        instalada,
+        disponivel: false,
+        erro: r.erro,
+        checadoEm: new Date(agora).toISOString(),
+      };
+
+  cache = { em: agora, resposta, manifesto: r.ok ? r.manifesto : null };
+  return resposta;
+}
+
+/**
+ * O manifesto conferido da última checagem — é o que o instalador usa.
+ *
+ * NÃO ACEITA MANIFESTO VINDO DO NAVEGADOR, e é por isso que ele mora aqui. Se
+ * a rota de instalar recebesse url e hash do pedido, qualquer pessoa com
+ * sessão de administrador poderia mandar o servidor baixar e executar o que
+ * quisesse como SYSTEM. O navegador só pode dizer "instala a que você achou".
+ */
+function manifestoAtual() {
+  return (cache && cache.manifesto) || null;
+}
+
+/** Só para os testes. */
+function zerar() {
+  cache = null;
+}
+
+module.exports = {
+  checar,
+  conferir,
+  lerManifesto,
+  manifestoAtual,
+  enderecoConfiavel,
+  versaoInstalada,
+  zerar,
+  HOSTS_PADRAO,
+  VALIDADE_MS,
+};

@@ -1,0 +1,259 @@
+/**
+ * ============================================================
+ *  O LEITOR DE MÃO — regras de leitura, em um lugar só
+ * ============================================================
+ *
+ * Um leitor USB ou Bluetooth não é aparelho especial para o navegador: ele se
+ * comporta como TECLADO. Ao ler, "digita" o código e geralmente termina com
+ * Enter. Por isso funciona sem driver, sem app e sem integração nenhuma.
+ *
+ * Isto aqui nasceu dentro do posto de saída e vive aqui agora porque a
+ * contagem passou a precisar da mesma coisa. Copiar o código para a contagem
+ * teria sido mais rápido e seria o pior resultado possível: as regras abaixo
+ * foram aprendidas na cozinha, uma a uma, cada uma consertando uma falha que
+ * ninguém conseguia diagnosticar — e duas cópias divergem sempre, com a
+ * segunda recebendo os consertos que a primeira não recebe.
+ *
+ * ------------------------------------------------------------
+ *  A REGRA QUE CUSTOU MAIS CARO: O FORMATO DECIDE, NÃO A VELOCIDADE
+ * ------------------------------------------------------------
+ *
+ * As duas primeiras versões separavam leitor de dedo humano pelo RITMO: teclas
+ * em menos de 50 ms (depois 120) eram do leitor, mais lentas eram gente. E
+ * toda tecla "lenta" REINICIAVA o acúmulo.
+ *
+ * Isso quebrou na cozinha com um leitor que manda devagar. A cada caractere o
+ * acúmulo se apagava e recomeçava, e no fim sobrava uma letra só — nunca um
+ * código. O leitor piscava verde, o Bloco de Notas escrevia certo, e a tela
+ * não fazia nada. Não havia como a pessoa descobrir isso sozinha.
+ *
+ * Hoje o que decide é a CARA do que está acumulado: dez caracteres hexa com o
+ * nosso prefixo é uma etiqueta, venha em cinco milissegundos ou em três
+ * segundos. O tempo sobrou para uma coisa só — separar uma leitura da
+ * seguinte.
+ *
+ * O efeito colateral é bom: quem digita à mão o código impresso na etiqueta
+ * também é atendido, e a etiqueta leva o código em texto justamente para isso.
+ */
+
+/** O que a etiqueta carrega: prefixo opcional + 10 hexa. Ver src/qr.js. */
+export const CODIGO_DE_ETIQUETA = /^((TAGGO1|RITO1)[^0-9A-Za-z]?)?[0-9A-Fa-f]{10}$/i;
+
+/**
+ * O mesmo, para achar no fim de um acúmulo maior. Qualquer caractere pode separar
+ * o prefixo do id: leitor de outro aparelho já devolveu `TAGGO1Ç…` no lugar de `TAGGO1:…`.
+ */
+const COM_PREFIXO = /(TAGGO1|RITO1)[^0-9A-Za-z]?[0-9A-Fa-f]{10}$/i;
+
+/**
+ * Depois de um segundo parado, o que estava acumulado era outra coisa.
+ *
+ * É o único uso de tempo que sobrou, e ele não separa "leitor" de "gente" —
+ * separa uma leitura da seguinte. Um segundo é mais que qualquer intervalo
+ * dentro de uma mesma leitura e menos que o tempo de pegar o próximo volume.
+ */
+export const PAUSA_ENTRE_LEITURAS = 1000;
+
+/** Teto do acúmulo: sem isso, teclas soltas ao longo do dia cresceriam sem fim. */
+const MAX_BUFFER = 64;
+
+/**
+ * O que está acumulado é uma etiqueta nossa?
+ *
+ * `exigirPrefixo` mantém a única distinção que sobrou, e ela é importante:
+ *
+ *   NO MEIO DA DIGITAÇÃO (disparo automático, sem Enter) o prefixo é
+ *   OBRIGATÓRIO. Sem ele, qualquer sequência de dez dígitos dispararia — e um
+ *   código de barras de fornecedor passa por esse ponto no caminho: o EAN
+ *   7891000315507, ao chegar dígito a dígito, forma "7891000315" no décimo
+ *   caractere e seria lido como etiqueta antes de terminar.
+ *
+ *   NO ENTER o prefixo é dispensável, porque aí a pessoa terminou de digitar e
+ *   disse que acabou. É o caso de quem digita à mão o código impresso na
+ *   etiqueta, que existe exatamente para quando a câmera não abre.
+ *
+ * Os QR do sistema sempre levam o prefixo, então toda leitura de verdade
+ * dispara sozinha, sem depender de o leitor mandar Enter.
+ */
+export function acharCodigo(acumulado, exigirPrefixo) {
+  const inteiro = String(acumulado || "").trim();
+
+  const comPrefixo = inteiro.match(COM_PREFIXO);
+  if (comPrefixo) return comPrefixo[0];
+
+  if (exigirPrefixo) return null;
+  return CODIGO_DE_ETIQUETA.test(inteiro) ? inteiro : null;
+}
+
+/** O alvo do evento é um lugar onde a pessoa está escrevendo? */
+function ehCampoDeTexto(alvo) {
+  if (!alvo || !alvo.tagName) return false;
+  const tag = alvo.tagName.toUpperCase();
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const tipo = (alvo.type || "text").toLowerCase();
+    return !["checkbox", "radio", "button", "submit", "range", "file"].includes(tipo);
+  }
+  return alvo.isContentEditable === true;
+}
+
+/**
+ * Liga a escuta e devolve `{ desligar, limpar }`.
+ *
+ * Opções:
+ *
+ *   aoLer(codigo, { porEnter })   — a leitura fechou. O único obrigatório.
+ *   aoTexto(cru)                  — Enter com algo que não tem cara de etiqueta.
+ *                                   O posto manda para o servidor recusar e
+ *                                   explicar; a contagem usa para o código
+ *                                   digitado à mão.
+ *   aoDigito(tecla, acumulado)    — cada caractere. O posto usa para a
+ *                                   matrícula, que divide o teclado com o
+ *                                   leitor.
+ *   aoApagar()                    — Backspace.
+ *   aoAnotar(tecla, gap, nota)    — o diário do diagnóstico (F9 no posto).
+ *   ativo()                       — false faz a escuta ignorar tudo. É assim
+ *                                   que a contagem para de ouvir quando a
+ *                                   pessoa muda de aba sem desmontar a tela.
+ *   ignorarCampos                 — true (padrão) deixa o que a pessoa digita
+ *                                   num campo em paz. Ver abaixo.
+ *   campoDoLeitor                 — id do campo que, mesmo sendo campo,
+ *                                   continua alimentando o leitor.
+ *
+ * ------------------------------------------------------------
+ *  POR QUE `ignorarCampos` EXISTE, E POR QUE O POSTO NÃO USA
+ * ------------------------------------------------------------
+ *
+ * O posto é uma tela só, sem formulário: lá a escuta é global de propósito,
+ * porque num tablet basta alguém encostar na tela para o foco se perder, e a
+ * partir dali o leitor digitaria no vazio sem ninguém entender por quê.
+ *
+ * A contagem é o oposto: ela é feita de dezenas de campos de quantidade. Uma
+ * escuta global ali aceitaria os dígitos que a pessoa está digitando em
+ * "12,5 kg" como se fossem leitura — e pior, consumiria teclas que deveriam
+ * chegar ao campo. Por isso, na contagem, campo em foco manda; e o campo do
+ * leitor é a exceção declarada.
+ */
+export function ligar(opcoes = {}) {
+  const {
+    aoLer,
+    aoTexto = null,
+    aoDigito = null,
+    aoApagar = null,
+    aoAnotar = null,
+    ativo = () => true,
+    ignorarCampos = true,
+    campoDoLeitor = null,
+    alvo = document,
+  } = opcoes;
+
+  if (typeof aoLer !== "function") throw new Error("o leitor precisa de aoLer");
+
+  let acumulado = "";
+  let ultimaTecla = 0;
+
+  const anotar = (tecla, gap, nota) => {
+    if (aoAnotar) aoAnotar(tecla, gap, nota);
+  };
+
+  function aoTeclado(e) {
+    if (!ativo()) return;
+
+    /**
+     * Com Ctrl ou Alt pressionado não é leitura: é atalho do navegador
+     * (Ctrl+C, Ctrl+R). Consumir isso quebraria o computador do escritório.
+     */
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+    if (ignorarCampos && ehCampoDeTexto(e.target)) {
+      const ehOLeitor = campoDoLeitor && e.target.id === campoDoLeitor;
+      if (!ehOLeitor) return;
+    }
+
+    const agora = Date.now();
+    const gap = agora - ultimaTecla;
+    ultimaTecla = agora;
+
+    /** Pausa longa: o que estava acumulado era outra leitura. */
+    if (gap > PAUSA_ENTRE_LEITURAS && acumulado !== "") {
+      anotar("(pausa)", gap, `descartou "${acumulado}"`);
+      acumulado = "";
+    }
+
+    if (e.key === "Backspace") {
+      acumulado = "";
+      anotar("Backspace", gap, "apagou");
+      if (aoApagar) aoApagar();
+      return;
+    }
+
+    if (e.key === "Enter") {
+      const achado = acharCodigo(acumulado, false);
+      const cru = acumulado.trim();
+      acumulado = "";
+
+      if (achado) {
+        anotar("Enter", gap, `DISPAROU: ${achado}`);
+        e.preventDefault();
+        aoLer(achado, { porEnter: true });
+        return;
+      }
+
+      /**
+       * Sem formato de etiqueta, mas com conteúdo. O chamador decide: o posto
+       * manda para o servidor recusar com uma explicação de verdade, o que é
+       * muito melhor que um "código inválido" local — a pessoa fica sabendo se
+       * a etiqueta é de outra casa, se já teve baixa, ou se o leitor está
+       * configurado errado.
+       */
+      if (cru.length >= 6 && aoTexto) {
+        anotar("Enter", gap, `disparou (formato estranho): ${cru}`);
+        e.preventDefault();
+        aoTexto(cru);
+        return;
+      }
+
+      anotar("Enter", gap, cru ? `curto demais: "${cru}"` : "nada acumulado");
+      return;
+    }
+
+    if (e.key.length !== 1) {
+      anotar(e.key, gap, "ignorada (tecla especial)");
+      return;
+    }
+
+    acumulado = (acumulado + e.key).slice(-MAX_BUFFER);
+
+    /**
+     * DISPARA ASSIM QUE O CÓDIGO FECHA, sem esperar o Enter.
+     *
+     * Nem todo leitor sai de fábrica mandando Enter no fim, e é um ajuste que
+     * se perde quando alguém reseta o aparelho. Como o formato é
+     * inconfundível, dá para reconhecer o código no instante em que ele fica
+     * completo.
+     */
+    const achado = acharCodigo(acumulado, true);
+    if (achado) {
+      anotar(e.key, gap, `DISPAROU: ${achado}`);
+      acumulado = "";
+      aoLer(achado, { porEnter: false });
+      return;
+    }
+
+    if (aoDigito) aoDigito(e.key, acumulado);
+    else anotar(e.key, gap, `acumulado: ${acumulado}`);
+  }
+
+  alvo.addEventListener("keydown", aoTeclado);
+
+  return {
+    desligar() {
+      alvo.removeEventListener("keydown", aoTeclado);
+    },
+    limpar() {
+      acumulado = "";
+    },
+    /** Só para diagnóstico e teste. */
+    acumulado: () => acumulado,
+  };
+}

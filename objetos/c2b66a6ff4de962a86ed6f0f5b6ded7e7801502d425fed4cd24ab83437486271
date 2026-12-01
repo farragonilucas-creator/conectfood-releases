@@ -1,0 +1,164 @@
+"use strict";
+
+/**
+ * ZIP mínimo, escrito à mão.
+ *
+ * Existe porque um .xlsx é um ZIP com XML dentro, e a alternativa seria trazer
+ * uma biblioteca de planilha para o projeto — o mesmo raciocínio de src/pdf.js.
+ * Uma dependência dessas custa alguns megabytes, dezenas de pacotes de terceiros
+ * e mais tempo de partida na Cloud Function, tudo isso para montar um arquivo
+ * cuja estrutura cabe em duzentas linhas.
+ *
+ * O formato é de 1989 e não mudou: para cada arquivo, um cabeçalho local seguido
+ * dos bytes; no fim, um índice repetindo os cabeçalhos com a posição de cada um;
+ * e por último um registro dizendo onde o índice começa. Quem lê o ZIP vai
+ * direto ao fim, encontra o índice e daí salta para cada arquivo — por isso as
+ * posições precisam estar certas até o byte.
+ *
+ * Só o essencial está aqui: sem senha, sem ZIP64 (limite de 4 GB, e uma planilha
+ * de cozinha não chega perto) e sem pasta vazia.
+ */
+
+const zlib = require("zlib");
+
+/* ------------------------------ CRC32 ------------------------------ */
+
+/**
+ * O ZIP exige CRC32 de cada arquivo, e o Excel recusa o arquivo inteiro se um
+ * deles estiver errado — sem dizer qual, com a mensagem genérica de "conteúdo
+ * ilegível". A tabela é pré-calculada porque o cálculo byte a byte sem ela é
+ * ordens de grandeza mais lento, e a planilha inteira passa por aqui.
+ */
+const TABELA_CRC = (() => {
+  const tabela = new Int32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    tabela[i] = c;
+  }
+  return tabela;
+})();
+
+function crc32(buffer) {
+  let c = -1;
+  for (let i = 0; i < buffer.length; i += 1) {
+    c = TABELA_CRC[(c ^ buffer[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ -1) >>> 0;
+}
+
+/* ------------------------------ Data no formato DOS ------------------------------ */
+
+/**
+ * O ZIP guarda data e hora no formato do MS-DOS: 16 bits para cada, com o ano
+ * contado a partir de 1980 e o segundo dividido por dois. Não é enfeite — sem
+ * uma data plausível, alguns descompactadores marcam o arquivo como suspeito.
+ */
+function dataDOS(data = new Date()) {
+  const ano = Math.max(1980, data.getFullYear());
+  const hora = ((data.getHours() & 31) << 11) | ((data.getMinutes() & 63) << 5) | ((data.getSeconds() / 2) & 31);
+  const dia = (((ano - 1980) & 127) << 9) | (((data.getMonth() + 1) & 15) << 5) | (data.getDate() & 31);
+  return { hora, dia };
+}
+
+/* ------------------------------ Montagem ------------------------------ */
+
+const ASSINATURA_LOCAL = 0x04034b50;
+const ASSINATURA_INDICE = 0x02014b50;
+const ASSINATURA_FIM = 0x06054b50;
+
+/**
+ * Deflate cru (sem o envelope zlib), que é o que o ZIP espera no método 8.
+ *
+ * O nível 6 vale até para os arquivos grandes: medido, comprimir 80 MB de
+ * executável leva cerca de dois segundos e rende 30 MB, contra 32 MB no nível 3.
+ * Não compensa complicar para economizar oitocentos milissegundos.
+ *
+ * `nivel` existe para quem chama poder decidir em outro contexto, mas ninguém
+ * precisa passar.
+ */
+function comprimir(bruto, nivel = 6) {
+  const comprimido = zlib.deflateRawSync(bruto, { level: nivel });
+  // Se comprimir não ajudou, guarda como está: método 0 é mais rápido de abrir
+  if (comprimido.length >= bruto.length) return { metodo: 0, dados: bruto };
+  return { metodo: 8, dados: comprimido };
+}
+
+/**
+ * Monta o ZIP. `arquivos` é `[{ nome, conteudo }]`, com conteúdo em texto ou
+ * Buffer. A ordem importa: alguns leitores de xlsx esperam encontrar
+ * `[Content_Types].xml` primeiro.
+ */
+function montar(arquivos, quando = new Date(), { nivel } = {}) {
+  const { hora, dia } = dataDOS(quando);
+  const pedacos = [];
+  const indice = [];
+  let posicao = 0;
+
+  for (const arquivo of arquivos) {
+    const nome = Buffer.from(arquivo.nome, "utf-8");
+    const bruto = Buffer.isBuffer(arquivo.conteudo)
+      ? arquivo.conteudo
+      : Buffer.from(String(arquivo.conteudo), "utf-8");
+    const { metodo, dados } = comprimir(bruto, nivel);
+    const soma = crc32(bruto);
+
+    const cabecalho = Buffer.alloc(30);
+    cabecalho.writeUInt32LE(ASSINATURA_LOCAL, 0);
+    cabecalho.writeUInt16LE(20, 4); // versão mínima para extrair
+    cabecalho.writeUInt16LE(0x0800, 6); // bandeira: nome do arquivo em UTF-8
+    cabecalho.writeUInt16LE(metodo, 8);
+    cabecalho.writeUInt16LE(hora, 10);
+    cabecalho.writeUInt16LE(dia, 12);
+    cabecalho.writeUInt32LE(soma, 14);
+    cabecalho.writeUInt32LE(dados.length, 18);
+    cabecalho.writeUInt32LE(bruto.length, 22);
+    cabecalho.writeUInt16LE(nome.length, 26);
+    cabecalho.writeUInt16LE(0, 28); // sem campo extra
+
+    pedacos.push(cabecalho, nome, dados);
+
+    indice.push({ nome, metodo, soma, comprimido: dados.length, bruto: bruto.length, posicao });
+    posicao += cabecalho.length + nome.length + dados.length;
+  }
+
+  const inicioDoIndice = posicao;
+  for (const item of indice) {
+    const entrada = Buffer.alloc(46);
+    entrada.writeUInt32LE(ASSINATURA_INDICE, 0);
+    entrada.writeUInt16LE(20, 4); // versão de quem escreveu
+    entrada.writeUInt16LE(20, 6); // versão mínima para extrair
+    entrada.writeUInt16LE(0x0800, 8);
+    entrada.writeUInt16LE(item.metodo, 10);
+    entrada.writeUInt16LE(hora, 12);
+    entrada.writeUInt16LE(dia, 14);
+    entrada.writeUInt32LE(item.soma, 16);
+    entrada.writeUInt32LE(item.comprimido, 20);
+    entrada.writeUInt32LE(item.bruto, 24);
+    entrada.writeUInt16LE(item.nome.length, 28);
+    entrada.writeUInt16LE(0, 30); // extra
+    entrada.writeUInt16LE(0, 32); // comentário
+    entrada.writeUInt16LE(0, 34); // disco
+    entrada.writeUInt16LE(0, 36); // atributos internos
+    entrada.writeUInt32LE(0, 38); // atributos externos
+    entrada.writeUInt32LE(item.posicao, 42);
+
+    pedacos.push(entrada, item.nome);
+    posicao += entrada.length + item.nome.length;
+  }
+
+  const fim = Buffer.alloc(22);
+  fim.writeUInt32LE(ASSINATURA_FIM, 0);
+  fim.writeUInt16LE(0, 4); // número deste disco
+  fim.writeUInt16LE(0, 6); // disco onde o índice começa
+  fim.writeUInt16LE(indice.length, 8);
+  fim.writeUInt16LE(indice.length, 10);
+  fim.writeUInt32LE(posicao - inicioDoIndice, 12);
+  fim.writeUInt32LE(inicioDoIndice, 16);
+  fim.writeUInt16LE(0, 20); // sem comentário
+  pedacos.push(fim);
+
+  return Buffer.concat(pedacos);
+}
+
+module.exports = { montar, crc32 };

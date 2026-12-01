@@ -1,0 +1,127 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  CONEXÃO SEGURA NA REDE DA COZINHA
+ * ============================================================
+ *
+ * O navegador só entrega a CÂMERA em `https` ou em `localhost`. Pelo endereço
+ * da rede — `http://192.168.0.x:3000` — ele bloqueia, e não há ajuste no
+ * sistema que contorne: é regra dele, não configuração nossa.
+ *
+ * Então o jeito de ter câmera no tablet é servir o sistema em https. Aqui mora
+ * a parte que decide se dá para fazer isso e com qual certificado.
+ *
+ * ------------------------------------------------------------
+ *  POR QUE UM CERTIFICADO FEITO EM CASA
+ * ------------------------------------------------------------
+ *
+ * Um certificado de verdade (Let's Encrypt e afins) prova que você é dono de
+ * um NOME na internet. A cozinha não tem nome na internet: tem um IP privado
+ * que só existe dentro da casa, e nenhuma autoridade do mundo assina
+ * certificado para 192.168.0.x — nem poderia, já que esse endereço é de
+ * milhões de redes ao mesmo tempo.
+ *
+ * Sobra fazer o nosso. Um certificado próprio dá a mesma criptografia e o mesmo
+ * "contexto seguro" que o navegador exige; o que ele não dá é a confiança
+ * automática. Por isso ele precisa ser INSTALADO uma vez em cada aparelho que
+ * for usar a câmera — depois disso o navegador para de reclamar e a câmera
+ * abre.
+ *
+ * ------------------------------------------------------------
+ *  O HTTP CONTINUA DE PÉ, E ISSO É DELIBERADO
+ * ------------------------------------------------------------
+ *
+ * O posto de saída, os computadores do escritório e qualquer aparelho que não
+ * precise de câmera continuam entrando por http, sem instalar nada. Desligar o
+ * http para "forçar" o https trancaria metade da casa por causa de um recurso
+ * que ela nem usa.
+ *
+ * A porta segura é outra (3443 por padrão): as duas convivem, servindo o mesmo
+ * sistema e os mesmos dados.
+ */
+
+const fs = require("fs");
+const path = require("path");
+
+const config = require("../config");
+
+/** Onde o gerador de certificado deixa o arquivo. Ver instalador-msi/certificado.ps1. */
+function caminhoPadrao() {
+  return path.join(config.dataDir, "certificado", "conectfood.pfx");
+}
+
+/**
+ * Lê o certificado e diz se dá para subir o https.
+ *
+ * Devolve sempre um objeto desenhável — `{ ok: false, motivo }` é resposta
+ * normal, não erro. A casa que não configurou certificado roda em http e nada
+ * nela quebra; a única consequência é a câmera não abrir no tablet.
+ */
+function certificado({ arquivo = config.httpsPfx || caminhoPadrao(), senha = config.httpsSenha } = {}) {
+  try {
+    if (!arquivo) return { ok: false, motivo: "sem certificado configurado" };
+    if (!fs.existsSync(arquivo)) {
+      return { ok: false, motivo: `certificado não encontrado em ${arquivo}` };
+    }
+
+    const pfx = fs.readFileSync(arquivo);
+    if (!pfx.length) return { ok: false, motivo: "o certificado está vazio" };
+
+    return { ok: true, pfx, senha: senha || "", arquivo };
+  } catch (err) {
+    /**
+     * Permissão negada é o caso mais provável aqui: o arquivo fica em
+     * ProgramData e o serviço roda como SYSTEM, mas alguém pode tê-lo gerado
+     * com outra conta. Vale dizer o motivo em vez de um "não deu".
+     */
+    return { ok: false, motivo: `não consegui ler o certificado: ${err.message}` };
+  }
+}
+
+/**
+ * Os endereços que a casa usa para alcançar o servidor.
+ *
+ * Serve para a tela dizer "abra https://192.168.0.7:3443 no tablet" em vez de
+ * mandar a pessoa descobrir o IP sozinha — que é onde esse tipo de instrução
+ * morre.
+ *
+ * Só IPv4 privado: o endereço público não interessa (ninguém de fora alcança a
+ * cozinha) e o IPv6 local assusta mais do que ajuda.
+ */
+function enderecosDaCasa(interfaces = require("os").networkInterfaces()) {
+  const achados = [];
+  for (const lista of Object.values(interfaces || {})) {
+    for (const rede of lista || []) {
+      if (rede.family !== "IPv4" && rede.family !== 4) continue;
+      if (rede.internal) continue;
+      if (!ehPrivado(rede.address)) continue;
+      achados.push(rede.address);
+    }
+  }
+  return [...new Set(achados)];
+}
+
+/** 10.x, 172.16–31.x e 192.168.x — as faixas reservadas para redes locais. */
+function ehPrivado(ip) {
+  const p = String(ip || "").split(".").map(Number);
+  if (p.length !== 4 || p.some((n) => !Number.isFinite(n))) return false;
+  if (p[0] === 10) return true;
+  if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+  if (p[0] === 192 && p[1] === 168) return true;
+  return false;
+}
+
+/** O que a tela mostra sobre o acesso seguro. */
+function estado() {
+  const cert = certificado();
+  return {
+    ligado: cert.ok,
+    motivo: cert.ok ? "" : cert.motivo,
+    porta: config.httpsPort,
+    enderecos: enderecosDaCasa().map((ip) => `https://${ip}:${config.httpsPort}`),
+    arquivoEsperado: config.httpsPfx || caminhoPadrao(),
+  };
+}
+
+module.exports = { certificado, enderecosDaCasa, ehPrivado, estado, caminhoPadrao };

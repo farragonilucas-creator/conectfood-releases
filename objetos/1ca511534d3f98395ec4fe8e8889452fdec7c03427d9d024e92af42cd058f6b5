@@ -1,0 +1,142 @@
+"use strict";
+
+/**
+ * Perfis de acesso: quem pode o quê.
+ *
+ * Duas travas que existem para ninguém se trancar fora do sistema:
+ *  1. O perfil Administrador é protegido — não perde permissão nem é apagado.
+ *  2. Perfil em uso não pode ser apagado; o sistema diz quantas pessoas usam.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const permissoes = require("../permissoes");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto, chave } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/** O catálogo é aberto a quem está logado: a tela precisa dele para se desenhar. */
+router.get(
+  "/catalogo",
+  rota(async (req, res) => {
+    res.json({ catalogo: permissoes.CATALOGO, minhas: req.usuario.permissoes });
+  })
+);
+
+router.get(
+  "/",
+  auth.exigir("perfis.gerenciar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const [lista, funcionarios] = await Promise.all([
+      dados.perfis.listar(),
+      dados.funcionarios.listar(),
+    ]);
+    res.json(
+      lista
+        .map((p) => ({
+          ...p,
+          emUso: funcionarios.filter((f) => f.ativo !== false && f.perfilId === p.id).length,
+        }))
+        .sort((a, b) => b.permissoes.length - a.permissoes.length)
+    );
+  })
+);
+
+router.post(
+  "/",
+  auth.exigir("perfis.gerenciar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const nome = texto((req.body || {}).nome);
+    if (!nome) return res.status(400).json({ error: "Informe o nome do perfil" });
+
+    const todos = await dados.perfis.listar();
+    if (todos.some((p) => chave(p.nome) === chave(nome))) {
+      return res.status(400).json({ error: "Já existe um perfil com esse nome" });
+    }
+
+    const criado = await dados.perfis.criar({
+      id: uid(),
+      nome,
+      descricao: texto((req.body || {}).descricao),
+      protegido: false,
+      permissoes: permissoes.limparPermissoes((req.body || {}).permissoes),
+      criadoEm: agora(),
+    });
+    res.json(criado);
+  })
+);
+
+router.put(
+  "/:id",
+  auth.exigir("perfis.gerenciar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.perfis.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Perfil não encontrado" });
+
+    const corpo = req.body || {};
+    const patch = {};
+
+    const nome = texto(corpo.nome, atual.nome);
+    if (!nome) return res.status(400).json({ error: "Informe o nome do perfil" });
+    const todos = await dados.perfis.listar();
+    if (todos.some((p) => p.id !== atual.id && chave(p.nome) === chave(nome))) {
+      return res.status(400).json({ error: "Já existe um perfil com esse nome" });
+    }
+    patch.nome = nome;
+    if (corpo.descricao !== undefined) patch.descricao = texto(corpo.descricao);
+
+    if (corpo.permissoes !== undefined) {
+      if (atual.protegido) {
+        return res.status(400).json({
+          error: "O perfil Administrador não pode perder permissões — senão ninguém consegue mais administrar o sistema.",
+        });
+      }
+      patch.permissoes = permissoes.limparPermissoes(corpo.permissoes);
+    }
+
+    const atualizado = await dados.perfis.atualizar(atual.id, patch);
+
+    // Quem está usando esse perfil tem as permissões guardadas na sessão:
+    // derruba as sessões para o novo conjunto valer no próximo login.
+    const funcionarios = await dados.funcionarios.listar();
+    for (const f of funcionarios) {
+      if (f.perfilId === atual.id) await auth.encerrarSessoesDoUsuario(f.id);
+    }
+
+    res.json(atualizado);
+  })
+);
+
+router.delete(
+  "/:id",
+  auth.exigir("perfis.gerenciar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.perfis.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Perfil não encontrado" });
+    if (atual.protegido) {
+      return res.status(400).json({ error: "O perfil Administrador não pode ser excluído." });
+    }
+
+    const funcionarios = await dados.funcionarios.listar();
+    const emUso = funcionarios.filter((f) => f.ativo !== false && f.perfilId === atual.id);
+    if (emUso.length > 0) {
+      return res.status(409).json({
+        error: `${emUso.length} pessoa(s) usam o perfil "${atual.nome}". Mude o perfil delas primeiro.`,
+        emUso: emUso.length,
+        pessoas: emUso.map((f) => f.nome),
+      });
+    }
+
+    await dados.perfis.excluir(atual.id);
+    res.json({ ok: true });
+  })
+);
+
+module.exports = router;

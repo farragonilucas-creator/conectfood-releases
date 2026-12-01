@@ -1,0 +1,396 @@
+"use strict";
+
+/**
+ * O POSTO DE SAÍDA — a porta da câmara.
+ *
+ * Ver src/posto.js para o porquê de aparelho e pessoa terem identidades separadas.
+ * Aqui está o contrato do tablet com o servidor, e ele é curto de propósito:
+ *
+ *   GET  /api/posto          quem sou eu e o que posso oferecer na tela
+ *   POST /api/posto/quem     esta matrícula é de quem?
+ *   POST /api/posto/saida    bipou — dá baixa
+ *
+ * NÃO existe rota para listar estoque, ver custo, olhar produto ou qualquer outra
+ * coisa. Um tablet ligado 24 horas num corredor é um aparelho que qualquer pessoa
+ * alcança: o que ele não sabe fazer não pode ser feito por quem pegar nele. Se um
+ * dia a chave vazar, o pior que acontece é alguém dar baixa em etiqueta — coisa
+ * que já ia sair mesmo, e que fica registrada.
+ *
+ * Este roteador é montado ANTES dos outros em /api, pelo mesmo motivo do agente:
+ * `router.use(auth.exigirLogin)` de outros roteadores pegaria estas rotas primeiro
+ * e devolveria 401 antes de a chave ser conferida.
+ */
+
+const crypto = require("crypto");
+const express = require("express");
+const auth = require("../auth");
+const motivos = require("../motivos");
+const posto = require("../posto");
+const qr = require("../qr");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { agora, texto } = require("../util");
+
+const router = express.Router();
+
+/* ------------------------------ A chave ------------------------------ */
+
+/**
+ * O aparelho se identifica por CHAVE, não por sessão — igual ao agente de
+ * impressão e pelo mesmo motivo: sessão de pessoa expira, e o posto tem que
+ * estar de pé às seis da manhã sem ninguém para digitar nada.
+ *
+ * Comparação em tempo constante: `===` em segredo vaza, pelo tempo que leva,
+ * quantos caracteres iniciais estão certos.
+ */
+async function exigirChave(req, res, proximo) {
+  const enviada = texto(req.get("x-taggo-posto"));
+  const cfg = await usar().config.ler();
+  const esperada = texto(cfg.postoChave);
+
+  if (!esperada) {
+    return res.status(503).json({
+      error: "O posto de saída não foi habilitado. O administrador gera a chave em Configurações.",
+      semChave: true,
+    });
+  }
+  const a = Buffer.from(enviada);
+  const b = Buffer.from(esperada);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: "Este tablet não está autorizado no posto de saída." });
+  }
+
+  // Marca que o posto está de pé. É o que a tela de Configurações mostra.
+  await usar().config.salvar({ postoVistoEm: agora() });
+  proximo();
+}
+
+/* --------------------------- Lado do administrador ---------------------------
+ *
+ * Estas três ficam ANTES das do tablet no arquivo, mas atrás de login e permissão.
+ * Ligar e desligar o posto é decisão de administrador; o tablet nunca chega aqui.
+ */
+
+const soAdmin = [auth.exigirLogin, auth.exigir("config.gerenciar")];
+
+/** Situação do posto, para a tela de Configurações. */
+router.get(
+  "/admin",
+  soAdmin,
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const visto = cfg.postoVistoEm ? new Date(cfg.postoVistoEm).getTime() : null;
+    const minutos = visto === null ? null : Math.round((Date.now() - visto) / 60000);
+
+    /**
+     * Quem NÃO tem matrícula aparece em destaque na tela.
+     *
+     * Sem número, a pessoa simplesmente não consegue usar o posto — e descobriria
+     * isso na porta da câmara, de mãos ocupadas, com a fila atrás. É o tipo de
+     * coisa que tem que aparecer para o administrador antes, não para ela depois.
+     */
+    const equipe = await usar().funcionarios.listar();
+    const semMatricula = equipe
+      .filter((f) => f.ativo !== false && !texto(f.matricula))
+      .map((f) => f.nome);
+
+    res.json({
+      habilitado: Boolean(cfg.postoChave),
+      chave: cfg.postoChave || "",
+      vistoEm: cfg.postoVistoEm || null,
+      minutosDesdeQueApareceu: minutos,
+      /** "de pé" é ter falado com o servidor na última hora: o posto fala a cada bipada. */
+      dePe: minutos !== null && minutos <= 60,
+      semMatricula,
+      matriculas: equipe
+        .filter((f) => f.ativo !== false)
+        .map((f) => ({ nome: f.nome, matricula: f.matricula || null })),
+    });
+  })
+);
+
+/** Gera (ou troca) a chave. Trocar desautoriza o tablet antigo na hora. */
+router.post(
+  "/admin/chave",
+  soAdmin,
+  rota(async (req, res) => {
+    const chave = crypto.randomBytes(32).toString("base64url");
+    const atualizado = await usar().config.salvar({ postoChave: chave, postoVistoEm: null });
+    res.json({ ok: true, chave: atualizado.postoChave });
+  })
+);
+
+/**
+ * Ligar e desligar pela tela de entrada do ConectFOOD. SÓ o administrador liga e
+ * desliga o posto. Ligar gera a chave só se não houver uma — religar não troca o
+ * tablet que já está autorizado.
+ */
+const podeLigarPosto = soAdmin;
+
+/**
+ * Situação do posto para QUALQUER pessoa logada: só diz se está ligado, sem a
+ * chave e sem mexer em nada. É o que deixa o funcionário ver se pode usar a saída.
+ */
+router.get(
+  "/situacao",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    res.json({ habilitado: Boolean(cfg.postoChave) });
+  })
+);
+
+async function situacaoLigar() {
+  const cfg = await usar().config.ler();
+  return { habilitado: Boolean(cfg.postoChave), chave: cfg.postoChave || "", vistoEm: cfg.postoVistoEm || null };
+}
+
+router.get(
+  "/ligar",
+  podeLigarPosto,
+  rota(async (req, res) => {
+    res.json(await situacaoLigar());
+  })
+);
+
+router.post(
+  "/ligar",
+  podeLigarPosto,
+  rota(async (req, res) => {
+    const ligar = (req.body || {}).ligar === true;
+    const cfg = await usar().config.ler();
+    if (ligar) {
+      if (!cfg.postoChave) {
+        const chave = crypto.randomBytes(32).toString("base64url");
+        await usar().config.salvar({ postoChave: chave, postoVistoEm: null });
+      }
+    } else {
+      await usar().config.salvar({ postoChave: "", postoVistoEm: null });
+    }
+    res.json(await situacaoLigar());
+  })
+);
+
+/** Desliga o posto. O tablet para de conseguir dar baixa na mesma hora. */
+router.delete(
+  "/admin/chave",
+  soAdmin,
+  rota(async (req, res) => {
+    await usar().config.salvar({ postoChave: "", postoVistoEm: null });
+    res.json({ ok: true });
+  })
+);
+
+/* ------------------------------ Abertura ------------------------------ */
+
+/**
+ * O que o tablet precisa saber para desenhar a tela.
+ *
+ * A lista de motivos vem do servidor e não fica escrita na tela: motivo de baixa
+ * é regra de negócio (`src/motivos.js`), e uma cópia na tela envelheceria sem
+ * ninguém perceber — passaria a oferecer motivo que o servidor recusa.
+ */
+router.get(
+  "/",
+  exigirChave,
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    res.json({
+      ok: true,
+      nome: texto(cfg.postoNome) || "Saída do estoque",
+      motivos: motivos.motivosParaEscolher().map((m) => ({
+        id: m.id,
+        nome: m.nome,
+        contaComoPerda: m.contaComoPerda === true,
+      })),
+      motivoPadrao: motivos.MOTIVO_BAIXA_PADRAO,
+      /** Em segundos, para o tablet não precisar decidir isso sozinho. */
+      segundosAteEsquecerAPessoa: 60,
+    });
+  })
+);
+
+/* --------------------------- Quem está pegando --------------------------- */
+
+/**
+ * Confere a matrícula e devolve o nome.
+ *
+ * O nome volta para a tela poder mostrar em letra grande: é a confirmação de que
+ * a pessoa digitou o número dela e não o do colega. Sem isso, um dígito trocado
+ * só apareceria no relatório do fim do mês, quando ninguém mais lembra.
+ *
+ * Erro aqui é 200 com `ok:false`, e não 4xx, porque a tela trata os dois casos do
+ * mesmo jeito — mostra em vermelho e volta a pedir — e um 4xx no meio de uma fila
+ * offline seria confundido com falha de rede.
+ */
+router.post(
+  "/quem",
+  exigirChave,
+  rota(async (req, res) => {
+    const matricula = texto((req.body || {}).matricula);
+    if (!posto.matriculaValida(matricula)) {
+      return res.json({ ok: false, aviso: "A matrícula tem 3 dígitos." });
+    }
+
+    const equipe = await usar().funcionarios.listar();
+    const pessoa = posto.acharPorMatricula(equipe, matricula);
+
+    if (!pessoa) {
+      /**
+       * O AVISO PRECISA DIZER A CAUSA, não só "não confere".
+       *
+       * Existem três motivos diferentes para uma matrícula falhar, e eles pedem
+       * ações opostas: digitar de novo, pedir o número certo, ou avisar o
+       * administrador que ninguém tem matrícula cadastrada. "Não confere" manda
+       * a pessoa tentar de novo nos três casos — e nos dois últimos ela vai
+       * tentar para sempre.
+       *
+       * Foi o que aconteceu: a matrícula era digitada, sumia da tela, e nada
+       * explicava por quê.
+       */
+      const ativos = equipe.filter((f) => f.ativo !== false);
+      const comMatricula = ativos.filter((f) => texto(f.matricula));
+
+      if (comMatricula.length === 0) {
+        return res.json({
+          ok: false,
+          motivo: "ninguem-tem-matricula",
+          aviso:
+            "Ninguém tem matrícula cadastrada ainda. O administrador precisa abrir " +
+            "Funcionários, salvar o cadastro de cada pessoa, e o número sai sozinho.",
+        });
+      }
+
+      const inativo = equipe.find(
+        (f) => f.ativo === false && texto(f.matricula) === matricula
+      );
+      if (inativo) {
+        return res.json({
+          ok: false,
+          motivo: "desativado",
+          aviso: `A matrícula ${matricula} era de ${inativo.nome}, que está desativado.`,
+        });
+      }
+
+      return res.json({
+        ok: false,
+        motivo: "nao-existe",
+        aviso: `Ninguém tem a matrícula ${matricula}. Confira o número do seu crachá.`,
+      });
+    }
+
+    res.json({ ok: true, matricula, nome: pessoa.nome, id: pessoa.id });
+  })
+);
+
+/* ------------------------------ Bipou ------------------------------ */
+
+/**
+ * A saída em si. Uma chamada resolve tudo: lê o código, confere e baixa.
+ *
+ * Espelha `POST /api/labels/saida` de propósito — é a mesma operação, com a mesma
+ * `origem: "saida-rapida"`, para o relatório de controle não precisar saber se a
+ * pessoa bipou pelo tablet do posto ou pela aba do sistema. Se fossem operações
+ * diferentes, cedo ou tarde uma ganharia uma regra que a outra não tem.
+ *
+ * NUNCA devolve erro de servidor por etiqueta desconhecida ou já baixada: devolve
+ * `ok:false` com um motivo curto. A tela precisa dar retorno imediato e seguir
+ * para a próxima bipada — e, mais importante, a fila offline precisa distinguir
+ * "o servidor recusou" (tira da fila) de "não consegui falar com o servidor"
+ * (mantém na fila). Um 500 no meio disso faria a bipada ser reenviada para sempre.
+ */
+router.post(
+  "/saida",
+  exigirChave,
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+
+    const pessoa = posto.acharPorMatricula(
+      await dados.funcionarios.listar(),
+      texto(corpo.matricula)
+    );
+    if (!pessoa) {
+      return res.json({
+        ok: false,
+        situacao: "matricula-invalida",
+        aviso: "Matrícula não confere. Digite de novo.",
+      });
+    }
+
+    const id = qr.lerCodigo(texto(corpo.codigo));
+    if (!id) {
+      return res.json({
+        ok: false,
+        situacao: "codigo-invalido",
+        aviso: "Esse código não é de uma etiqueta Tag.go.",
+      });
+    }
+
+    const etiqueta = await dados.etiquetas.achar(id);
+    if (!etiqueta) {
+      return res.json({
+        ok: false,
+        situacao: "inexistente",
+        id,
+        aviso: `Etiqueta ${id} não está cadastrada.`,
+      });
+    }
+
+    /**
+     * Já saiu não é erro, e essa distinção é o que faz a fila offline funcionar.
+     *
+     * Quando a conexão cai DEPOIS de o servidor gravar mas ANTES de a resposta
+     * chegar, o tablet reenvia a mesma bipada. Aqui ela cai neste caso, e a
+     * resposta diz quem levou e quando. Se tiver sido a mesma pessoa, o tablet
+     * entende que o envio anterior chegou e tira da fila — sem baixa dupla e sem
+     * ninguém precisar de número de controle para isso. A própria etiqueta, que
+     * só sai de circulação uma vez, é o controle.
+     */
+    if (etiqueta.baixaEm) {
+      return res.json({
+        ok: false,
+        situacao: "ja-saiu",
+        etiqueta,
+        jaEraMinha: etiqueta.baixaPorId === pessoa.id,
+        aviso: `${etiqueta.productNome} já saiu por ${etiqueta.baixaPor || "alguém"}.`,
+      });
+    }
+
+    const escolha = motivos.normalizarMotivoDeBaixa(corpo.motivo || motivos.MOTIVO_BAIXA_PADRAO);
+    if (escolha.erro) {
+      return res.json({ ok: false, situacao: "motivo-invalido", aviso: escolha.erro });
+    }
+
+    const nesteInstante = agora();
+    const { quando, ajustada } = posto.horaDaBipada(corpo.quando, nesteInstante);
+
+    const r = await dados.operacoes.baixarEtiquetas({
+      ids: [etiqueta.id],
+      motivo: escolha.id,
+      motivoNome: escolha.motivo.nome,
+      contaComoPerda: escolha.motivo.contaComoPerda === true,
+      responsavel: pessoa.nome,
+      responsavelId: pessoa.id,
+      matricula: texto(corpo.matricula),
+      origem: "saida-rapida",
+      observacao: texto(corpo.observacao).slice(0, 200) || null,
+      quando,
+    });
+
+    res.json({
+      ok: true,
+      situacao: "saiu",
+      etiqueta: r.baixadas[0] || etiqueta,
+      motivo: escolha.id,
+      motivoNome: escolha.motivo.nome,
+      por: pessoa.nome,
+      quando,
+      /** A tela avisa quando a bipada esperou na fila — o horário gravado não é o de agora. */
+      esperouMinutos: posto.minutosDeEspera(quando, nesteInstante),
+      horaAjustada: ajustada,
+    });
+  })
+);
+
+module.exports = router;

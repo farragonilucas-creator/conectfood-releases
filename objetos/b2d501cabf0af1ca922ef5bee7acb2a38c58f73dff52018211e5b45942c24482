@@ -1,0 +1,498 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  ATUALIZAÇÃO AUTOMÁTICA — a parte que baixa e instala
+ * ============================================================
+ *
+ * A outra metade está em `atualizacao.js`, que decide SE há versão nova. Aqui
+ * se baixa o .msi, confere o hash e se manda o Windows instalar.
+ *
+ * ------------------------------------------------------------
+ *  O PROBLEMA QUE DEFINE ESTE ARQUIVO INTEIRO
+ * ------------------------------------------------------------
+ *
+ * O msiexec PARA O SERVIÇO para trocar os arquivos. Quem está chamando o
+ * msiexec é o serviço. Ou seja: o processo que pediu a atualização é morto no
+ * meio dela.
+ *
+ * Se o msiexec for um processo FILHO do Node, o que acontece depende de como o
+ * WinSW encerra a árvore — e na pior hipótese a instalação morre no meio, com
+ * arquivos trocados pela metade e o serviço sem subir. Depurar isso depois
+ * exige reinstalar tudo à mão.
+ *
+ * A SAÍDA É NÃO SER FILHO DE NINGUÉM. O servidor cria uma TAREFA AGENDADA do
+ * Windows e manda executá-la. A tarefa roda sob o Agendador, como SYSTEM, sem
+ * parentesco com o processo do Node: o serviço pode morrer à vontade que a
+ * instalação segue. É o mesmo caminho que todo atualizador de programa no
+ * Windows usa, e pela mesma razão.
+ *
+ * ------------------------------------------------------------
+ *  A ORDEM DAS COISAS, QUE TAMBÉM NÃO É ARBITRÁRIA
+ * ------------------------------------------------------------
+ *
+ *   1. baixar para um arquivo temporário
+ *   2. CONFERIR O HASH
+ *   3. só então agendar a execução
+ *
+ * Conferir depois de agendar seria conferir depois de já ter entregue o
+ * arquivo ao Windows. E baixar direto por cima do .msi anterior deixaria, numa
+ * queda de rede, um arquivo pela metade com nome de instalador bom.
+ */
+
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawn } = require("child_process");
+
+const config = require("../config");
+
+/** O nome da tarefa agendada. Fixo: criar de novo substitui a anterior. */
+const TAREFA = "ConectFOOD-Atualizar";
+
+/** Um .msi do sistema tem dezenas de megabytes; 300 é teto de sanidade. */
+const MAXIMO_BYTES = 300 * 1024 * 1024;
+
+/** Onde o download cai. Fica em ProgramData, junto dos dados, não em Arquivos de Programas. */
+function pastaDeDownload() {
+  return path.join(config.dataDir, "atualizacao");
+}
+
+/** Onde mora o ajudante que de fato chama o msiexec. */
+function caminhoDoAjudante() {
+  /**
+   * `__dirname` é `...\app\src\nucleo`, então o ajudante instalado fica dois
+   * níveis acima, ao lado do server.js. É o mesmo lugar em qualquer
+   * instalação, porque é o instalador que o põe ali.
+   */
+  return path.join(__dirname, "..", "..", "atualizar.ps1");
+}
+
+/**
+ * Baixa e confere. Devolve `{ ok, arquivo }` ou `{ ok: false, erro }`.
+ *
+ * Nunca lança. O `buscar` entra por fora para o teste poder responder com um
+ * conteúdo conhecido, sem rede.
+ */
+/**
+ * Lê o corpo do download em pedaços, avisando quanto já chegou. Sem isto a barra
+ * ficaria parada durante a parte mais longa da atualização.
+ */
+async function lerCorpo(r, aoProgredir) {
+  const total = Number(r.headers && r.headers.get ? r.headers.get("content-length") : 0) || 0;
+  if (!r.body || typeof r.body.getReader !== "function") {
+    const todo = Buffer.from(await r.arrayBuffer());
+    aoProgredir(todo.length, todo.length);
+    return todo;
+  }
+  const leitor = r.body.getReader();
+  const partes = [];
+  let lido = 0;
+  for (;;) {
+    const { done, value } = await leitor.read();
+    if (done) break;
+    partes.push(Buffer.from(value));
+    lido += value.length;
+    aoProgredir(lido, total);
+  }
+  return Buffer.concat(partes);
+}
+
+/**
+ * O ANDAMENTO DA ATUALIZAÇÃO, para a tela mostrar uma barra.
+ *
+ * Fica na memória do próprio processo. Quando a instalação troca o serviço, este
+ * processo morre e a barra some junto — a tela trata isso como "reiniciando" e
+ * espera a versão nova aparecer, em vez de dar erro.
+ */
+const progresso = {
+  fase: "parado",
+  baixados: 0,
+  total: 0,
+  percentual: 0,
+  mensagem: "",
+  diagnostico: "",
+  atualizadoEm: null,
+};
+
+function andar(fase, mensagem, extra = {}) {
+  Object.assign(progresso, { fase, mensagem, atualizadoEm: new Date().toISOString() }, extra);
+}
+
+/**
+ * Se o servidor ainda está de pé depois de dois minutos, o ajudante não parou o
+ * serviço — e a tela não pode ficar girando para sempre. Este processo só consegue
+ * estar aqui se nada reiniciou, então o disparo do vigia já é a prova.
+ */
+const PRAZO_REINICIO_MS = 120000;
+function vigiarReinicio() {
+  const t = setTimeout(() => {
+    if (progresso.fase !== "instalando") return;
+    andar("erro",
+      "o servidor não reiniciou: a tarefa de instalação não chegou a parar o sistema. " +
+      "Veja o registro em C:\\ProgramData\\ConectFOOD\\registro\\atualizacao.log" +
+      (progresso.diagnostico ? ` (tarefa: ${progresso.diagnostico})` : ""));
+  }, PRAZO_REINICIO_MS);
+  t.unref();
+}
+
+function progressoAtual() {
+  return { ...progresso };
+}
+
+async function baixar(manifesto, { buscar = globalThis.fetch, pasta = pastaDeDownload() } = {}) {
+  if (!manifesto || !manifesto.url || !manifesto.sha256) {
+    return { ok: false, erro: "sem manifesto conferido — nada para baixar" };
+  }
+
+  let parcial = "";
+  try {
+    fs.mkdirSync(pasta, { recursive: true });
+
+    /**
+     * BAIXA PARA UM NOME TEMPORÁRIO, não para o nome final.
+     *
+     * Uma queda de rede no meio deixaria, com o nome final, um arquivo pela
+     * metade parecendo um instalador pronto. O nome final só aparece depois do
+     * hash conferir.
+     */
+    const destino = path.join(pasta, `ConectFOOD-${manifesto.versao}.msi`);
+    parcial = `${destino}.parcial`;
+
+    andar("baixando", "Baixando o instalador", { baixados: 0, total: 0, percentual: 0 });
+    const r = await buscar(manifesto.url, {
+      headers: { "user-agent": "ConectFOOD-atualizador" },
+      redirect: "follow",
+    });
+    if (!r.ok) return { ok: false, erro: `o download respondeu ${r.status}` };
+
+    const bytes = await lerCorpo(r, (lido, total) => {
+      andar("baixando", "Baixando o instalador", {
+        baixados: lido,
+        total,
+        percentual: total ? Math.min(100, Math.round((lido * 100) / total)) : 0,
+      });
+    });
+    andar("conferindo", "Conferindo o arquivo baixado");
+    if (bytes.length === 0) return { ok: false, erro: "o download veio vazio" };
+    if (bytes.length > MAXIMO_BYTES) {
+      return { ok: false, erro: "o arquivo é grande demais para ser o instalador" };
+    }
+
+    const hash = crypto.createHash("sha256").update(bytes).digest("hex");
+
+    /**
+     * O HASH NÃO CONFERE: APAGA E PARA.
+     *
+     * Pode ser rede ruim, pode ser alguém no caminho. A diferença não importa
+     * — nos dois casos o arquivo não é o que o manifesto descreve, e nos dois
+     * casos ele não pode sobrar no disco com nome de instalador bom.
+     */
+    if (hash !== manifesto.sha256) {
+      return {
+        ok: false,
+        erro: `o arquivo baixado não confere com o publicado (esperado ${manifesto.sha256.slice(0, 12)}…, veio ${hash.slice(0, 12)}…)`,
+      };
+    }
+
+    fs.writeFileSync(parcial, bytes);
+    fs.renameSync(parcial, destino);
+    andar("pronta", "Instalador conferido", { percentual: 100 });
+    return { ok: true, arquivo: destino, bytes: bytes.length };
+  } catch (err) {
+    try {
+      if (parcial && fs.existsSync(parcial)) fs.unlinkSync(parcial);
+    } catch {}
+    return { ok: false, erro: `falhou ao baixar: ${err.message}` };
+  }
+}
+
+/**
+ * Os argumentos do `schtasks` que criam a tarefa.
+ *
+ * Função separada e pura porque é o que dá para testar sem Windows: um erro de
+ * aspas aqui vira uma tarefa que o Agendador aceita e que não faz nada, e o
+ * sintoma é "cliquei em atualizar e não aconteceu nada".
+ */
+function argumentosDaTarefa(msi, { ajudante = caminhoDoAjudante(), tarefa = TAREFA } = {}) {
+  /**
+   * A linha que o Agendador vai executar. O PowerShell recebe o caminho do
+   * .msi como PARÂMETRO, nunca interpolado dentro de um comando — caminho com
+   * espaço ("C:\Program Files\...") quebraria, e caminho com aspas seria pior
+   * que quebrar.
+   */
+  const comando =
+    `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass ` +
+    `-File "${ajudante}" -Msi "${msi}"`;
+
+  return [
+    "/create",
+    "/tn",
+    tarefa,
+    "/tr",
+    comando,
+    "/sc",
+    "once",
+    /**
+     * A hora é obrigatória para `once`, mas não é por ela que a tarefa roda: o
+     * `/run` logo depois é que dispara. A data no passado é de propósito — uma
+     * data futura deixaria a tarefa pronta para disparar sozinha mais tarde, o
+     * que é exatamente o que não se quer de um atualizador.
+     */
+    "/st",
+    "00:00",
+    "/sd",
+    "01/01/2000",
+    /** Como SYSTEM: instalar MSI exige administrador. */
+    "/ru",
+    "SYSTEM",
+    "/rl",
+    "highest",
+    /** Substitui a tarefa anterior em vez de falhar com "já existe". */
+    "/f",
+  ];
+}
+
+/** Roda um programa e devolve `{ ok, saida }`. Nunca lança. */
+function rodar(programa, argumentos) {
+  return new Promise((resolve) => {
+    let saida = "";
+    let p;
+    try {
+      p = spawn(programa, argumentos, { windowsHide: true });
+    } catch (err) {
+      resolve({ ok: false, saida: err.message });
+      return;
+    }
+    p.stdout.on("data", (d) => (saida += d));
+    p.stderr.on("data", (d) => (saida += d));
+    p.on("error", (err) => resolve({ ok: false, saida: err.message }));
+    p.on("close", (codigo) => resolve({ ok: codigo === 0, codigo, saida: saida.trim() }));
+  });
+}
+
+/**
+ * Agenda e dispara a instalação. A partir daqui o servidor vai cair — é o
+ * efeito esperado, e é por isso que a resposta da rota tem que sair ANTES.
+ */
+/**
+ * ============================================================
+ *  O WINDOWS INSTALLER ESTÁ DE PÉ?
+ * ============================================================
+ *
+ * ESTA CHECAGEM NASCEU DE UMA QUEDA REAL, e vale contar inteira.
+ *
+ * O serviço `msiserver` — o do próprio Windows, que instala e desinstala
+ * programas — estava parado na máquina. A atualização automática não sabia
+ * disso e seguiu em frente: o `msiexec` conseguiu DESINSTALAR a versão antiga
+ * e falhou ao instalar a nova, com erro 1631.
+ *
+ * O resultado foi o pior estado possível: a máquina sem programa nenhum, sem
+ * serviço, sem tela — e sem rollback, porque quem faria o rollback é
+ * justamente o serviço que não estava de pé. A cozinha ficou fora do ar e a
+ * recuperação exigiu linha de comando.
+ *
+ * A lição não é "tratar o erro 1631 melhor". É que uma atualização só pode
+ * COMEÇAR se houver condição de terminar. Checar depois de desinstalar é
+ * checar tarde demais.
+ */
+async function windowsInstallerDePe({ executar = rodar } = {}) {
+  const r = await executar("sc.exe", ["query", "msiserver"]);
+
+  /**
+   * `sc query` devolve 0 mesmo com o serviço parado — o que ele informa é o
+   * ESTADO, no texto. Código diferente de zero aqui significa outra coisa:
+   * serviço inexistente, ou nem o `sc.exe` rodou.
+   */
+  if (!r.ok) {
+    return { ok: false, erro: `não consegui consultar o Windows Installer: ${r.saida || r.codigo}` };
+  }
+
+  /**
+   * RUNNING é o caso bom. STOPPED também serve, desde que o tipo de início
+   * permita subir sob demanda — e o `msiexec` sobe sozinho quando precisa.
+   * O que não serve é DISABLED, e é exatamente esse o caso que derrubou a
+   * casa.
+   */
+  if (/DISABLED/i.test(r.saida)) {
+    return {
+      ok: false,
+      erro:
+        "o serviço Windows Installer está desabilitado nesta máquina. " +
+        "Habilite-o antes de atualizar (sc.exe config msiserver start= demand).",
+    };
+  }
+
+  if (/RUNNING/i.test(r.saida)) return { ok: true };
+
+  /**
+   * Parado: tenta subir AGORA, antes de mexer em qualquer coisa. Se não subir
+   * aqui, também não subiria no meio da instalação — e aí já seria tarde.
+   */
+  const subiu = await executar("net.exe", ["start", "msiserver"]);
+  if (subiu.ok || /j\u00e1 foi iniciado|already been started/i.test(subiu.saida)) {
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    erro:
+      "o serviço Windows Installer não está disponível nesta máquina, e sem ele " +
+      "a instalação ficaria pela metade. Nada foi alterado.",
+  };
+}
+
+async function lancar(msi, { executar = rodar } = {}) {
+  if (process.platform !== "win32") {
+    return { ok: false, erro: "a instalação automática só existe no Windows" };
+  }
+  if (!fs.existsSync(msi)) return { ok: false, erro: "o instalador baixado sumiu" };
+
+  /**
+   * A CHECAGEM VEM ANTES DE TUDO. Ver `windowsInstallerDePe`: uma atualização
+   * só pode começar se houver condição de terminar.
+   */
+  const instalador = await windowsInstallerDePe({ executar });
+  if (!instalador.ok) return { ok: false, erro: instalador.erro };
+  if (!fs.existsSync(caminhoDoAjudante())) {
+    /**
+     * Sem o ajudante não há como instalar sem o msiexec virar filho do
+     * serviço. Melhor recusar e dizer o que falta do que tentar o caminho que
+     * pode deixar a instalação pela metade.
+     */
+    return {
+      ok: false,
+      erro: "o ajudante de atualização (atualizar.ps1) não está instalado nesta versão",
+    };
+  }
+
+  const criar = await executar("schtasks.exe", argumentosDaTarefa(msi));
+  if (!criar.ok) return { ok: false, erro: `não consegui agendar a instalação: ${criar.saida}` };
+
+  const disparar = await executar("schtasks.exe", ["/run", "/tn", TAREFA]);
+  if (!disparar.ok) return { ok: false, erro: `não consegui iniciar a instalação: ${disparar.saida}` };
+
+  // O /run diz só que a tarefa foi pedida. Guarda o estado real do Agendador para
+  // o diagnóstico, caso o ajudante não chegue a parar o servidor.
+  const estado = await executar("schtasks.exe", ["/query", "/tn", TAREFA, "/fo", "LIST", "/v"]);
+  progresso.diagnostico = estado.ok
+    ? estado.saida.split(/\r?\n/).filter((l) => /Status|Último resultado|Last Result|Próxima|Nome da tarefa/i.test(l)).join(" | ")
+    : `não consegui consultar a tarefa: ${estado.saida}`;
+
+  return { ok: true };
+}
+
+/**
+ * O caminho inteiro: baixa, confere, agenda.
+ *
+ * O chamador tem que ter respondido ao navegador antes — ver a rota.
+ */
+async function instalar(manifesto, opcoes = {}) {
+  andar("iniciando", "Preparando a atualização");
+  const baixado = await baixar(manifesto, opcoes);
+  if (!baixado.ok) {
+    andar("erro", baixado.erro);
+    return baixado;
+  }
+
+  andar("agendando", "Agendando a instalação");
+  const lancado = await lancar(baixado.arquivo, opcoes);
+  if (!lancado.ok) {
+    andar("erro", lancado.erro || "não consegui agendar a instalação");
+    return lancado;
+  }
+  andar("instalando", "A instalação começou. O sistema vai reiniciar.");
+  vigiarReinicio();
+
+  return { ok: true, arquivo: baixado.arquivo, versao: manifesto.versao };
+}
+
+/** Limpa downloads de versões antigas. Chamado na partida; falha não importa. */
+/* ============================================================
+   ATUALIZAÇÃO LEVE — só os arquivos que mudaram (ver src/nucleo/leve.js)
+   ============================================================ */
+
+/** O ajudante da atualização leve, ao lado do server.js, como o do .msi. */
+function caminhoDoAjudanteLeve() {
+  return path.join(__dirname, "..", "..", "atualizar-leve.ps1");
+}
+
+function argumentosDaTarefaLeve(plano, { ajudante = caminhoDoAjudanteLeve(), tarefa = TAREFA } = {}) {
+  const args = argumentosDaTarefa(plano, { ajudante, tarefa });
+  const i = args.indexOf("/tr");
+  args[i + 1] = `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${ajudante}" -Plano "${plano}"`;
+  return args;
+}
+
+async function instalarLeve(manifesto, opcoes = {}) {
+  const leve = require("./leve");
+  const { enderecoConfiavel } = require("./atualizacao");
+  const executar = opcoes.executar || rodar;
+
+  andar("iniciando", "Preparando a atualização leve (só o que mudou)");
+  if (process.platform !== "win32" && !opcoes.forcarPlataforma) return { ok: false, erro: "a instalação automática só existe no Windows" };
+  if (!fs.existsSync(caminhoDoAjudanteLeve())) {
+    andar("erro", "o ajudante da atualização leve não está instalado");
+    return { ok: false, erro: "o ajudante da atualização leve (atualizar-leve.ps1) não está instalado nesta versão" };
+  }
+
+  andar("baixando", "Baixando só os arquivos que mudaram");
+  const pasta = path.join(opcoes.pasta || pastaDeDownload(), `leve-${manifesto.versao}`);
+  const prep = await leve.preparar(manifesto, { buscar: opcoes.buscar, raiz: opcoes.raiz, pasta, confiavel: enderecoConfiavel });
+  if (!prep.ok) {
+    andar("erro", prep.erro);
+    return prep;
+  }
+
+  andar("agendando", `Trocando ${prep.copiar.length} arquivo(s)`);
+  const criar = await executar("schtasks.exe", argumentosDaTarefaLeve(prep.plano));
+  if (!criar.ok) {
+    andar("erro", `não consegui agendar a troca: ${criar.saida}`);
+    return { ok: false, erro: `não consegui agendar a troca: ${criar.saida}` };
+  }
+  const disparar = await executar("schtasks.exe", ["/run", "/tn", TAREFA]);
+  if (!disparar.ok) {
+    andar("erro", `não consegui iniciar a troca: ${disparar.saida}`);
+    return { ok: false, erro: `não consegui iniciar a troca: ${disparar.saida}` };
+  }
+
+  andar("instalando", "Trocando os arquivos. O sistema reinicia em segundos.");
+  vigiarReinicio();
+  return { ok: true, leve: true, versao: manifesto.versao, arquivos: prep.copiar.length, bytes: prep.bytes };
+}
+
+function limparAntigos({ pasta = pastaDeDownload(), manter = require("../../package.json").version } = {}) {
+  try {
+    if (!fs.existsSync(pasta)) return 0;
+    let apagados = 0;
+    for (const nome of fs.readdirSync(pasta)) {
+      if (!/\.msi(\.parcial)?$/i.test(nome)) continue;
+      if (nome.includes(manter)) continue;
+      try {
+        fs.unlinkSync(path.join(pasta, nome));
+        apagados += 1;
+      } catch {}
+    }
+    return apagados;
+  } catch {
+    return 0;
+  }
+}
+
+module.exports = {
+  progressoAtual,
+  baixar,
+  windowsInstallerDePe,
+  lancar,
+  instalar,
+  instalarLeve,
+  argumentosDaTarefaLeve,
+  caminhoDoAjudanteLeve,
+  argumentosDaTarefa,
+  limparAntigos,
+  pastaDeDownload,
+  caminhoDoAjudante,
+  TAREFA,
+  MAXIMO_BYTES,
+};

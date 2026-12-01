@@ -1,0 +1,204 @@
+"use strict";
+
+// Gerador automático de escala — 5x2 (padrão), 6x1 e 12x36
+// Valores por dia: 'T' trabalha | 'F' folga | 'FE' férias
+const { addDias, diaSemana, diasDoMes, segundaDaSemana, mesAnterior, proximoMes } = require('./util');
+
+const FOLGAS_POR_SEMANA = { '5x2': 2, '6x1': 1 };
+
+function combinacoes(arr, k) {
+  if (k === 0) return [[]];
+  if (arr.length < k) return [];
+  const [x, ...resto] = arr;
+  return [...combinacoes(resto, k - 1).map(c => [x, ...c]), ...combinacoes(resto, k)];
+}
+
+/**
+ * @param mes 'YYYY-MM'
+ * @param funcionarios lista (apenas os que serão gerados)
+ * @param escalas objeto { 'YYYY-MM': { funcId: { data: valor } } } — usado p/ continuidade
+ * @param ferias função (funcId, data) => true se estiver de férias
+ * @param config { domingoFolgaACadaSemanas, demandaDia[7], maxDiasSeguidos }
+ */
+function gerarEscala({ mes, funcionarios, escalas = {}, ferias = () => false, config = {} }) {
+  const dias = diasDoMes(mes);
+  const N = Math.max(1, Number(config.domingoFolgaACadaSemanas) || 3);
+  const demanda = config.demandaDia || [3, 1, 1, 1, 2, 3, 3]; // dom..sáb: peso de movimento
+  const maxSeguidos = Number(config.maxDiasSeguidos) || 6;
+  const resultado = {};
+  const prev = escalas[mesAnterior(mes)] || {};
+  const prox = escalas[proximoMes(mes)] || {};
+
+  const valorFixo = (fid, d) => {
+    if (d < dias[0]) return (prev[fid] || {})[d];
+    if (d > dias[dias.length - 1]) return (prox[fid] || {})[d];
+    return undefined;
+  };
+
+  // ---- 12x36 e folgas fixas: direto ----
+  const rotativos = [];
+  for (const f of funcionarios) {
+    const fid = f.id;
+    resultado[fid] = {};
+    const modelo = f.modeloEscala || '5x2';
+    if (modelo === '12x36') {
+      const base = f.inicio12x36 || dias[0];
+      for (const d of dias) {
+        const diff = Math.round((new Date(d) - new Date(base)) / 86400000);
+        resultado[fid][d] = ferias(fid, d) ? 'FE' : (((diff % 2) + 2) % 2 === 0 ? 'T' : 'F');
+      }
+    } else if (f.tipoFolga === 'fixa' && Array.isArray(f.folgasFixas) && f.folgasFixas.length) {
+      for (const d of dias) {
+        resultado[fid][d] = ferias(fid, d) ? 'FE' : (f.folgasFixas.includes(diaSemana(d)) ? 'F' : 'T');
+      }
+    } else {
+      rotativos.push(f);
+    }
+  }
+
+  // ---- rotativos: guloso semana a semana, por setor ----
+  const porSetor = {};
+  for (const f of rotativos) (porSetor[f.setor || 'Geral'] ||= []).push(f);
+
+  const semanas = [];
+  for (let s = segundaDaSemana(dias[0]); s <= dias[dias.length - 1]; s = addDias(s, 7)) semanas.push(s);
+
+  for (const [setor, lista] of Object.entries(porSetor)) {
+    const folgasNoDia = {}; // data -> quantos do setor estão de folga
+    const estado = {};
+    lista.forEach((f, idx) => {
+      // dias trabalhados seguidos e semanas sem domingo antes da 1ª semana
+      let run = 0, d = addDias(semanas[0], -1);
+      while (run < 14) { const v = (prev[f.id] || {})[d]; if (v === 'T') { run++; d = addDias(d, -1); } else break; }
+      let semSemDom = 0;
+      for (let k = 1; k <= N + 2; k++) {
+        const dom = addDias(semanas[0], -7 * k + 6);
+        const v = (prev[f.id] || {})[dom];
+        if (v === undefined) { semSemDom = -1; break; }
+        if (v === 'F' || v === 'FE') break;
+        semSemDom++;
+      }
+      // sem histórico: escalona os domingos de folga entre o pessoal do setor
+      if (semSemDom < 0) semSemDom = idx % N;
+      estado[f.id] = { run, semSemDom };
+    });
+
+    semanas.forEach((seg, wi) => {
+      const semana = Array.from({ length: 7 }, (_, i) => addDias(seg, i));
+      const domingo = semana[6];
+
+      /**
+       * Decide a semana de uma pessoa, dado o que os colegas já tiraram.
+       * Não grava nada: devolve o plano e o custo, para comparar ordens.
+       */
+      const decidir = (f, fora) => {
+        const fid = f.id;
+        const meta = FOLGAS_POR_SEMANA[f.modeloEscala || '5x2'] || 2;
+        const plano = {};
+        const livres = [];
+        let jaFolga = 0;
+        for (const d of semana) {
+          const fx = valorFixo(fid, d);
+          if (fx !== undefined) { plano[d] = fx; if (fx === 'F') jaFolga++; continue; }
+          if (ferias(fid, d)) { plano[d] = 'FE'; continue; }
+          livres.push(d);
+        }
+        const temFerias = semana.some(d => plano[d] === 'FE');
+        const precisa = temFerias ? 0 : Math.max(0, Math.min(livres.length, meta - jaFolga));
+        const st = estado[fid];
+        let melhor = null, melhorCusto = Infinity;
+        for (const combo of combinacoes(livres, precisa)) {
+          let custo = 0;
+          for (const d of combo) {
+            const jaFora = fora[d] || 0;
+            custo += (demanda[diaSemana(d)] || 1) * 2 + jaFora * 8;
+            if (jaFora + 1 >= lista.length) custo += 400;                 // setor ficaria sem ninguém
+            else if (lista.length - jaFora - 1 < Math.ceil(lista.length / 2)) custo += 30; // menos da metade
+          }
+          if (combo.length === 2) {
+            const a = semana.indexOf(combo[0]), b = semana.indexOf(combo[1]);
+            if (b - a === 1) custo -= 1.5; // folgas emendadas
+          }
+          // domingo: obrigatório a cada N semanas
+          const folgaDom = combo.includes(domingo) || plano[domingo] === 'F';
+          if (!folgaDom && st.semSemDom >= N - 1 && !temFerias) custo += 200;
+          // dias seguidos
+          let run = st.run;
+          for (const d of semana) {
+            const v = combo.includes(d) ? 'F' : (plano[d] || 'T');
+            if (v === 'T') { run++; if (run > maxSeguidos) custo += 1000; } else run = 0;
+          }
+          if (custo < melhorCusto) { melhorCusto = custo; melhor = combo; }
+        }
+        for (const d of livres) plano[d] = (melhor || []).includes(d) ? 'F' : 'T';
+        return { plano, custo: melhorCusto === Infinity ? 0 : melhorCusto };
+      };
+
+      /**
+       * QUEM ESCOLHE PRIMEIRO MUDA O RESULTADO. Decidindo uma pessoa de cada
+       * vez, a primeira pegava a melhor folga e a segunda, presa ao limite de
+       * dias seguidos, era obrigada a folgar no mesmo dia — e um setor de duas
+       * pessoas ficava vazio. Então cada semana é decidida em várias ordens
+       * (todas as rotações, nos dois sentidos) e fica a de menor custo total.
+       */
+      const base = lista.map((f, i) => ({ f, i }));
+      const ordens = [];
+      for (let r = 0; r < base.length; r++) {
+        const rot = base.slice((r + wi) % base.length).concat(base.slice(0, (r + wi) % base.length));
+        ordens.push(rot, rot.slice().reverse());
+      }
+      let escolhido = null;
+      for (const ordem of ordens) {
+        const fora = { ...folgasNoDia };
+        const planos = {};
+        let total = 0;
+        for (const { f } of ordem) {
+          const r = decidir(f, fora);
+          planos[f.id] = r.plano;
+          total += r.custo;
+          for (const d of semana) if (r.plano[d] === 'F') fora[d] = (fora[d] || 0) + 1;
+        }
+        if (!escolhido || total < escolhido.total) escolhido = { total, planos };
+      }
+
+      for (const f of lista) {
+        const fid = f.id, plano = escolhido.planos[fid], st = estado[fid];
+        let run = st.run;
+        for (const d of semana) {
+          if (plano[d] === 'T') run++; else run = 0;
+          if (plano[d] === 'F') folgasNoDia[d] = (folgasNoDia[d] || 0) + 1;
+          if (d >= dias[0] && d <= dias[dias.length - 1]) resultado[fid][d] = plano[d];
+        }
+        st.run = run;
+        st.semSemDom = plano[domingo] === 'F' || plano[domingo] === 'FE' ? 0 : st.semSemDom + 1;
+      }
+    });
+  }
+  return resultado;
+}
+
+// alertas de uma escala mensal de um funcionário
+function validarEscala(f, escalaMes, prevMes = {}, config = {}) {
+  const alertas = [];
+  const datas = Object.keys(escalaMes).sort();
+  if (!datas.length) return alertas;
+  const maxSeguidos = Number(config.maxDiasSeguidos) || 6;
+  let run = 0, d = addDias(datas[0], -1);
+  while ((prevMes || {})[d] === 'T' && run < 14) { run++; d = addDias(d, -1); }
+  for (const dt of datas) {
+    if (escalaMes[dt] === 'T') { run++; if (run === maxSeguidos + 1) alertas.push(`${dt}: ${run}º dia seguido sem folga (DSR deve ocorrer em até 7 dias)`); }
+    else run = 0;
+  }
+  const meta = FOLGAS_POR_SEMANA[f.modeloEscala || '5x2'];
+  if (meta) {
+    for (let s = segundaDaSemana(datas[0]); s <= datas[datas.length - 1]; s = addDias(s, 7)) {
+      const sem = Array.from({ length: 7 }, (_, i) => addDias(s, i)).filter(x => escalaMes[x] !== undefined);
+      if (sem.length < 7 || sem.some(x => escalaMes[x] === 'FE')) continue;
+      const fol = sem.filter(x => escalaMes[x] === 'F').length;
+      if (fol !== meta) alertas.push(`Semana de ${s}: ${fol} folga(s), modelo ${f.modeloEscala} prevê ${meta}`);
+    }
+  }
+  return alertas;
+}
+
+module.exports = { gerarEscala, validarEscala, FOLGAS_POR_SEMANA };

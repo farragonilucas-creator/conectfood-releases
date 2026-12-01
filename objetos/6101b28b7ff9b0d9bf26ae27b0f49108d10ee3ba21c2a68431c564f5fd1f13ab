@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <title>Tag.go · Saída do estoque</title>
+
+    <!--
+      PÁGINA SEPARADA DO SISTEMA, de propósito.
+
+      Este tablet fica ligado num corredor, sem ninguém olhando, ao alcance de
+      qualquer pessoa que passe. Se ele carregasse o sistema inteiro, bastaria
+      alguém tocar num menu para chegar em custo de produto, cadastro de
+      fornecedor e relatório. Aqui não existe menu porque não existe para onde ir:
+      a página inteira sabe fazer uma coisa só, que é dar baixa.
+
+      E ela não tem sessão de pessoa. O aparelho se identifica por chave, uma vez,
+      e fica de pé para sempre — ver src/posto.js.
+    -->
+    <link rel="icon" href="marca/icone-32.png" />
+    <link rel="apple-touch-icon" href="marca/icone-180.png" />
+    <link rel="stylesheet" href="tema.css" />
+    <link rel="stylesheet" href="posto.css?v=6" />
+  </head>
+
+  <body>
+    <div id="posto"></div>
+
+    <!--
+      O <video> vive fora do que é redesenhado. Se ele fosse recriado a cada
+      atualização de tela, a câmera reiniciaria a cada bipada — meio segundo de
+      preto que, no ritmo de quem está com as mãos ocupadas, é o suficiente para
+      a pessoa desistir da câmera.
+    -->
+    <video id="po_video" class="po-video" muted playsinline></video>
+
+    <!--
+      O `?v=` força o navegador a buscar a versão nova.
+
+      O tablet do posto fica semanas com a mesma página aberta, e um app.js em
+      cache é indistinguível de um defeito no código: o conserto é publicado, a
+      cozinha continua com o problema, e ninguém tem como saber. O número na
+      tela (canto do cabeçalho) diz qual versão está rodando de fato.
+    -->
+    <script type="module" src="js/posto/app.js?v=6"></script>
+  </body>
+</html>

@@ -1,0 +1,176 @@
+// Conta de custo da ficha técnica.
+//
+// Esta é a regra que "falha em silêncio" se escrita errado: um custo errado
+// não dá exceção, dá um número plausível e errado, e alguém precifica o
+// cardápio em cima dele. Por isso esta função nunca inventa preço pra quem
+// não tem — ela devolve o que faltou, e quem chama decide o que fazer com
+// isso (bloquear a ficha, avisar na tela, etc.).
+//
+// Decisões de cálculo, explícitas porque não são óbvias:
+//
+// 1. Custo = quantidadeBruta × custoUnitário. Fator de correção (peso bruto
+//    → líquido) e índice de cocção (peso cru → pronto) ainda NÃO entram na
+//    conta de custo neste v1 — eles ficam guardados no ingrediente como
+//    informação de compra/rendimento ("quanto bruto comprar pra sobrar tanto
+//    líquido"), mas quem decide quanto a receita gasta é o peso que você
+//    efetivamente usou (bruto), porque é isso que você pagou. Ligar esses
+//    dois fatores ao rendimento da ficha (pra derivar peso pronto / porções
+//    automaticamente) é a próxima camada, não esta.
+//
+// 2. Arredondamento só no total, nunca ingrediente por ingrediente. Somar
+//    valores já arredondados a cada linha e só depois multiplicar por
+//    quantidade grande (ex: receita de 50L) acumula erro de centavo que
+//    nunca mais bate com a conta manual — por isso o teste
+//    "não arredonda por ingrediente" existe.
+//
+// 3. Sub-receita nunca copia custo pra dentro da ficha que a usa — o custo
+//    dela é recalculado toda vez, recursivamente, a partir dos insumos reais
+//    dela. Isso é o que faz o preço acompanhar o Tag.go sem ninguém tocar em
+//    nada (ver servico/custoInsumo.js).
+
+/**
+ * @typedef {Object} IngredienteFicha
+ * @property {string|null} produtoId - insumo real, custo vem do Tag.go
+ * @property {string|null} subReceitaId - outra ficha usada como ingrediente
+ * @property {string} nomeExibicao
+ * @property {number} quantidadeBruta
+ * @property {string} unidade
+ * @property {number|null} [precoMercadoFallback]
+ * @property {string|null} [unidadeFallback]
+ */
+
+/**
+ * @typedef {Object} ResultadoCusto
+ * @property {number} custoTotal - sempre arredondado em 2 casas; soma do que pôde ser calculado
+ * @property {boolean} completo - false se algum ingrediente ficou sem preço
+ * @property {Array<{nomeExibicao: string, motivo: string}>} ingredientesSemPreco
+ * @property {Array<{nomeExibicao: string, custo: number, origem: string}>} detalhe
+ */
+
+function arredondarMoeda(valor) {
+  return Math.round(valor * 100) / 100;
+}
+
+/**
+ * @param {{ingredientes: IngredienteFicha[]}} ficha
+ * @param {Object} deps
+ * @param {(ingrediente: IngredienteFicha) => Promise<{custoUnitario: number|null, unidade: string|null, origem: string}>} deps.custoDoInsumo
+ *   normalmente vem de criarClienteTagGo(...).custoDoInsumo
+ * @param {(fichaId: string) => Promise<Object|null>} deps.buscarFicha
+ *   carrega outra ficha pelo id, para resolver sub-receita
+ * @param {Set<string>} [visitados] - uso interno, para detectar ciclo (ficha A usa B que usa A)
+ * @returns {Promise<ResultadoCusto>}
+ */
+async function calcularCustoFicha(ficha, deps, visitados) {
+  const { custoDoInsumo, buscarFicha } = deps;
+  const jaVisitados = visitados || new Set();
+
+  let somaNaoArredondada = 0;
+  const ingredientesSemPreco = [];
+  const detalhe = [];
+
+  for (const ingrediente of ficha.ingredientes || []) {
+    if (ingrediente.subReceitaId) {
+      if (jaVisitados.has(ingrediente.subReceitaId)) {
+        // Defeito real que isto evita: duas fichas se referenciando uma à
+        // outra (A usa B, B usa A) travariam a conta num loop infinito sem
+        // nenhum erro visível até o processo estourar memória.
+        throw new Error(
+          `Ciclo de sub-receita detectado: a ficha "${ingrediente.subReceitaId}" já está sendo calculada ` +
+          `mais acima na mesma árvore de ingredientes.`
+        );
+      }
+
+      const subFicha = await buscarFicha(ingrediente.subReceitaId);
+      if (!subFicha) {
+        ingredientesSemPreco.push({
+          nomeExibicao: ingrediente.nomeExibicao,
+          motivo: `Sub-receita "${ingrediente.subReceitaId}" não foi encontrada.`,
+        });
+        continue;
+      }
+
+      const visitadosFilho = new Set(jaVisitados);
+      visitadosFilho.add(ingrediente.subReceitaId);
+      const custoSub = await calcularCustoFicha(subFicha, deps, visitadosFilho);
+
+      if (!custoSub.completo) {
+        ingredientesSemPreco.push({
+          nomeExibicao: ingrediente.nomeExibicao,
+          motivo: `Sub-receita "${subFicha.nome}" está com custo incompleto (tem insumo sem preço).`,
+        });
+      }
+
+      const pesoTotalSub = subFicha.rendimento && subFicha.rendimento.pesoTotalG;
+      if (!pesoTotalSub || pesoTotalSub <= 0) {
+        ingredientesSemPreco.push({
+          nomeExibicao: ingrediente.nomeExibicao,
+          motivo: `Sub-receita "${subFicha.nome}" não tem peso total de rendimento cadastrado — não dá pra saber o custo por grama dela.`,
+        });
+        continue;
+      }
+
+      // Custo por grama da sub-receita, aplicado à quantidade usada como
+      // ingrediente — mesma lógica do porcionamento do Tag.go: custo por
+      // peso, nunca por unidade.
+      const custoPorGrama = custoSub.custoTotal / pesoTotalSub;
+      const custoLinha = custoPorGrama * ingrediente.quantidadeBruta;
+      somaNaoArredondada += custoLinha;
+      detalhe.push({ nomeExibicao: ingrediente.nomeExibicao, custo: custoLinha, origem: "sub-receita" });
+      continue;
+    }
+
+    if (!ingrediente.produtoId) {
+      ingredientesSemPreco.push({
+        nomeExibicao: ingrediente.nomeExibicao,
+        motivo: "Ingrediente não está ligado a nenhum produto do Tag.go nem a uma sub-receita.",
+      });
+      continue;
+    }
+
+    const custo = await custoDoInsumo(ingrediente);
+    if (custo.custoUnitario == null) {
+      ingredientesSemPreco.push({
+        nomeExibicao: ingrediente.nomeExibicao,
+        motivo: "Sem custo no Tag.go (ainda sem histórico de recebimento) e sem valor de mercado preenchido na ficha.",
+      });
+      continue;
+    }
+
+    const custoLinha = custo.custoUnitario * ingrediente.quantidadeBruta;
+    somaNaoArredondada += custoLinha;
+    detalhe.push({ nomeExibicao: ingrediente.nomeExibicao, custo: custoLinha, origem: custo.origem });
+  }
+
+  return {
+    custoTotal: arredondarMoeda(somaNaoArredondada),
+    completo: ingredientesSemPreco.length === 0,
+    ingredientesSemPreco,
+    detalhe,
+  };
+}
+
+/**
+ * Custo por porção. Devolve null se não há porções cadastradas — divisão por
+ * zero (ou por "undefined") não deve virar Infinity ou NaN silencioso numa
+ * tela de precificação.
+ *
+ * TAMBÉM devolve null se `resultadoCusto.completo` for false. Sem isso, uma
+ * ficha com ZERO ingrediente precificado soma R$ 0,00 (a soma vazia é zero) e
+ * a divisão por porções dá R$ 0,00/porção — um número que parece uma
+ * resposta e é, na verdade, "não sei". É o mesmo defeito que o bug de tela
+ * "R$ 0,00 para custo incompleto" já documentado no histórico do Spec.go,
+ * só que na conta em vez de na tela — e esse é o lugar certo de travar,
+ * porque QUALQUER tela que chamar esta função herda a correção de graça.
+ *
+ * @param {ResultadoCusto} resultadoCusto
+ * @param {{porcoes?: number}} rendimento
+ * @returns {number|null}
+ */
+function custoPorPorcao(resultadoCusto, rendimento) {
+  if (!resultadoCusto || !resultadoCusto.completo) return null;
+  if (!rendimento || !rendimento.porcoes || rendimento.porcoes <= 0) return null;
+  return arredondarMoeda(resultadoCusto.custoTotal / rendimento.porcoes);
+}
+
+module.exports = { calcularCustoFicha, custoPorPorcao, arredondarMoeda };

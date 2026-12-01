@@ -1,0 +1,494 @@
+"use strict";
+
+/**
+ * Backup do Tag.go.
+ *
+ * Três decisões que definem esse módulo:
+ *
+ * 1. O backup é uma EXPORTAÇÃO LÓGICA, não uma cópia do arquivo. Assim o mesmo
+ *    backup funciona rodando na cozinha (data.json) ou na nuvem (Firestore), e
+ *    um backup tirado de um lado pode ser restaurado no outro.
+ *
+ * 2. São SEMPRE DOIS DESTINOS, e o segundo fica fora do alcance do primeiro —
+ *    porque backup guardado junto do original não é backup. Na cozinha são a
+ *    pasta `backups/` e uma pasta do OneDrive fora do projeto; publicado no
+ *    Firebase é o espaço de arquivos do próprio projeto, que sobrevive a
+ *    qualquer coisa que aconteça com o banco. Quem sabe disso é
+ *    src/backup-destinos.js; aqui só se pede "grave" e "leia de volta".
+ *
+ * 3. Todo backup é CONFERIDO depois de gravado: o arquivo é lido de volta,
+ *    interpretado e comparado com o que devia ter. Backup que ninguém testou é
+ *    só um arquivo grande.
+ *
+ * A retenção é em camadas para não encher o disco e ainda assim guardar
+ * histórico longo: os diários recentes, os de domingo por algumas semanas e os
+ * de dia 1º por alguns meses.
+ */
+
+const config = require("./config");
+const store = require("./store");
+const destinosDisponiveis = require("./backup-destinos");
+const { agora } = require("./util");
+const backupCompleto = require("./backup-completo");
+
+const VERSAO_BACKUP = 1;
+const PREFIXO = "taggo-backup-";
+
+let estadoAtual = {
+  ultimo: null,
+  ultimoErro: null,
+  emAndamento: false,
+  destinos: [],
+};
+let cronometro = null;
+
+/* ------------------------------ Utilidades ------------------------------ */
+
+/**
+ * Backups de ROTINA usam só a data no nome, então há um arquivo por dia e o do
+ * dia vai sendo atualizado — é o que faz a retenção em camadas funcionar.
+ *
+ * Backups PONTUAIS (manual, ou o de segurança tirado antes de restaurar) levam
+ * hora e motivo no nome. Isso não é enfeite: sem hora, o backup de segurança
+ * sobrescreveria justamente o arquivo que se está restaurando, e uma
+ * restauração errada não teria volta.
+ */
+const MOTIVOS_DE_ROTINA = ["automatico", "automatico-inicio", "ao-desligar"];
+
+function nomeDoArquivo(motivo = "automatico", data = new Date()) {
+  const iso = data.toISOString();
+  const dia = iso.slice(0, 10);
+  if (MOTIVOS_DE_ROTINA.includes(motivo)) return `${PREFIXO}${dia}.json`;
+
+  const hora = iso.slice(11, 16).replace(":", "");
+  const rotulo = String(motivo)
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 28);
+  return `${PREFIXO}${dia}-${hora}-${rotulo}.json`;
+}
+
+function dataDoNome(nome) {
+  const achado = nome.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (!achado) return null;
+  return new Date(Date.UTC(Number(achado[1]), Number(achado[2]) - 1, Number(achado[3])));
+}
+
+function tamanhoLegivel(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * Destinos ativos. Fica atrás de uma função (e não numa constante) de propósito:
+ * o modo do banco e as variáveis de ambiente podem mudar entre um teste e outro,
+ * e um destino decidido na hora de carregar o arquivo congelaria o errado.
+ */
+function destinos() {
+  return destinosDisponiveis.lista();
+}
+
+/* --------------------------- Retenção em camadas --------------------------- */
+
+/**
+ * Decide o que fica e o que sai. Um arquivo é guardado se for um dos diários
+ * recentes, ou um domingo dentro das últimas semanas, ou um dia 1º dentro dos
+ * últimos meses.
+ */
+function decidirRetencao(nomes, hoje = new Date()) {
+  const { diarios, semanais, mensais } = config.retencao;
+  const dia = 86400000;
+  const guardar = new Set();
+  const comData = nomes
+    .map((nome) => ({ nome, data: dataDoNome(nome) }))
+    .filter((x) => x.data)
+    .sort((a, b) => b.data - a.data);
+
+  let contaSemanais = 0;
+  let contaMensais = 0;
+
+  for (const { nome, data } of comData) {
+    const idade = Math.floor((hoje - data) / dia);
+    if (idade < diarios) {
+      guardar.add(nome);
+      continue;
+    }
+    if (data.getUTCDay() === 0 && contaSemanais < semanais) {
+      guardar.add(nome);
+      contaSemanais += 1;
+      continue;
+    }
+    if (data.getUTCDate() === 1 && contaMensais < mensais) {
+      guardar.add(nome);
+      contaMensais += 1;
+    }
+  }
+
+  return {
+    guardar: [...guardar],
+    apagar: comData.filter((x) => !guardar.has(x.nome)).map((x) => x.nome),
+  };
+}
+
+/**
+ * Apaga o que a retenção não guarda. Falha aqui não derruba o backup: o arquivo
+ * novo já está gravado e conferido, e sobrar backup velho é problema menor que
+ * dizer que o backup falhou quando ele não falhou.
+ */
+async function aplicarRetencao(destino) {
+  try {
+    const existentes = await destino.listar();
+    const { apagar } = decidirRetencao(existentes.map((a) => a.nome));
+    for (const nome of apagar) {
+      await destino.remover(nome);
+    }
+    return apagar.length;
+  } catch {
+    return 0;
+  }
+}
+
+/* ------------------------------ Gravação ------------------------------ */
+
+/**
+ * Confere o que foi gravado: lê DE VOLTA do destino, interpreta e compara as
+ * contagens. Ler de volta é o ponto — não adianta conferir a variável que já
+ * estava na memória. Se não bater, o backup é considerado falho: melhor saber
+ * agora do que no dia em que ele for a última esperança.
+ */
+function conferir(bruto, esperado) {
+  const lido = JSON.parse(bruto);
+  for (const [colecao, quantos] of Object.entries(esperado)) {
+    const veio = Array.isArray(lido[colecao]) ? lido[colecao].length : 0;
+    if (veio !== quantos) {
+      throw new Error(`${colecao}: gravou ${veio}, esperava ${quantos}`);
+    }
+  }
+  return { bytes: Buffer.byteLength(bruto, "utf-8") };
+}
+
+function contagensDe(exportado) {
+  const contas = {};
+  for (const [chave, valor] of Object.entries(exportado)) {
+    if (Array.isArray(valor)) contas[chave] = valor.length;
+  }
+  return contas;
+}
+
+/* ------------------------------ Execução ------------------------------ */
+
+/**
+ * Faz o backup agora. `motivo` aparece no registro e ajuda a entender depois
+ * por que aquele arquivo existe (automático, manual, antes de restaurar...).
+ */
+async function executar({ motivo = "automatico", dados } = {}) {
+  if (estadoAtual.emAndamento) {
+    return { ok: false, erro: "Já existe um backup em andamento." };
+  }
+  estadoAtual.emAndamento = true;
+
+  try {
+    const repo = dados || require("./dados").usar();
+    const exportado = await repo.exportar();
+    const corpo = {
+      versaoBackup: VERSAO_BACKUP,
+      geradoEm: agora(),
+      motivo,
+      origem: repo.tipo,
+      ...exportado,
+    };
+    const conteudo = JSON.stringify(corpo, null, 2);
+    const nome = nomeDoArquivo(motivo);
+    const esperado = contagensDe(exportado);
+
+    const resultados = [];
+    for (const destino of destinos()) {
+      try {
+        await destino.gravar(nome, conteudo);
+        const { bytes } = conferir(await destino.ler(nome), esperado);
+        const removidos = await aplicarRetencao(destino);
+        resultados.push({
+          tipo: destino.tipo,
+          dir: destino.onde,
+          arquivo: nome,
+          bytes,
+          tamanho: tamanhoLegivel(bytes),
+          removidos,
+          ok: true,
+        });
+      } catch (err) {
+        resultados.push({ tipo: destino.tipo, dir: destino.onde, ok: false, erro: err.message });
+      }
+    }
+
+    const algumOk = resultados.some((r) => r.ok);
+    const registro = {
+      quando: agora(),
+      motivo,
+      arquivo: nome,
+      contagens: esperado,
+      destinos: resultados,
+      ok: algumOk,
+    };
+
+    estadoAtual.ultimo = registro;
+    estadoAtual.destinos = resultados;
+    estadoAtual.ultimoErro = algumOk
+      ? resultados.filter((r) => !r.ok).map((r) => `${r.tipo}: ${r.erro}`).join(" · ") || null
+      : resultados.map((r) => r.erro).join(" · ");
+
+    if (!algumOk) console.error(`[tag.go] backup falhou: ${estadoAtual.ultimoErro}`);
+    else if (estadoAtual.ultimoErro) console.warn(`[tag.go] backup parcial — ${estadoAtual.ultimoErro}`);
+    else console.log(`[tag.go] backup ${nome} (${resultados.map((r) => r.tipo).join(" + ")})`);
+
+    return { ok: algumOk, registro };
+  } catch (err) {
+    estadoAtual.ultimoErro = err.message;
+    console.error(`[tag.go] backup falhou: ${err.message}`);
+    return { ok: false, erro: err.message };
+  } finally {
+    estadoAtual.emAndamento = false;
+  }
+}
+
+/* ------------------------- Cópia contínua (a cada mudança) ------------------------- */
+
+/**
+ * A ÚLTIMA VERSÃO da base, sempre. Cada mudança substitui este arquivo — não cria
+ * um novo. Sem isso, o backup de 6 em 6 horas deixava até seis horas de trabalho
+ * sem cópia nenhuma. Não entra na retenção porque não tem data no nome.
+ */
+const ULTIMO = `${PREFIXO}ultimo.json`;
+let cronometroMudanca = null;
+let emSnapshot = false;
+let fila = Promise.resolve();
+
+async function snapshotUltimo({ dados } = {}) {
+  if (emSnapshot) return { ok: false, erro: "já gravando" };
+  emSnapshot = true;
+  try {
+    const repo = dados || require("./dados").usar();
+    const exportado = await repo.exportar();
+    const conteudo = JSON.stringify(
+      { versaoBackup: VERSAO_BACKUP, geradoEm: agora(), motivo: "continuo", origem: repo.tipo, ...exportado },
+      null,
+      2
+    );
+    const esperado = contagensDe(exportado);
+    const resultados = [];
+    for (const destino of destinos()) {
+      try {
+        await destino.gravar(ULTIMO, conteudo);
+        conferir(await destino.ler(ULTIMO), esperado);
+        resultados.push({ tipo: destino.tipo, ok: true });
+      } catch (err) {
+        resultados.push({ tipo: destino.tipo, ok: false, erro: err.message });
+      }
+    }
+    const ok = resultados.length > 0 && resultados.every((r) => r.ok);
+    if (!ok) console.error("[tag.go] cópia contínua com falha:", JSON.stringify(resultados));
+    return { ok, destinos: resultados };
+  } catch (err) {
+    console.error("[tag.go] cópia contínua falhou:", err.message);
+    return { ok: false, erro: err.message };
+  } finally {
+    emSnapshot = false;
+  }
+}
+
+/**
+ * Chamado a cada salvamento. Espera o movimento acalmar (uma contagem tem dezenas
+ * de cliques) e só então grava — evita regravar o arquivo inteiro a cada tecla.
+ */
+function agendarSnapshot(atrasoMs = config.backupAposMudancaMs) {
+  if (cronometroMudanca) clearTimeout(cronometroMudanca);
+  cronometroMudanca = setTimeout(() => {
+    cronometroMudanca = null;
+    fila = fila.then(() => snapshotUltimo()).catch(() => {});
+  }, atrasoMs);
+  cronometroMudanca.unref();
+  // A mãe (todos os módulos) segue a mesma mudança, com um atraso maior: ela
+  // inclui arquivos de módulos e não precisa ser regravada a cada clique.
+  agendarMae();
+}
+
+/* ------------------------- Backup-mãe (todos os módulos) ------------------------- */
+
+let cronometroMae = null;
+let emMae = false;
+
+/**
+ * Grava a mãe em cada destino: a base, o Financeiro, o Time.go e o resto de
+ * DATA_DIR, num arquivo só. Sem credenciais bancárias — é automática.
+ */
+async function gravarMae({ dados } = {}) {
+  if (emMae) return { ok: false, erro: "já gravando" };
+  emMae = true;
+  try {
+    const repo = dados || require("./dados").usar();
+    const exportado = await repo.exportar();
+    const texto = backupCompleto.gerarMae({
+      dataDir: config.dataDir,
+      exportado,
+      versao: require("../package.json").version,
+    });
+    const resultados = [];
+    for (const destino of destinos()) {
+      try {
+        await destino.gravar(backupCompleto.NOME_MAE, texto);
+        const lido = await destino.ler(backupCompleto.NOME_MAE);
+        if (lido.length !== texto.length) throw new Error("a cópia gravada não confere");
+        resultados.push({ tipo: destino.tipo, ok: true, bytes: texto.length });
+      } catch (err) {
+        resultados.push({ tipo: destino.tipo, ok: false, erro: err.message });
+      }
+    }
+    const ok = resultados.length > 0 && resultados.every((r) => r.ok);
+    if (!ok) console.error("[tag.go] backup-mãe com falha:", JSON.stringify(resultados));
+    return { ok, destinos: resultados, geradoEm: new Date().toISOString() };
+  } catch (err) {
+    console.error("[tag.go] backup-mãe falhou:", err.message);
+    return { ok: false, erro: err.message };
+  } finally {
+    emMae = false;
+  }
+}
+
+function agendarMae(atrasoMs = 60000) {
+  if (cronometroMae) clearTimeout(cronometroMae);
+  cronometroMae = setTimeout(() => {
+    cronometroMae = null;
+    gravarMae().catch(() => {});
+  }, atrasoMs);
+  cronometroMae.unref();
+}
+
+/* ------------------------------ Restauração ------------------------------ */
+
+/**
+ * Lê um backup de qualquer destino, confere a forma e troca a base. Antes de
+ * trocar, tira um backup de segurança da base atual com hora no nome: se a
+ * restauração estiver errada, o que havia antes continua lá.
+ */
+async function restaurar({ nome, dados } = {}) {
+  if (!nome || !/^taggo-backup-[\w.-]+\.json$/.test(nome)) {
+    return { ok: false, erro: "Nome de backup inválido." };
+  }
+  let exportado = null;
+  let origem = null;
+  for (const destino of destinos()) {
+    try {
+      const bruto = await destino.ler(nome);
+      exportado = JSON.parse(bruto);
+      origem = destino.tipo;
+      break;
+    } catch {
+      // não está neste destino: tenta o próximo
+    }
+  }
+  if (!exportado) return { ok: false, erro: "Não encontrei esse backup em nenhum destino." };
+  if (typeof exportado.versaoBackup !== "number" || !Array.isArray(exportado.funcionarios)) {
+    return { ok: false, erro: "Esse arquivo não é um backup do Tag.go." };
+  }
+
+  const repo = dados || require("./dados").usar();
+  const seguranca = await executar({ motivo: "antes-restauracao", dados: repo });
+  if (!seguranca.ok) {
+    return { ok: false, erro: "Não consegui guardar a base atual antes de restaurar. Nada foi trocado." };
+  }
+
+  await repo.restaurarBackup(exportado);
+  return {
+    ok: true,
+    origem,
+    segurancaEm: seguranca.registro && seguranca.registro.arquivo,
+    contagens: contagensDe(exportado),
+  };
+}
+
+/** Lista o que existe em cada destino, do mais novo para o mais antigo. */
+async function listar() {
+  const saida = [];
+  for (const destino of destinos()) {
+    let arquivos = [];
+    let erro = null;
+    try {
+      arquivos = (await destino.listar())
+        .map((a) => ({ ...a, tamanho: tamanhoLegivel(a.bytes) }))
+        .sort((a, b) => b.nome.localeCompare(a.nome));
+    } catch (err) {
+      erro = err.message;
+    }
+    saida.push({
+      tipo: destino.tipo,
+      dir: destino.onde,
+      quantidade: arquivos.length,
+      arquivos,
+      erro,
+    });
+  }
+  return saida;
+}
+
+/**
+ * O painel de Configurações mostra isto. Os nomes dos campos vêm de quando só
+ * existia pasta, e continuam: `localDir` é o destino principal e `nuvemDir` o de
+ * fora — o que muda entre a cozinha e o Firebase é o que cada um aponta.
+ */
+function estado() {
+  const ativos = destinos();
+  const principal = ativos[0] || null;
+  const fora = ativos.find((d) => d.tipo === "nuvem") || null;
+  return {
+    ...estadoAtual,
+    cadaHoras: config.backupCadaHoras,
+    retencao: config.retencao,
+    naNuvem: config.db === "firestore",
+    nuvemAtiva: Boolean(fora),
+    nuvemDir: fora ? fora.onde : null,
+    localDir: principal ? principal.onde : null,
+  };
+}
+
+/** Liga o backup automático: um no início e depois a cada X horas. */
+function iniciarAutomatico() {
+  if (cronometro) return;
+  // Cada salvamento agenda a cópia contínua (ver agendarSnapshot)
+  if (config.db !== "firestore") store.aoSalvar(() => agendarSnapshot());
+  // Espera um instante para o servidor terminar de subir antes do primeiro
+  setTimeout(() => executar({ motivo: "automatico-inicio" }), 4000).unref();
+  // A mãe também sai ao subir: se a casa ficou sem mudanças, ela já existe lá fora.
+  setTimeout(() => gravarMae().catch(() => {}), 20000).unref();
+  cronometro = setInterval(
+    () => executar({ motivo: "automatico" }),
+    Math.max(1, config.backupCadaHoras) * 60 * 60 * 1000
+  );
+  cronometro.unref();
+}
+
+function pararAutomatico() {
+  if (cronometro) clearInterval(cronometro);
+  cronometro = null;
+}
+
+module.exports = {
+  executar,
+  snapshotUltimo,
+  agendarSnapshot,
+  gravarMae,
+  agendarMae,
+  restaurar,
+  ULTIMO,
+  listar,
+  estado,
+  iniciarAutomatico,
+  pararAutomatico,
+  decidirRetencao,
+  nomeDoArquivo,
+  VERSAO_BACKUP,
+  PREFIXO,
+};

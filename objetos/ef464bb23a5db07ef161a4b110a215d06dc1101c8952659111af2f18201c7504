@@ -1,0 +1,191 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  CONECTFOOD — o registro de módulos
+ * ============================================================
+ *
+ * A cabeça da plataforma. É aqui que um módulo diz quem é, o que acrescenta à
+ * interface, que rotas pendura na API e que permissões precisa que existam.
+ *
+ * ------------------------------------------------------------
+ * POR QUE MÓDULOS DENTRO DE UM SERVIDOR, E NÃO QUATRO SERVIDORES
+ *
+ * A alternativa óbvia seria cada módulo ser um programa próprio, com porta e
+ * instalação próprias. Parece mais limpo e cobra caro em uso real: quatro
+ * serviços do Windows, quatro endereços, **quatro logins** para a mesma pessoa,
+ * e quatro bancos separados.
+ *
+ * E o módulo que junta tudo — o de análise, que é o destino de toda essa
+ * história — teria que puxar dado de três processos vizinhos por API, com
+ * autenticação entre eles. Seria um problema de sistema distribuído inventado
+ * dentro de uma cozinha.
+ *
+ * Com módulos dentro de um servidor: um login, um banco, um backup, um serviço
+ * para monitorar. E a análise lê a mesma base, como qualquer outra consulta.
+ *
+ * O preço é real e está administrado abaixo: um módulo quebrado não pode
+ * derrubar a plataforma.
+ *
+ * ------------------------------------------------------------
+ * O QUE UM MÓDULO DECLARA
+ *
+ *   id          curto e estável. Vira prefixo de permissão e chave de licença.
+ *   nome        como aparece para quem usa ("Tag.go")
+ *   descricao   uma linha, para a tela de módulos
+ *   versao      a do módulo, que não precisa acompanhar a da plataforma
+ *   permissoes  grupos de permissão que ele acrescenta ao catálogo
+ *   abas        o que ele põe no menu
+ *   rotas       [{ caminho: "/api/products", router }]
+ *
+ * Nada aqui importa arquivo de módulo nenhum. Quem conhece os módulos é a
+ * lista em src/modulos/index.js — este arquivo só sabe a FORMA de um módulo,
+ * e é isso que permite acrescentar o Spec.go sem tocar na plataforma.
+ */
+
+const registrados = new Map();
+const falhos = [];
+
+/** Id curto, minúsculo, sem espaço: ele vira prefixo de permissão e chave. */
+const ID_VALIDO = /^[a-z][a-z0-9-]{1,23}$/;
+
+function conferir(modulo) {
+  if (!modulo || typeof modulo !== "object") return "módulo não é um objeto";
+  if (!ID_VALIDO.test(String(modulo.id || ""))) {
+    return `id "${modulo.id}" inválido (minúsculas, de 2 a 24 caracteres)`;
+  }
+  if (!String(modulo.nome || "").trim()) return "módulo sem nome";
+  if (modulo.rotas && !Array.isArray(modulo.rotas)) return "rotas precisa ser uma lista";
+  if (modulo.abas && !Array.isArray(modulo.abas)) return "abas precisa ser uma lista";
+  if (modulo.permissoes && !Array.isArray(modulo.permissoes)) {
+    return "permissoes precisa ser uma lista de grupos";
+  }
+  return null;
+}
+
+/**
+ * Põe um módulo de pé.
+ *
+ * UM MÓDULO QUEBRADO NÃO DERRUBA A PLATAFORMA. Ele é anotado em `falhos`, a
+ * tela de módulos mostra o que houve, e o resto do sistema sobe sem ele.
+ *
+ * Esse é o preço de ter tudo num servidor só, e pagá-lo aqui é o que torna a
+ * escolha defensável: sem isso, um erro de digitação num módulo novo deixaria
+ * a cozinha inteira sem sistema no meio do serviço — por causa de uma tela que
+ * ninguém estava usando.
+ */
+function registrar(modulo) {
+  const erro = conferir(modulo);
+  if (erro) {
+    falhos.push({ id: (modulo && modulo.id) || "?", erro });
+    console.error(`[conectfood] módulo recusado: ${erro}`);
+    return false;
+  }
+  if (registrados.has(modulo.id)) {
+    falhos.push({ id: modulo.id, erro: "já existe um módulo com esse id" });
+    console.error(`[conectfood] módulo duplicado: ${modulo.id}`);
+    return false;
+  }
+
+  registrados.set(modulo.id, {
+    id: modulo.id,
+    nome: modulo.nome,
+    descricao: modulo.descricao || "",
+    versao: modulo.versao || "0.0.0",
+    permissoes: modulo.permissoes || [],
+    abas: modulo.abas || [],
+    rotas: modulo.rotas || [],
+    /** Permissão sem a qual o cartão nem aparece (ver src/modulos/fin.js). */
+    permissao: modulo.permissao || null,
+  });
+  return true;
+}
+
+/**
+ * Pendura as rotas de todos os módulos no servidor.
+ *
+ * A ORDEM DE REGISTRO É A ORDEM DE RESOLUÇÃO no Express, e isso importa: uma
+ * rota genérica registrada antes de uma específica engole a específica. Por
+ * isso os caminhos mais compridos vão primeiro — `/api/relatorios/analise`
+ * antes de `/api`, sempre, independentemente da ordem em que os módulos foram
+ * declarados.
+ */
+function montarRotas(app, { portao = null } = {}) {
+  const todas = [];
+  for (const modulo of registrados.values()) {
+    for (const rota of modulo.rotas) {
+      if (!rota || !rota.caminho || !rota.router) {
+        falhos.push({ id: modulo.id, erro: "rota sem caminho ou sem router" });
+        continue;
+      }
+      todas.push({ ...rota, modulo: modulo.id });
+    }
+  }
+
+  todas.sort((a, b) => b.caminho.length - a.caminho.length);
+
+  for (const rota of todas) {
+    /**
+     * O PORTÃO DO MÓDULO, ANTES DO ROTEADOR DELE.
+     *
+     * Esconder a aba na tela é conveniência — quem souber o endereço da API
+     * chamaria direto. A trava que vale é esta, e ela fica aqui, no lugar em
+     * que a plataforma pendura as rotas, e não dentro de cada roteador.
+     *
+     * A diferença não é de estilo. Dentro dos roteadores, cada módulo novo
+     * precisaria lembrar de se trancar, e esquecer uma linha produziria um
+     * módulo aberto para todo mundo — sem erro, sem aviso, e sem jeito de
+     * descobrir a não ser testando à mão. Aqui o portão é automático: quem
+     * declara uma rota ganha a trava junto.
+     */
+    if (portao) app.use(rota.caminho, portao(rota.modulo));
+    app.use(rota.caminho, rota.router);
+  }
+  return todas.length;
+}
+
+/**
+ * O catálogo de permissões dos módulos, para a plataforma juntar ao dela.
+ *
+ * Cada módulo traz os grupos como eles aparecem na tela de perfis. A
+ * plataforma não sabe o que é "porcionar" — quem sabe é o módulo de estoque, e
+ * é ele que diz.
+ */
+function permissoes() {
+  return [...registrados.values()].flatMap((m) => m.permissoes);
+}
+
+/** As abas do menu, de todos os módulos, na ordem em que foram declaradas. */
+function abas() {
+  return [...registrados.values()].flatMap((m) =>
+    m.abas.map((aba) => ({ ...aba, modulo: m.id }))
+  );
+}
+
+/** O que a tela de módulos mostra: quem está de pé e quem não subiu. */
+function listar() {
+  return {
+    ativos: [...registrados.values()].map((m) => ({
+      id: m.id,
+      nome: m.nome,
+      descricao: m.descricao,
+      versao: m.versao,
+      abas: m.abas.length,
+      rotas: m.rotas.length,
+      permissao: m.permissao,
+    })),
+    falhos: falhos.slice(),
+  };
+}
+
+function temModulo(id) {
+  return registrados.has(id);
+}
+
+/** Só para os testes: devolve o registro ao estado inicial. */
+function zerar() {
+  registrados.clear();
+  falhos.length = 0;
+}
+
+module.exports = { registrar, montarRotas, permissoes, abas, listar, temModulo, zerar };

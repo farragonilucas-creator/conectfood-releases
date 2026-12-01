@@ -1,0 +1,130 @@
+/* Funções pequenas usadas por todas as telas. */
+
+export function toISODate(d) {
+  const data = d instanceof Date ? d : new Date(d);
+  return new Date(data.getTime() - data.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+export function hoje() {
+  return toISODate(new Date());
+}
+
+export function somarDias(dataISO, dias) {
+  const d = new Date(`${dataISO}T00:00:00`);
+  d.setDate(d.getDate() + Number(dias || 0));
+  return toISODate(d);
+}
+
+export function diasEntre(deISO, ateISO) {
+  const a = new Date(`${deISO}T00:00:00`);
+  const b = new Date(`${ateISO}T00:00:00`);
+  return Math.round((b - a) / 86400000);
+}
+
+export function formatBR(iso) {
+  if (!iso) return "—";
+  const [y, m, d] = String(iso).split("-");
+  return `${d}/${m}/${y}`;
+}
+
+export function dataHoraBR(iso) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+}
+
+export function statusValidade(validadeISO, referenciaISO = hoje()) {
+  const dif = diasEntre(referenciaISO, validadeISO);
+  if (dif < 0) return "vencida";
+  if (dif <= 1) return "atencao";
+  return "fresca";
+}
+
+export function esc(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+export function brl(n) {
+  return (Number(n) || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
+/** Quantidade sem zeros à direita inúteis: 2.500 -> 2,5 */
+export function qtdBR(n) {
+  const v = Number(n) || 0;
+  return v.toLocaleString("pt-BR", { maximumFractionDigits: 3 });
+}
+
+export function el(id) {
+  return document.getElementById(id);
+}
+
+/** Aviso rápido no rodapé — some sozinho. */
+let toastTimer = null;
+export function toast(mensagem, tipo = "ok") {
+  const t = el("toast");
+  t.textContent = mensagem;
+  t.className = `on ${tipo === "ok" ? "" : tipo}`.trim();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    t.className = "";
+  }, tipo === "error" ? 5200 : 3200);
+}
+
+export function debounce(fn, ms = 220) {
+  let id;
+  return (...args) => {
+    clearTimeout(id);
+    id = setTimeout(() => fn(...args), ms);
+  };
+}
+
+/** CSV com ponto e vírgula e BOM: abre certinho no Excel em português. */
+export function baixarCSV(nomeArquivo, linhas) {
+  const csv = linhas
+    .map((l) => l.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(";"))
+    .join("\r\n");
+  const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = nomeArquivo;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export const CONSERVACOES = [
+  { id: "refrigerado", label: "Refrigerado", icon: "❄" },
+  { id: "congelado", label: "Congelado", icon: "🧊" },
+  { id: "seco", label: "Seco / Ambiente", icon: "☀" },
+];
+
+/**
+ * Cores dos estados, na paleta oficial da Rito (ver public/tema.css):
+ * Pistache para o que está em ordem, Cappuccino para o que pede atenção e
+ * Fruto para o que já venceu. Os tons de texto são as variantes escurecidas,
+ * porque Pistache e Cappuccino puros não têm contraste suficiente para leitura.
+ */
+export const STATUS_META = {
+  fresca: { label: "Fresca", color: "#4f6135", bg: "#e9efe2" },
+  atencao: { label: "Vence em breve", color: "#7a5a2e", bg: "#f3e6cf" },
+  vencida: { label: "Vencida", color: "#661d29", bg: "#f6e3e5" },
+};
+
+/** Paleta da marca, para quando o JS precisa da cor direto. */
+export const MARCA = {
+  expresso: "#000000",
+  buttercream: "#f9f0e0",
+  cappuccino: "#b99064",
+  cappuccinoTexto: "#7a5a2e",
+  grao: "#341e14",
+  fruto: "#661d29",
+  pistache: "#6b8149",
+  pistacheTexto: "#4f6135",
+  nevoa: "#e2e6e2",
+};
+
+/** Símbolo da marca, para estados vazios e para a etiqueta impressa. */
+export function simbolo(classe = "simbolo") {
+  return `<img class="${classe}" src="marca/simbolo.png" alt="" />`;
+}

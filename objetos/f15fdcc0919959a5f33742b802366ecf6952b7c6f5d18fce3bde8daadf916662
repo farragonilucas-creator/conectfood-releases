@@ -1,0 +1,61 @@
+"use strict";
+
+// Utilitários de data/hora — tudo em horário local (America/Sao_Paulo)
+const pad = n => String(n).padStart(2, '0');
+
+function dataStr(d = new Date()) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+function horaStr(d = new Date()) {
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function hm2min(s) {
+  if (!s) return null;
+  const [h, m] = String(s).split(':').map(Number);
+  return h * 60 + (m || 0);
+}
+function min2hm(m) {
+  if (m == null || isNaN(m)) return '';
+  const s = m < 0 ? '-' : '';
+  m = Math.abs(Math.round(m));
+  return s + pad(Math.floor(m / 60)) + ':' + pad(m % 60);
+}
+function parseData(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+function addDias(s, n) {
+  const d = parseData(s);
+  d.setDate(d.getDate() + n);
+  return dataStr(d);
+}
+// 0 = domingo ... 6 = sábado
+function diaSemana(s) { return parseData(s).getDay(); }
+function diasDoMes(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  const n = new Date(y, m, 0).getDate();
+  return Array.from({ length: n }, (_, i) => `${ym}-${pad(i + 1)}`);
+}
+// semana de trabalho = segunda a domingo
+function segundaDaSemana(s) {
+  const w = diaSemana(s);
+  return addDias(s, w === 0 ? -6 : 1 - w);
+}
+function mesAnterior(ym) {
+  let [y, m] = ym.split('-').map(Number);
+  m--; if (m === 0) { m = 12; y--; }
+  return `${y}-${pad(m)}`;
+}
+function proximoMes(ym) {
+  let [y, m] = ym.split('-').map(Number);
+  m++; if (m === 13) { m = 1; y++; }
+  return `${y}-${pad(m)}`;
+}
+// minuto "absoluto" alinhado à meia-noite local (sem horário de verão no Brasil desde 2019)
+function tsMin(data, hora) {
+  const [y, m, d] = data.split('-').map(Number);
+  return Date.UTC(y, m - 1, d) / 60000 + hm2min(hora);
+}
+const DIAS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+
+module.exports = { pad, dataStr, horaStr, hm2min, min2hm, parseData, addDias, diaSemana, diasDoMes, segundaDaSemana, mesAnterior, proximoMes, tsMin, DIAS };

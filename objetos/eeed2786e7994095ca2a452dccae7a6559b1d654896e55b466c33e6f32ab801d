@@ -1,0 +1,162 @@
+"use strict";
+
+/**
+ * A LOGO DA LOJA — a marca de quem usa o sistema.
+ *
+ * O Tag.go é vendido por licença, e cada casa que o instala tem a própria marca.
+ * A etiqueta é o pedaço do sistema que sai da cozinha e vai parar na mão de
+ * fornecedor, de auditoria e de vigilância sanitária — é ela que precisa dizer
+ * de quem é a operação.
+ *
+ * ONDE A LOGO ENTRA, E POR QUE NÃO APERTA NADA. A etiqueta de 60×60 mm já está
+ * cheia: nome, dados, régua, validade, código e QR disputam cada milímetro. Mas
+ * o canto superior esquerdo já imprimia a palavra "Tag.go" — e é exatamente esse
+ * espaço que a logo ocupa. Nenhum campo encolhe, nenhum dado sai. O Tag.go passa
+ * a aparecer pequeno do lado, que é o acordo certo: a casa em destaque, o
+ * fornecedor com crédito discreto.
+ *
+ * ------------------------------------------------------------------
+ * DUAS FORMAS DA MESMA IMAGEM, E O MOTIVO DE GUARDAR AS DUAS
+ *
+ *   `png`   colorida, para tela e para o cabeçalho de relatório.
+ *   `bits`  preto e branco puro, uma grade de "0" e "1", para IMPRIMIR.
+ *
+ * Impressora térmica não tem tinta e não tem cinza: cada ponto queima ou não
+ * queima. Mandar uma imagem colorida e esperar que o driver resolva é o caminho
+ * mais curto para uma mancha preta no lugar da marca — o cinza-claro de um
+ * degradê vira preto sólido em metade dos drivers e some por completo na outra.
+ * Decidir o limiar aqui, uma vez, com prévia na tela, é o que garante que o que
+ * a pessoa viu é o que sai no papel.
+ *
+ * ------------------------------------------------------------------
+ * A CONVERSÃO ACONTECE NO NAVEGADOR, e isso é decisão, não preguiça.
+ *
+ * O sistema tem quatro dependências no total, e nenhuma delas lê imagem. Trazer
+ * uma biblioteca de processamento de imagem para o servidor — que compila código
+ * nativo, pesa dezenas de megabytes e precisaria funcionar igual no Windows da
+ * cozinha e na Cloud Function — seria o maior acréscimo de peso da história
+ * deste projeto, para uma tarefa que o `<canvas>` de qualquer navegador faz.
+ *
+ * Então o navegador redimensiona, converte e manda pronto. Este módulo NÃO
+ * confia no que chega: ele confere formato, dimensão e tamanho, porque quem
+ * manda para a rota pode não ser a tela.
+ */
+
+const { texto } = require("./util");
+
+/**
+ * A altura da logo em pontos de impressão.
+ *
+ * Impressora térmica de 203 dpi grava 8 pontos por milímetro. 40 pontos são
+ * 5 mm — a altura do cabeçalho da etiqueta. Fixar a altura (e deixar a largura
+ * seguir a proporção) é o que faz logos de formatos diferentes ocuparem sempre
+ * a mesma faixa, em vez de uma marca quadrada empurrar o nome do produto para
+ * baixo e uma comprida ficar perdida no canto.
+ */
+const ALTURA_PONTOS = 40;
+
+/** 22 mm de largura máxima. Passando disso, encosta no código da etiqueta. */
+const LARGURA_MAXIMA_PONTOS = 176;
+
+/** O PNG de exibição. 200 KB é folgado para uma marca e cabe em qualquer base. */
+const PNG_MAXIMO_BYTES = 200 * 1024;
+
+const PREFIXO_PNG = "data:image/png;base64,";
+
+/**
+ * Confere e normaliza o que veio da tela.
+ *
+ * Devolve `{ logo }` quando está bom e `{ erro }` quando não está. Nunca lança:
+ * logo torta é erro de quem enviou, não defeito do servidor, e a tela precisa
+ * receber uma frase que explique o que houve.
+ */
+function conferir(bruto) {
+  if (bruto === null) return { logo: null };
+  if (!bruto || typeof bruto !== "object") return { erro: "Logo em formato inesperado." };
+
+  const largura = Number(bruto.largura);
+  const altura = Number(bruto.altura);
+
+  if (!Number.isInteger(altura) || altura !== ALTURA_PONTOS) {
+    return { erro: `A logo precisa ter ${ALTURA_PONTOS} pontos de altura.` };
+  }
+  if (!Number.isInteger(largura) || largura < 8 || largura > LARGURA_MAXIMA_PONTOS) {
+    return { erro: `A largura da logo precisa ficar entre 8 e ${LARGURA_MAXIMA_PONTOS} pontos.` };
+  }
+
+  const bits = bruto.bits;
+  if (!Array.isArray(bits) || bits.length !== altura) {
+    return { erro: "O desenho da logo não bate com a altura informada." };
+  }
+  for (const linha of bits) {
+    if (typeof linha !== "string" || linha.length !== largura) {
+      return { erro: "O desenho da logo não bate com a largura informada." };
+    }
+    if (!/^[01]+$/.test(linha)) {
+      return { erro: "O desenho da logo tem pontos que não são preto nem branco." };
+    }
+  }
+
+  /**
+   * Grade toda branca é o resultado silencioso de um logo claro demais.
+   *
+   * Sem esta checagem, a pessoa envia uma marca em cinza-claro ou em branco
+   * sobre transparente, vê "salvo com sucesso", e descobre na impressora que a
+   * etiqueta saiu com um vazio no lugar da marca — sem nada que explique.
+   */
+  if (!bits.some((linha) => linha.includes("1"))) {
+    return {
+      erro:
+        "A logo ficou toda em branco depois da conversão. Isso acontece com marcas " +
+        "muito claras ou em degradê — tente uma versão sólida, escura sobre fundo claro.",
+    };
+  }
+
+  const png = texto(bruto.png);
+  if (png) {
+    if (!png.startsWith(PREFIXO_PNG)) return { erro: "A prévia da logo precisa ser um PNG." };
+    /** base64 cresce 4/3 sobre o original — a conta desfaz isso para medir o real. */
+    const bytes = Math.floor(((png.length - PREFIXO_PNG.length) * 3) / 4);
+    if (bytes > PNG_MAXIMO_BYTES) {
+      return { erro: "A imagem da logo ficou grande demais. Use uma versão menor que 200 KB." };
+    }
+  }
+
+  return {
+    logo: {
+      nome: texto(bruto.nome).slice(0, 80) || "logo",
+      largura,
+      altura,
+      bits: bits.slice(),
+      png: png || "",
+      enviadaEm: new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * A logo guardada, ou null. Serve de porta única: nenhuma parte do sistema lê
+ * `cfg.logoLoja` direto, então uma base antiga ou um campo meio gravado não vira
+ * etiqueta quebrada — vira etiqueta sem logo, que é o que já funcionava.
+ */
+function daConfig(cfg) {
+  const guardada = cfg && cfg.logoLoja;
+  if (!guardada) return null;
+  const { logo } = conferir(guardada);
+  return logo || null;
+}
+
+/** A largura que a logo ocupa em milímetros, para o layout da etiqueta. */
+function larguraMm(logo, alturaMm) {
+  if (!logo) return 0;
+  return (logo.largura / logo.altura) * alturaMm;
+}
+
+module.exports = {
+  conferir,
+  daConfig,
+  larguraMm,
+  ALTURA_PONTOS,
+  LARGURA_MAXIMA_PONTOS,
+  PNG_MAXIMO_BYTES,
+};

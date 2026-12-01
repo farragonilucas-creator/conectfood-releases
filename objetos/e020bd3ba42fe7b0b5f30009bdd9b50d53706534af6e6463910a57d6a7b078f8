@@ -1,0 +1,85 @@
+/* Estado compartilhado entre as telas + carregamento dos dados. */
+
+import { api } from "./api.js";
+
+export const estado = {
+  usuario: null,
+  nomeSistema: "Tag.go",
+  produtos: [],
+  categorias: [],
+  /** Onde a mercadoria fica guardada. Ver src/local.js. */
+  locais: [],
+  fornecedores: [],
+  etiquetas: [],
+  funcionarios: [],
+  /** Os perfis de acesso. A tela de funcionários precisa deles para escolher. */
+  perfis: [],
+  recebimentos: [],
+  contagens: [],
+  resumo: null,
+  abaAtual: "dashboard",
+  /** Sobe a cada recarga — as telas usam para saber se o que têm em mão envelheceu. */
+  versao: 0,
+};
+
+export function ehAdmin() {
+  return Boolean(estado.usuario && estado.usuario.cargo === "admin");
+}
+
+/**
+ * A tela pergunta isso antes de mostrar botão ou aba. É conveniência, não
+ * segurança: a decisão que vale é a do servidor, em cada rota. Esconder o botão
+ * evita frustrar quem não pode; não impede quem quer burlar.
+ */
+estado.pode = function pode(permissao) {
+  const lista = (estado.usuario && estado.usuario.permissoes) || [];
+  return lista.includes(permissao);
+};
+
+export function acharProduto(id) {
+  return estado.produtos.find((p) => p.id === id) || null;
+}
+
+export function acharCategoria(id) {
+  return estado.categorias.find((c) => c.id === id) || null;
+}
+
+export function acharFornecedor(id) {
+  return estado.fornecedores.find((f) => f.id === id) || null;
+}
+
+/** Carrega tudo o que a pessoa tem permissão de ver. */
+export async function carregarTudo() {
+  // Só pede o que a pessoa pode ver: pedir o que ela não pode geraria 403 e
+  // derrubaria o carregamento inteiro por um dado que ela nem usa.
+  const vazio = Promise.resolve([]);
+  const pedidos = [
+    estado.pode("produtos.ver") ? api.get("/api/products") : vazio,
+    api.get("/api/categorias"),
+    api.get("/api/locais"),
+    api.get("/api/fornecedores"),
+    api.get("/api/labels"),
+    api.get("/api/recebimentos"),
+    api.get("/api/contagens"),
+    api.get("/api/resumo"),
+    estado.pode("funcionarios.gerenciar") ? api.get("/api/employees") : vazio,
+    estado.pode("funcionarios.gerenciar") ? api.get("/api/employees/opcoes") : vazio,
+  ];
+  const [produtos, categorias, locais, fornecedores, etiquetas, recebimentos, contagens, resumo, funcionarios, perfis] =
+    await Promise.all(pedidos);
+  estado.produtos = produtos;
+  estado.categorias = categorias;
+  estado.locais = locais;
+  estado.fornecedores = fornecedores;
+  estado.etiquetas = etiquetas;
+  estado.recebimentos = recebimentos;
+  estado.contagens = contagens;
+  estado.resumo = resumo;
+  estado.funcionarios = funcionarios;
+  estado.perfis = (perfis && perfis.perfis) || [];
+  estado.versao += 1;
+}
+
+export async function recarregarResumo() {
+  estado.resumo = await api.get("/api/resumo");
+}

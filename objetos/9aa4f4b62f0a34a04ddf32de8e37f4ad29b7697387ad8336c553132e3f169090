@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<meta name="theme-color" content="#000000" />
+<title>Tag.go · Controle de cozinha</title>
+<link rel="icon" href="marca/favicon.svg" type="image/svg+xml" />
+<link rel="icon" href="marca/icone-32.png" sizes="32x32" />
+<link rel="apple-touch-icon" href="marca/icone-180.png" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="tema.css" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+<!-- ---------------- LOGIN ---------------- -->
+<div id="login-screen">
+  <div class="login-card">
+    <!--
+      QUEM SE APRESENTA NO LOGIN É A PLATAFORMA, NÃO O MÓDULO.
+
+      Era o Tag.go aqui, e deixou de fazer sentido: quem entra não entra no
+      Tag.go, entra no ConectFOOD — e de lá escolhe o módulo. Com a marca do
+      módulo na porta, a tela seguinte (a de módulos) parecia uma camada a mais
+      sem motivo, e a pergunta "por que o sistema tem dois nomes" não tinha
+      resposta nenhuma na tela.
+
+      A marca do Tag.go não sumiu: ela está no menu lateral, DENTRO do módulo,
+      que é onde ela é verdade. Ver .side-brand.
+
+      O hexágono é desenhado em CSS (clip-path), não é arquivo: é um pedido a
+      menos numa tela que precisa aparecer rápido, e que o navegador refaria a
+      cada login.
+    -->
+    <div class="login-marca">
+      <span class="cf-ponto" role="img" aria-label="ConectFOOD"></span>
+      <!--
+        A palavra-marca é TEXTO, não imagem: sai nítida em qualquer tela,
+        acompanha o zoom de quem enxerga pouco e é lida por leitor de tela. Uma
+        imagem borraria no tablet e não diria nada a quem não enxerga.
+      -->
+      <div class="cf-palavra"><span class="cf-conect">Conect</span><span class="cf-food">FOOD</span></div>
+    </div>
+    <div class="rotulo">Gestão de cozinha, de ponta a ponta.</div>
+    <div class="pin-display empty" id="pinDisplay">digite seu código</div>
+    <div class="pin-error" id="pinError"></div>
+    <div class="keypad">
+      <button type="button" data-k="1">1</button><button type="button" data-k="2">2</button><button type="button" data-k="3">3</button>
+      <button type="button" data-k="4">4</button><button type="button" data-k="5">5</button><button type="button" data-k="6">6</button>
+      <button type="button" data-k="7">7</button><button type="button" data-k="8">8</button><button type="button" data-k="9">9</button>
+      <button type="button" class="wide" id="pinClear">limpar</button><button type="button" data-k="0">0</button><button type="button" class="wide" id="pinBack">apagar</button>
+    </div>
+    <button type="button" class="keypad enter" id="pinEnter" style="width:100%;margin-top:9px;height:52px;border-radius:var(--raio-grande);" disabled>Entrar</button>
+    <!--
+      O POSTO DE PONTO NA PORTA. Quem chega para trabalhar não entra no sistema:
+      bate o ponto e vai. Por isso o atalho fica aqui, antes do login, e o posto
+      se identifica pelo mesmo código de acesso (ver src/routes/ponto.js).
+    -->
+    <a href="/ponto/posto.html" id="abrirPosto" style="display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:9px;height:48px;border-radius:var(--raio-grande);border:1px solid var(--line);color:var(--ink);text-decoration:none;font-weight:600;">🕘 Posto de ponto</a>
+  </div>
+</div>
+
+<!-- ------- TROCA OBRIGATÓRIA DO CÓDIGO PADRÃO ------- -->
+<div id="force-pin-screen">
+  <div class="force-card">
+    <h2>Troque o código do administrador</h2>
+    <div class="sub">
+      O sistema ainda está com o código padrão de fábrica. Antes de usar — e principalmente
+      antes de publicar isso na internet — escolha um código só seu.
+    </div>
+    <label class="field"><span>Código atual</span><input id="fp_atual" type="password" inputmode="numeric" autocomplete="off" /></label>
+    <label class="field"><span>Novo código (6 a 10 dígitos)</span><input id="fp_novo" type="password" inputmode="numeric" autocomplete="new-password" /></label>
+    <label class="field"><span>Confirmar novo código</span><input id="fp_conf" type="password" inputmode="numeric" autocomplete="new-password" /></label>
+    <div id="fp_msg"></div>
+    <button type="button" class="btn btn-primary" id="fp_salvar">Salvar e continuar</button>
+    <button type="button" class="btn btn-ghost" id="fp_sair" style="margin-top:9px;">Sair</button>
+  </div>
+</div>
+
+<!-- ------------- TELA INICIAL DO CONECTFOOD -------------
+     A plataforma. É daqui que se abre o Tag.go e, mais adiante, os outros
+     módulos. Ver public/js/views/launcher.js. -->
+<div id="launch-screen">
+  <div class="launch-card">
+    <header class="launch-topo">
+      <div class="launch-marca">
+        <span class="cf-ponto" aria-hidden="true"></span>
+        <div class="cf-palavra"><span class="cf-conect">Conect</span><span class="cf-food">FOOD</span></div>
+      </div>
+      <div class="launch-quem">
+        <b id="launchNome"></b>
+        <button type="button" id="launchSair">sair</button>
+      </div>
+    </header>
+
+    <!--
+      A PLATAFORMA TEM DUAS TELAS: os módulos e as pessoas.
+
+      Não é um menu: são duas, e um menu de duas abas é mais peso que ajuda. O
+      botão de Pessoas só aparece para quem pode configurar — ver
+      `desenharAbas` em js/views/launcher.js.
+    -->
+    <div id="launch-abas" class="no-print"></div>
+
+    <div id="launch-corpo"></div>
+    <div id="pessoas-corpo" hidden></div>
+    <div id="perfis-corpo" hidden></div>
+    <div id="config-corpo" hidden></div>
+  </div>
+</div>
+
+<!-- ---------------- APP ---------------- -->
+<div id="app-screen">
+  <button type="button" class="nav-abrir no-print" id="navAbrir" aria-label="Abrir menu" aria-expanded="false" aria-controls="sidebar">☰</button>
+  <div id="sideVeu" class="no-print"></div>
+
+  <aside id="sidebar" class="no-print">
+    <div class="side-brand">
+      <span class="simbolo" aria-hidden="true"></span>
+      <div class="palavra"><span class="tag">Tag</span><span class="go">.go</span></div>
+    </div>
+
+    <!--
+      A VOLTA PARA A PLATAFORMA.
+
+      Sem este botão, quem marcou "abrir direto no Tag.go" não tem como chegar
+      à tela de módulos nunca mais — só apagando o armazenamento do navegador.
+      Um atalho que não tem volta é uma armadilha.
+    -->
+    <button type="button" class="btn-plataforma" id="btnPlataforma" title="Voltar ao ConectFOOD">
+      <span class="ic" aria-hidden="true">⬡</span><span class="rot">ConectFOOD</span>
+    </button>
+
+    <!-- As setas ↑↓ andam pelo menu; Home e End vão para a primeira e a última.
+         Numa cozinha com teclado ligado ao tablet isso é mais rápido que apontar. -->
+    <nav id="mainNav" aria-label="Telas do sistema"></nav>
+
+    <div class="side-pe">
+      <div class="user-chip">
+        <div class="quem">
+          <b id="userNome"></b>
+          <span id="userCargo"></span>
+        </div>
+        <button type="button" id="btnLogout">sair</button>
+      </div>
+      <button type="button" class="btn-recolher" id="navRecolher" aria-pressed="false">
+        <span class="ic" aria-hidden="true">«</span><span class="rot">recolher menu</span>
+      </button>
+    </div>
+  </aside>
+
+  <main>
+    <section id="tab-dashboard"></section>
+    <section id="tab-etiquetas" hidden></section>
+    <section id="tab-recebimento" hidden></section>
+    <section id="tab-porcionamento" hidden></section>
+    <section id="tab-saida" hidden></section>
+    <section id="tab-contagem" hidden></section>
+    <section id="tab-produtos" hidden></section>
+    <section id="tab-cadastros" hidden></section>
+    <section id="tab-funcionarios" hidden></section>
+    <section id="tab-compras" hidden></section>
+    <section id="tab-relatorios" hidden></section>
+    <section id="tab-analise" hidden></section>
+    <section id="tab-config" hidden></section>
+  </main>
+</div>
+
+<div id="toast"></div>
+<div id="print-area"></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

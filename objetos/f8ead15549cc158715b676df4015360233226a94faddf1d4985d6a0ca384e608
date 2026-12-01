@@ -1,0 +1,416 @@
+"use strict";
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const local = require("../local");
+const { rota } = require("../rota");
+const { texto, num, qtd } = require("../util");
+
+const motivos = require("../motivos");
+const estoqueEtiquetas = require("../estoque-etiquetas");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+router.get(
+  "/",
+  rota(async (req, res) => {
+    res.json(await usar().contagens.listar({ limite: num(req.query.limite, 200) }));
+  })
+);
+
+/**
+ * Conferência física. Cada item vira um ajuste valorizado: a diferença entre o
+ * que o sistema tinha e o que foi contado é a FALTA (ou sobra) em reais —
+ * que é justamente o número que interessa numa cozinha.
+ */
+router.post(
+  "/",
+  auth.exigir("contagem.fazer"),
+  rota(async (req, res) => {
+    const { categoria, itens, observacao } = req.body || {};
+
+    if (!Array.isArray(itens) || itens.length === 0) {
+      return res.status(400).json({ error: "Nenhum item contado" });
+    }
+    if (itens.length > 2000) {
+      return res.status(400).json({ error: "Contagem grande demais — filtre por categoria." });
+    }
+
+    const limpos = [];
+    for (const item of itens) {
+      const productId = texto(item.productId);
+      if (!productId) continue;
+      const quantidadeContada = qtd(num(item.quantidadeContada, -1));
+      if (quantidadeContada < 0) {
+        return res.status(400).json({ error: "Há quantidade contada inválida na contagem" });
+      }
+      limpos.push({ productId, quantidadeContada });
+    }
+
+    const resultado = await usar().operacoes.contar({
+      categoria: texto(categoria) || "Todos",
+      observacao: texto(observacao),
+      responsavel: req.usuario.nome,
+      itens: limpos,
+    });
+
+    if (resultado.erro) return res.status(400).json({ error: resultado.erro });
+    res.json({ ok: true, registro: resultado.registro, products: resultado.produtos });
+  })
+);
+
+/**
+ * Excluir contagem desfaz os ajustes dela. Excluir sem desfazer seria pior que
+ * não excluir: o registro sumiria e a falta ficaria no estoque, sem nada
+ * explicando de onde veio.
+ */
+router.delete(
+  "/:id",
+  auth.exigir("contagem.excluir"),
+  rota(async (req, res) => {
+    const dados = usar();
+
+    /**
+     * Contagem POR ETIQUETA se desfaz de outro jeito: ela não ajustou quantidades,
+     * ela BAIXOU etiquetas. Desfazer é devolvê-las à circulação — o caminho antigo
+     * (reverter quantidade item a item) não encontraria nada para reverter e a
+     * exclusão passaria sem efeito, deixando as etiquetas fora para sempre.
+     */
+    const registro = await dados.contagens.achar(req.params.id);
+    if (registro && registro.tipo === "por-etiqueta") {
+      const ids = (registro.itens || []).map((i) => i.etiquetaId).filter(Boolean);
+      const r = await dados.operacoes.restaurarEtiquetas({
+        ids,
+        responsavel: req.usuario.nome,
+        motivo: `Contagem de ${String(registro.createdAt).slice(0, 10)} excluída`,
+      });
+      await dados.contagens.excluir(registro.id);
+      return res.json({
+        ok: true,
+        tipo: "por-etiqueta",
+        desfeitos: r.quantidade,
+        restauradas: r.quantidade,
+        estornos: [],
+      });
+    }
+
+    const resultado = await dados.operacoes.desfazerContagem({
+      id: req.params.id,
+      responsavel: req.usuario.nome,
+    });
+    if (resultado.erro) return res.status(404).json({ error: resultado.erro });
+    res.json({
+      ok: true,
+      estornos: resultado.estornos,
+      products: resultado.produtos,
+      desfeitos: resultado.estornos.length,
+    });
+  })
+);
+
+/**
+ * O QUE ESTÁ EM CIRCULAÇÃO, para a contagem começar sabendo o que procurar.
+ *
+ * Devolve as etiquetas ativas com valor, agrupadas por produto. É a lista contra a
+ * qual a equipe vai bipar — e é ela que, no fim, diz o que não apareceu.
+ */
+router.get(
+  "/em-circulacao",
+  auth.exigir("contagem.fazer"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const [etiquetas, produtos] = await Promise.all([
+      dados.etiquetas.listar({ limite: 5000 }),
+      dados.produtos.listar(),
+    ]);
+    const todasAtivas = etiquetas.filter((l) => !l.baixaEm);
+    const porId = new Map(produtos.map((p) => [p.id, p]));
+
+    /**
+     * CONTAR POR LOCAL — o motivo de o local existir.
+     *
+     * Contar estoque é uma pessoa numa sala, com o celular na mão, andando pela
+     * prateleira. Uma lista geral obriga a procurar cada item pela casa inteira,
+     * e o que estava na sala do lado acaba marcado como faltante: o sistema dá
+     * baixa em mercadoria que está bem ali, e o CMV da semana leva um susto que
+     * ninguém consegue explicar.
+     *
+     * `?localId=` filtra. `?localId=sem` traz as que ainda não têm local — as
+     * antigas, de antes desta mudança. Sem parâmetro, continua vindo tudo, que é
+     * o que a contagem geral usa.
+     */
+    const pedido = texto(req.query.localId);
+    const ativas = !pedido
+      ? todasAtivas
+      : pedido === "sem"
+        ? todasAtivas.filter((l) => !l.localId)
+        : todasAtivas.filter((l) => l.localId === pedido);
+
+    /**
+     * O RESUMO POR LOCAL VAI JUNTO, sempre sobre o total e não sobre o filtro.
+     *
+     * É o que a tela usa para montar a lista de salas com "142 itens" ao lado de
+     * cada uma — e para isso ela precisa dos números de TODAS, inclusive das que
+     * não estão sendo contadas agora.
+     */
+    const resumo = new Map();
+    for (const l of todasAtivas) {
+      const id = local.chaveDe(l);
+      const atual = resumo.get(id) || { localId: id || null, local: local.rotulo(l), quantidade: 0, valor: 0 };
+      atual.quantidade += 1;
+      atual.valor += estoqueEtiquetas.valorDaEtiqueta(l, porId.get(l.productId));
+      resumo.set(id, atual);
+    }
+
+    res.json({
+      etiquetas: ativas.map((l) => ({
+        ...l,
+        local: local.rotulo(l),
+        valor: estoqueEtiquetas.valorDaEtiqueta(l, porId.get(l.productId)),
+      })),
+      quantidade: ativas.length,
+      valorTotal: estoqueEtiquetas.valorTotal(ativas, produtos),
+      localEscolhido: pedido || null,
+      porLocal: [...resumo.values()]
+        .map((r) => ({ ...r, valor: Math.round(r.valor * 100) / 100 }))
+        .sort((a, b) => String(a.local).localeCompare(String(b.local), "pt-BR")),
+    });
+  })
+);
+
+/**
+ * FECHAR A CONTAGEM POR ETIQUETA.
+ *
+ * A regra é a que o Lucas descreveu, e ela é radical no bom sentido: **o que foi
+ * bipado fica no estoque; o que não foi, sai.** Não há ajuste de quantidade, não há
+ * "diferença" abstrata — há uma lista de unidades que ninguém encontrou, cada uma com
+ * nome, origem e valor.
+ *
+ * A diferença em relação à contagem antiga é o que se pode fazer com o resultado.
+ * Antes sobrava um número ("faltam R$ 340") que ninguém sabia explicar. Agora sobra
+ * uma lista: estas doze etiquetas sumiram, oito eram do mignon da nota 9001, e a
+ * pessoa que fechou a contagem disse que quatro tinham estragado.
+ *
+ * O motivo das não encontradas é escolhido EM BLOCO, e por etiqueta quando preciso —
+ * porque perguntar uma por uma com quarenta itens vira meia hora e ninguém faz duas
+ * vezes.
+ */
+router.post(
+  "/por-etiqueta",
+  auth.exigir("contagem.fazer"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+
+    const bipadas = new Set(
+      (Array.isArray(corpo.bipadas) ? corpo.bipadas : []).map((i) => texto(i)).filter(Boolean)
+    );
+
+    /**
+     * `motivoPadrao` vale para tudo que não apareceu, e `motivosPorEtiqueta` corrige
+     * as exceções. O padrão é consumo porque é o caso comum: alguém pegou e esqueceu
+     * de bipar. Chamar tudo de perda inflaria o desperdício com o que foi vendido.
+     */
+    const escolhaPadrao = motivos.normalizarMotivoDeBaixa(corpo.motivoPadrao || "consumo");
+    if (escolhaPadrao.erro) return res.status(400).json({ error: escolhaPadrao.erro });
+
+    const excecoes = new Map();
+    for (const [id, motivo] of Object.entries(corpo.motivosPorEtiqueta || {})) {
+      const escolha = motivos.normalizarMotivoDeBaixa(motivo);
+      if (escolha.erro) return res.status(400).json({ error: escolha.erro });
+      excecoes.set(texto(id), escolha);
+    }
+
+    const [etiquetas, produtos] = await Promise.all([
+      dados.etiquetas.listar({ limite: 5000 }),
+      dados.produtos.listar(),
+    ]);
+    const porId = new Map(produtos.map((p) => [p.id, p]));
+    const todasAtivas = etiquetas.filter((l) => !l.baixaEm);
+
+    /**
+     * ============================================================
+     * O ESCOPO DA CONTAGEM. Este é o ponto mais perigoso do sistema.
+     * ============================================================
+     *
+     * A regra desta rota é "o que não foi bipado, sai do estoque". Numa contagem
+     * geral isso está certo. Numa contagem DE UM LOCAL, aplicada à casa inteira,
+     * seria destruição: quem contou só a câmara fria fecharia a contagem e o
+     * sistema daria baixa em TODO o estoque seco, no bar e no DML — centenas de
+     * etiquetas de mercadoria que está lá, intacta, na sala ao lado.
+     *
+     * E o estrago passaria despercebido por dias: o CMV da semana explodiria, a
+     * perda apareceria enorme sem motivo, e a explicação estaria a três telas de
+     * distância de quem fosse investigar.
+     *
+     * Por isso o universo da contagem é recortado ANTES de qualquer comparação.
+     * Contou a câmara fria, só a câmara fria pode sair. O `localId` que chega
+     * aqui é o mesmo que a tela usou para montar a lista — se os dois
+     * divergirem, sai da conta o que a pessoa nunca teve chance de bipar.
+     */
+    const escopoLocal = texto(corpo.localId);
+    if (escopoLocal && escopoLocal !== "sem") {
+      const existe = await dados.locais.achar(escopoLocal);
+      if (!existe) return res.status(404).json({ error: "Local da contagem não encontrado." });
+    }
+
+    const ativas = !escopoLocal
+      ? todasAtivas
+      : escopoLocal === "sem"
+        ? todasAtivas.filter((l) => !l.localId)
+        : todasAtivas.filter((l) => l.localId === escopoLocal);
+
+    /**
+     * Bipar algo de FORA do escopo não é erro de quem contou — é a pessoa
+     * achando na câmara um pote que o sistema jurava estar na cozinha. A etiqueta
+     * é contada como encontrada e MUDA de local, porque o olho de quem está com
+     * ela na mão vale mais que o cadastro.
+     */
+    const forasteiras = todasAtivas.filter((l) => bipadas.has(l.id) && !ativas.includes(l));
+
+    const encontradas = ativas.filter((l) => bipadas.has(l.id));
+    const sumidas = ativas.filter((l) => !bipadas.has(l.id));
+
+    if (corpo.confirmar !== true) {
+      /**
+       * Sem `confirmar`, só simula. A contagem baixa dezenas de etiquetas de uma vez
+       * e não tem desfazer simples — a pessoa precisa VER a lista e o valor antes,
+       * não depois.
+       */
+      return res.json({
+        simulacao: true,
+        /** A tela repete isto em voz alta antes de confirmar: sai só o desta sala. */
+        escopo: escopoLocal
+          ? { localId: escopoLocal, nome: (ativas[0] && ativas[0].localNome) || local.SEM_LOCAL }
+          : null,
+        foraDoEscopo: forasteiras.map((l) => ({
+          id: l.id,
+          productNome: l.productNome,
+          localAtual: local.rotulo(l),
+        })),
+        encontradas: encontradas.length,
+        valorEncontrado: estoqueEtiquetas.valorTotal(encontradas, produtos),
+        sumidas: sumidas.map((l) => ({
+          id: l.id,
+          productId: l.productId,
+          productNome: l.productNome,
+          unidade: l.unidade,
+          pesoQuantidade: l.pesoQuantidade,
+          lote: l.lote,
+          numeroNF: l.numeroNF,
+          validade: l.validade,
+          valor: estoqueEtiquetas.valorDaEtiqueta(l, porId.get(l.productId)),
+        })),
+        valorSumido: estoqueEtiquetas.valorTotal(sumidas, produtos),
+      });
+    }
+
+    /* ---------- baixa em massa, agrupada por motivo ---------- */
+
+    const porMotivo = new Map();
+    for (const etiqueta of sumidas) {
+      const escolha = excecoes.get(etiqueta.id) || escolhaPadrao;
+      if (!porMotivo.has(escolha.id)) porMotivo.set(escolha.id, { escolha, ids: [] });
+      porMotivo.get(escolha.id).ids.push(etiqueta.id);
+    }
+
+    const quando = new Date().toISOString();
+    const baixadasPorMotivo = [];
+    for (const { escolha, ids } of porMotivo.values()) {
+      const r = await dados.operacoes.baixarEtiquetas({
+        ids,
+        motivo: escolha.id,
+        motivoNome: escolha.motivo.nome,
+        contaComoPerda: escolha.motivo.contaComoPerda === true,
+        responsavel: req.usuario.nome,
+        /** `contagem` separa isto de quem baixou na hora — é a base do relatório de controle. */
+        origem: "contagem",
+        observacao: texto(corpo.observacao).slice(0, 200) || null,
+        quando,
+      });
+      baixadasPorMotivo.push({
+        motivo: escolha.id,
+        motivoNome: escolha.motivo.nome,
+        quantidade: r.quantidade,
+      });
+    }
+
+    /**
+     * O QUE APARECEU NA SALA ERRADA MUDA DE LOCAL, e não vira exceção manual.
+     *
+     * A pessoa está com o pote na mão, na câmara fria, e o sistema achava que ele
+     * estava na cozinha. Quem tem razão é ela. Deixar como estava obrigaria a
+     * abrir a tela de mover depois — e ninguém abre, então o local envelhece
+     * justamente no momento em que alguém acabou de conferir a verdade.
+     */
+    let realocadas = 0;
+    if (escopoLocal && escopoLocal !== "sem" && forasteiras.length) {
+      const destino = await dados.locais.achar(escopoLocal);
+      if (destino) {
+        const r = await dados.operacoes.moverLocal({
+          ids: forasteiras.map((l) => l.id),
+          destino,
+          responsavel: req.usuario.nome,
+        });
+        realocadas = r.movidas.length;
+      }
+    }
+
+    const valorSumido = estoqueEtiquetas.valorTotal(sumidas, produtos);
+    const valorEncontrado = estoqueEtiquetas.valorTotal(encontradas, produtos);
+
+    /**
+     * O registro da contagem guarda a LISTA do que sumiu, não só o total. É o que
+     * permite voltar meses depois e responder "o que exatamente sumiu naquele dia?".
+     */
+    const registro = await dados.contagens.criar({
+      tipo: "por-etiqueta",
+      categoria: texto(corpo.categoria) || "Contagem por etiqueta",
+      observacao: texto(corpo.observacao),
+      responsavel: req.usuario.nome,
+      createdAt: quando,
+      /** Guarda o escopo: sem isso ninguém sabe depois se aquela contagem foi da casa ou de uma sala. */
+      localId: escopoLocal || null,
+      localNome: escopoLocal
+        ? (ativas[0] && ativas[0].localNome) || local.SEM_LOCAL
+        : "",
+      totalEtiquetas: ativas.length,
+      encontradas: encontradas.length,
+      valorEncontrado,
+      sumidas: sumidas.length,
+      valorSumido,
+      baixadasPorMotivo,
+      itens: sumidas.map((l) => ({
+        etiquetaId: l.id,
+        productId: l.productId,
+        productNome: l.productNome,
+        pesoQuantidade: l.pesoQuantidade,
+        unidade: l.unidade,
+        lote: l.lote,
+        valor: estoqueEtiquetas.valorDaEtiqueta(l, porId.get(l.productId)),
+        motivo: (excecoes.get(l.id) || escolhaPadrao).id,
+      })),
+      /** Compatibilidade com as telas e relatórios que leem os nomes antigos. */
+      totalFaltaValor: -valorSumido,
+      totalQuebraValor: -valorSumido,
+      totalSobraValor: 0,
+      totalDiferencaValor: -valorSumido,
+      itensComDiferenca: sumidas.length,
+    });
+
+    res.json({
+      ok: true,
+      registro,
+      encontradas: encontradas.length,
+      valorEncontrado,
+      sumidas: sumidas.length,
+      valorSumido,
+      baixadasPorMotivo,
+      realocadas,
+    });
+  })
+);
+
+module.exports = router;

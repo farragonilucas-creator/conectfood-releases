@@ -1,0 +1,302 @@
+"use strict";
+
+/**
+ * ANÁLISE GERENCIAL — os cortes que respondem "para onde foi o dinheiro".
+ *
+ * O sistema já sabia responder "quanto tenho" (estoque) e "a equipe está dando
+ * baixa" (controle). Falta a terceira pergunta, que é a que se faz olhando o
+ * extrato no fim do mês: **comprei quanto, saiu quanto, e por quê.**
+ *
+ * Tudo aqui sai de UMA fonte, o livro de movimentações, porque toda operação do
+ * sistema passa por ele: recebimento, baixa de etiqueta, porcionamento, perda,
+ * ajuste de contagem. Nenhum número deste módulo é lançado à mão em lugar
+ * nenhum — se um total daqui estiver errado, o erro está no lançamento, não no
+ * relatório. Isso é o que permite conferir a planilha somando a coluna.
+ *
+ * O CMV mora em src/cmv.js, separado, porque a conta dele não depende do livro:
+ * ela olha só o saldo de início e de fim. Manter os dois apartados é o que faz
+ * um servir de conferência do outro.
+ */
+
+const cmvModulo = require("./cmv");
+const fuso = require("./fuso");
+const semana = require("./semana");
+const { dinheiro, num } = require("./util");
+
+/* ------------------------- Como cada saída é lida ------------------------- */
+
+/**
+ * Para onde a mercadoria foi.
+ *
+ * Esta classificação é a espinha do relatório: é o que transforma "saíram
+ * R$ 8.400" em "R$ 7.100 viraram prato, R$ 900 foram para o lixo e R$ 400
+ * ninguém sabe". Os três números pedem decisões diferentes.
+ */
+const DESTINOS = {
+  consumo: { id: "consumo", nome: "Consumo (virou prato)", perda: false },
+  porcionamento: { id: "porcionamento", nome: "Porcionamento", perda: false },
+  perda: { id: "perda", nome: "Perda e descarte", perda: true },
+  contagem: { id: "contagem", nome: "Só apareceu na contagem", perda: true },
+  outros: { id: "outros", nome: "Outras saídas", perda: false },
+};
+
+function destinoDa(mov) {
+  if (mov.origemTipo === "porcionamento") return DESTINOS.porcionamento;
+  if (mov.origemTipo === "perda") return DESTINOS.perda;
+  if (mov.origemTipo === "contagem") return DESTINOS.contagem;
+
+  const motivo = String(mov.motivo || "").toLowerCase();
+  if (/estrag|venceu|quebra|descarte|sobra/.test(motivo)) return DESTINOS.perda;
+  if (/consumo/.test(motivo)) return DESTINOS.consumo;
+  if (/porcion/.test(motivo)) return DESTINOS.porcionamento;
+  if (mov.origemTipo === "baixa-etiqueta" || mov.origemTipo === "etiqueta") return DESTINOS.consumo;
+  return DESTINOS.outros;
+}
+
+/* ------------------------------ Agrupamentos ------------------------------ */
+
+/**
+ * Compras, saídas e perdas somadas dentro de cada faixa de datas.
+ *
+ * Genérico em vez de "por semana" porque a faixa vem pronta de fora — quem chama
+ * decide se é semana, quinzena ou o que for. Uma passada só pela lista de
+ * movimentações, não uma por faixa: com um ano de histórico e cinquenta semanas,
+ * a versão ingênua percorreria o livro cinquenta vezes.
+ */
+function porPeriodo(movimentacoes, faixas) {
+  const mapa = new Map(faixas.map((f) => [f.id, { compras: 0, saidas: 0, perdas: 0 }]));
+  const ordenadas = faixas.slice().sort((a, b) => a.de.localeCompare(b.de));
+
+  for (const mov of movimentacoes) {
+    const dia = fuso.dia(mov.criadoEm);
+    if (!dia) continue;
+    const faixa = ordenadas.find((f) => dia >= f.de && dia <= f.ate);
+    if (!faixa) continue;
+    const alvo = mapa.get(faixa.id);
+
+    if (cmvModulo.ehCompra(mov)) {
+      alvo.compras = dinheiro(alvo.compras + num(mov.valor));
+      continue;
+    }
+    if (mov.tipo === "saida") {
+      alvo.saidas = dinheiro(alvo.saidas + Math.abs(num(mov.valor)));
+      if (destinoDa(mov).perda) alvo.perdas = dinheiro(alvo.perdas + Math.abs(num(mov.valor)));
+    }
+  }
+  return mapa;
+}
+
+/** Quanto foi para cada destino, em reais, no período inteiro. */
+function porDestino(movimentacoes) {
+  const mapa = new Map();
+  for (const mov of movimentacoes) {
+    if (mov.tipo !== "saida") continue;
+    const destino = destinoDa(mov);
+    const atual = mapa.get(destino.id) || { ...destino, valor: 0, lancamentos: 0 };
+    atual.valor = dinheiro(atual.valor + Math.abs(num(mov.valor)));
+    atual.lancamentos += 1;
+    mapa.set(destino.id, atual);
+  }
+  return [...mapa.values()].sort((a, b) => b.valor - a.valor);
+}
+
+/**
+ * Os produtos que mais pesam, por compra e por perda.
+ *
+ * Separados de propósito. O produto que você mais compra é onde negociar preço
+ * rende mais; o que você mais perde é onde mudar processo rende mais. São listas
+ * diferentes e levam a conversas diferentes — juntá-las numa só esconderia as
+ * duas.
+ */
+function porProduto(movimentacoes) {
+  const mapa = new Map();
+
+  for (const mov of movimentacoes) {
+    if (!mov.productId) continue;
+    const atual = mapa.get(mov.productId) || {
+      productId: mov.productId,
+      produto: mov.productNome || "—",
+      unidade: mov.unidade || "",
+      comprado: 0,
+      compradoQtd: 0,
+      saiu: 0,
+      saiuQtd: 0,
+      perdido: 0,
+      perdidoQtd: 0,
+    };
+
+    if (cmvModulo.ehCompra(mov)) {
+      atual.comprado = dinheiro(atual.comprado + num(mov.valor));
+      atual.compradoQtd = num(atual.compradoQtd + Math.abs(num(mov.quantidade)));
+    } else if (mov.tipo === "saida") {
+      atual.saiu = dinheiro(atual.saiu + Math.abs(num(mov.valor)));
+      atual.saiuQtd = num(atual.saiuQtd + Math.abs(num(mov.quantidade)));
+      if (destinoDa(mov).perda) {
+        atual.perdido = dinheiro(atual.perdido + Math.abs(num(mov.valor)));
+        atual.perdidoQtd = num(atual.perdidoQtd + Math.abs(num(mov.quantidade)));
+      }
+    }
+    mapa.set(mov.productId, atual);
+  }
+
+  return [...mapa.values()].sort((a, b) => b.comprado - a.comprado);
+}
+
+/**
+ * Quem comprou de quem.
+ *
+ * Cada registro de recebimento é UM ITEM, não uma nota — os itens de uma mesma
+ * nota se reconhecem pelo `loteRecebimento`. Por isso "notas" conta lotes
+ * distintos e "itens" conta registros: contar registro como nota multiplicaria o
+ * número de compras pelo tamanho médio da nota.
+ */
+function porFornecedor(recebimentos, de, ate) {
+  const mapa = new Map();
+  for (const rec of recebimentos) {
+    if (!dentro(rec.createdAt || rec.criadoEm || rec.dataRecebimento, de, ate)) continue;
+    const nome = rec.fornecedor || "—";
+    const atual = mapa.get(nome) || {
+      fornecedor: nome,
+      valor: 0,
+      itens: 0,
+      lotes: new Set(),
+    };
+    atual.valor = dinheiro(atual.valor + num(rec.valorNF));
+    atual.itens += 1;
+    atual.lotes.add(rec.loteRecebimento || rec.numeroNF || rec.id);
+    mapa.set(nome, atual);
+  }
+  return [...mapa.values()]
+    .map((f) => ({ fornecedor: f.fornecedor, valor: f.valor, notas: f.lotes.size, itens: f.itens }))
+    .sort((a, b) => b.valor - a.valor);
+}
+
+/**
+ * O lançamento cai dentro do período?
+ *
+ * Campo só com data (`"2026-08-10"`, como `dataRecebimento`) é um DIA DA CASA, e
+ * precisa ser convertido antes de virar instante. `new Date("2026-08-10")` é
+ * meia-noite em Greenwich, que aqui são 21h do dia 9 — três horas ANTES de o
+ * período começar. Sem esta conversão, a nota lançada com data e sem hora ficava
+ * de fora do próprio dia dela, e o total por fornecedor vinha menor que o de
+ * compras sem ninguém entender de onde saía a diferença.
+ */
+function dentro(quando, de, ate) {
+  const bruto = String(quando || "");
+  const instante = /^\d{4}-\d{2}-\d{2}$/.test(bruto) ? fuso.inicioDoDia(bruto) : bruto;
+  const t = new Date(instante).getTime();
+  return Number.isFinite(t) && t >= new Date(de).getTime() && t <= new Date(ate).getTime();
+}
+
+/* ------------------------------ O relatório ------------------------------ */
+
+/**
+ * Monta tudo de uma vez, a partir da base exportada.
+ *
+ * Recebe os dados prontos em vez de ir buscá-los: assim a mesma função serve à
+ * tela e ao Excel sem cada um fazer a sua consulta — e sem correr o risco de a
+ * planilha mostrar um total e a tela outro, que é o defeito clássico de
+ * relatório duplicado.
+ */
+function montar({ base, de, ate, faturamento = null, diaDaContagem = semana.DIA_PADRAO }) {
+  const movimentacoes = (base.movimentacoes || []).filter((m) => dentro(m.criadoEm, de, ate));
+
+  const cmv = cmvModulo.calcular({
+    etiquetas: base.etiquetas || [],
+    produtos: base.produtos || [],
+    movimentacoes: base.movimentacoes || [],
+    de,
+    ate,
+    faturamento,
+  });
+
+  /**
+   * A SÉRIE SEMANAL é a principal, e a mensal é derivada dela.
+   *
+   * Antes era o contrário. Com a contagem semanal, a semana virou a unidade da
+   * operação: é o período que tem estoque conferido nas duas pontas e é o único
+   * que chega a tempo de mudar alguma coisa. O mês continua existindo — o
+   * contábil pede — mas como SOMA das semanas, e não como um segundo lançamento
+   * que pode divergir.
+   */
+  /**
+   * As semanas saem dos DIAS DA CASA, não dos instantes.
+   *
+   * `semanasEntre` corta os dez primeiros caracteres do que recebe, e o fim do
+   * período agora é `...T02:59:59Z` — que é o dia SEGUINTE em Greenwich. Passar
+   * o instante cru fazia o período de uma semana render duas, com a segunda
+   * vazia. Foi o próprio conjunto de testes que apontou isso.
+   */
+  const semanas = semana.semanasEntre(fuso.dia(de), fuso.dia(ate), diaDaContagem);
+  const serieSemanal = cmvModulo.porSemana({
+    etiquetas: base.etiquetas || [],
+    produtos: base.produtos || [],
+    movimentacoes: base.movimentacoes || [],
+    faturamentos: base.faturamentos || [],
+    contagens: base.contagens || [],
+    semanas,
+  });
+
+  /** Volumes de compra e saída por semana, para juntar com o CMV de cada uma. */
+  const volumesSemanais = porPeriodo(movimentacoes, semanas);
+  const porSemanaCompleto = serieSemanal.map((s) => ({
+    ...s,
+    ...(volumesSemanais.get(s.semana) || { saidas: 0, perdas: 0 }),
+  }));
+
+  /**
+   * O mensal sai das SEMANAS, e só aparece mês que tem semana.
+   *
+   * Listar todo mês entre as duas datas criava linha vazia: um período de
+   * 29/jul a 04/ago passa por julho e agosto, mas a única semana dele fecha em
+   * agosto — e julho aparecia zerado, como se o mês inteiro não tivesse tido
+   * movimento. Mês fantasma num relatório gerencial é pior que mês ausente:
+   * alguém vai olhar e achar que a casa ficou parada.
+   *
+   * AS SAÍDAS TAMBÉM SOMAM AS SEMANAS, e não o mês do calendário — foi um erro
+   * que sobreviveu escondido porque cada número, sozinho, estava certo.
+   *
+   * A linha de agosto trazia `compras` e `cmv` somados das semanas que FECHAM em
+   * agosto (a primeira delas começa em 29 de julho), mas `saidas` e `perdas`
+   * vinham de uma varredura do mês de agosto no calendário. Era o mesmo mês com
+   * duas definições na mesma linha: as compras dos últimos dias de julho
+   * entravam, as saídas dos mesmos dias não. Dava uma margem que não existia, e
+   * a diferença aparecia justamente no mês em que a semana cruza a virada — que
+   * é todo mês.
+   *
+   * Somando as semanas, mês e semana passam a ser a mesma coisa vista de duas
+   * distâncias, e a soma das linhas semanais fecha com a linha mensal. É o tipo
+   * de conferência que alguém vai fazer com a calculadora, e ela precisa fechar.
+   */
+  const porMesCompleto = cmvModulo.mesesDasSemanas(porSemanaCompleto).map((m) => {
+    const doMes = porSemanaCompleto.filter((s) => s.mes === m.mes);
+    return {
+      ...m,
+      saidas: dinheiro(doMes.reduce((s, w) => s + num(w.saidas), 0)),
+      perdas: dinheiro(doMes.reduce((s, w) => s + num(w.perdas), 0)),
+    };
+  });
+
+  return {
+    periodo: { de, ate },
+    diaDaContagem,
+    cmv,
+    porSemana: porSemanaCompleto,
+    porMes: porMesCompleto,
+    destinos: porDestino(movimentacoes),
+    produtos: porProduto(movimentacoes),
+    fornecedores: porFornecedor(base.recebimentos || [], de, ate),
+    totais: {
+      movimentacoes: movimentacoes.length,
+      compras: cmv.compras,
+      saidas: dinheiro(
+        movimentacoes
+          .filter((m) => m.tipo === "saida")
+          .reduce((s, m) => s + Math.abs(num(m.valor)), 0)
+      ),
+      perdas: cmv.perda,
+    },
+  };
+}
+
+module.exports = { montar, destinoDa, porDestino, porProduto, porFornecedor, DESTINOS };

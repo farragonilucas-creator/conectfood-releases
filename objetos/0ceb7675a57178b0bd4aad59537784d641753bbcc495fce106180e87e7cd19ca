@@ -1,0 +1,281 @@
+import { api } from "../api.js";
+import { estado } from "../state.js";
+import { recarregar } from "../bus.js";
+import { el, esc, toast } from "../util.js";
+
+let catalogo = [];
+let lista = [];
+let editando = null;
+/** Rascunho das permissões marcadas, para não perder o que foi clicado. */
+let marcadas = new Set();
+
+/**
+ * Mora na plataforma (ConectFOOD), não no Tag.go: `alvoId` é o contêiner onde
+ * a tela se desenha. O padrão mantém o contrato antigo de quem chamar sem
+ * argumento.
+ */
+export async function render(alvoId = "perfis-corpo") {
+  const alvo = el(alvoId);
+  if (!alvo) return;
+
+  if (!estado.pode("perfis.gerenciar")) {
+    alvo.innerHTML = `<div class="empty">Seu perfil não permite gerenciar perfis de acesso.</div>`;
+    return;
+  }
+
+  alvo.innerHTML = `<h2 class="section">Perfis de acesso</h2>
+    <div class="subtle" style="margin-bottom:18px;max-width:640px;">
+      Um perfil é um conjunto de permissões. Cada pessoa recebe um perfil em
+      Funcionários, e passa a poder exatamente o que o perfil permite. Mudar um
+      perfil vale para todo mundo que o usa — quem estiver logado entra de novo
+      para a mudança valer.
+    </div>
+    <div id="conteudoPerfis" class="subtle">carregando…</div>`;
+
+  try {
+    const [cat, perfis] = await Promise.all([api.get("/api/perfis/catalogo"), api.get("/api/perfis")]);
+    catalogo = cat.catalogo;
+    lista = perfis;
+  } catch (err) {
+    el("conteudoPerfis").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    return;
+  }
+
+  desenhar();
+}
+
+function desenhar() {
+  const alvo = el("conteudoPerfis");
+  const emEdicao = editando ? lista.find((p) => p.id === editando) : null;
+  const criando = editando === "novo";
+
+  if (emEdicao && marcadas.size === 0) marcadas = new Set(emEdicao.permissoes);
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h3 class="section" style="font-size:13px;color:var(--muted);">
+          ${criando ? "Novo perfil" : emEdicao ? `Editar: ${esc(emEdicao.nome)}` : "Perfis cadastrados"}
+        </h3>
+
+        ${
+          criando || emEdicao
+            ? formulario(emEdicao, criando)
+            : lista.map((p) => linhaPerfil(p)).join("") +
+              `<button type="button" class="btn btn-primary" id="pf_novo" style="margin-top:12px;">
+                 ＋ Criar perfil
+               </button>`
+        }
+      </div>
+
+      <div>
+        ${criando || emEdicao ? permissoesHTML(emEdicao) : resumoHTML()}
+      </div>
+    </div>
+  `;
+
+  if (criando || emEdicao) {
+    el("pf_salvar").addEventListener("click", () => salvar(el("pf_salvar"), criando));
+    el("pf_cancelar").addEventListener("click", () => {
+      editando = null;
+      marcadas = new Set();
+      desenhar();
+    });
+
+    alvo.querySelectorAll("[data-perm]").forEach((c) =>
+      c.addEventListener("change", () => {
+        if (c.checked) marcadas.add(c.dataset.perm);
+        else marcadas.delete(c.dataset.perm);
+        const conta = el("pf_conta");
+        if (conta) conta.textContent = marcadas.size;
+      })
+    );
+
+    const marcarGrupo = alvo.querySelectorAll("[data-grupo]");
+    marcarGrupo.forEach((b) =>
+      b.addEventListener("click", () => {
+        const grupo = catalogo.find((g) => g.grupo === b.dataset.grupo);
+        const todosMarcados = grupo.itens.every((i) => marcadas.has(i.chave));
+        for (const item of grupo.itens) {
+          if (todosMarcados) marcadas.delete(item.chave);
+          else marcadas.add(item.chave);
+        }
+        desenhar();
+      })
+    );
+  } else {
+    el("pf_novo").addEventListener("click", () => {
+      editando = "novo";
+      marcadas = new Set(["painel.ver"]);
+      desenhar();
+    });
+    alvo.querySelectorAll("[data-editar]").forEach((b) =>
+      b.addEventListener("click", () => {
+        editando = b.dataset.editar;
+        marcadas = new Set();
+        desenhar();
+      })
+    );
+    alvo.querySelectorAll("[data-excluir]").forEach((b) => b.addEventListener("click", () => excluir(b)));
+  }
+}
+
+function linhaPerfil(p) {
+  return `<div class="plain-row">
+    <div style="min-width:0;">
+      <div class="name">
+        ${esc(p.nome)}
+        ${p.protegido ? `<span class="badge" style="background:var(--cappuccino-fundo);color:var(--cappuccino-texto);">protegido</span>` : ""}
+      </div>
+      <div class="meta">${esc(p.descricao || "sem descrição")}</div>
+      <div class="meta">
+        ${p.permissoes.length} permissõe${p.permissoes.length === 1 ? "" : "s"} ·
+        ${p.emUso === 0 ? "ninguém usa" : `${p.emUso} pessoa${p.emUso > 1 ? "s" : ""}`}
+      </div>
+    </div>
+    <div style="display:flex;gap:4px;flex-shrink:0;">
+      <button type="button" class="icon-btn" data-editar="${p.id}" style="font-size:11px;">
+        ${p.protegido ? "ver" : "editar"}
+      </button>
+      ${p.protegido ? "" : `<button type="button" class="icon-btn danger" data-excluir="${p.id}" title="Excluir">🗑</button>`}
+    </div>
+  </div>`;
+}
+
+function formulario(perfil, criando) {
+  const travado = perfil && perfil.protegido;
+  return `<div class="card">
+    <label class="field"><span>Nome do perfil</span>
+      <input id="pf_nome" value="${esc(perfil ? perfil.nome : "")}" placeholder="Ex: Conferente" ${travado ? "disabled" : ""}/></label>
+    <label class="field"><span>Descrição</span>
+      <input id="pf_desc" value="${esc(perfil ? perfil.descricao || "" : "")}" placeholder="O que esse perfil faz" ${travado ? "disabled" : ""}/></label>
+
+    ${
+      travado
+        ? `<div class="msg warn">O perfil Administrador é protegido: não pode perder permissões
+             nem ser excluído. Se pudesse, um clique errado trancaria você fora do próprio sistema.</div>`
+        : ""
+    }
+
+    <div id="pf_msg"></div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn btn-primary" id="pf_salvar" ${travado ? "disabled" : ""}>
+        ${criando ? "Criar perfil" : "Salvar alterações"}
+      </button>
+      <button type="button" class="btn btn-ghost" id="pf_cancelar">✕</button>
+    </div>
+  </div>`;
+}
+
+function permissoesHTML(perfil) {
+  const travado = perfil && perfil.protegido;
+  return `
+    <h3 class="section" style="font-size:13px;color:var(--muted);">
+      Permissões (<span id="pf_conta">${marcadas.size}</span>)
+    </h3>
+    <div class="card" style="max-height:600px;overflow-y:auto;">
+      ${catalogo
+        .map(
+          (grupo) => `
+        <div style="margin-bottom:18px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <div class="font-display" style="font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted2);">
+              ${esc(grupo.grupo)}
+            </div>
+            ${travado ? "" : `<button type="button" class="btn btn-outline btn-sm" data-grupo="${esc(grupo.grupo)}">marcar todos</button>`}
+          </div>
+          ${grupo.itens
+            .map(
+              (item) => `
+            <label class="check-line" style="margin-bottom:6px;padding:8px 10px;">
+              <input type="checkbox" data-perm="${item.chave}"
+                ${marcadas.has(item.chave) ? "checked" : ""} ${travado ? "disabled" : ""}/>
+              <span>${esc(item.nome)}<span class="hint">${esc(item.chave)}</span></span>
+            </label>`
+            )
+            .join("")}
+        </div>`
+        )
+        .join("")}
+    </div>`;
+}
+
+function resumoHTML() {
+  return `
+    <h3 class="section" style="font-size:13px;color:var(--muted);">Quem pode o quê</h3>
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple">
+        <thead><tr><th>Permissão</th>${lista.map((p) => `<th class="num">${esc(p.nome.slice(0, 8))}</th>`).join("")}</tr></thead>
+        <tbody>
+          ${catalogo
+            .map(
+              (grupo) => `
+            <tr><td colspan="${lista.length + 1}" style="padding-top:12px;">
+              <span class="font-display" style="font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted2);">
+                ${esc(grupo.grupo)}
+              </span>
+            </td></tr>
+            ${grupo.itens
+              .map(
+                (item) => `<tr>
+                  <td style="font-size:12px;">${esc(item.nome)}</td>
+                  ${lista
+                    .map(
+                      (p) =>
+                        `<td class="num">${p.permissoes.includes(item.chave) ? `<span class="pos">✓</span>` : `<span class="subtle">—</span>`}</td>`
+                    )
+                    .join("")}
+                </tr>`
+              )
+              .join("")}`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+async function salvar(botao, criando) {
+  const dados = {
+    nome: el("pf_nome").value.trim(),
+    descricao: el("pf_desc").value.trim(),
+    permissoes: [...marcadas],
+  };
+  const msg = el("pf_msg");
+
+  if (!dados.nome) {
+    msg.innerHTML = `<div class="msg error">Informe o nome do perfil.</div>`;
+    return;
+  }
+  if (dados.permissoes.length === 0) {
+    msg.innerHTML = `<div class="msg error">Marque ao menos uma permissão, senão quem tiver esse perfil não consegue fazer nada.</div>`;
+    return;
+  }
+
+  botao.disabled = true;
+  try {
+    if (criando) await api.post("/api/perfis", dados);
+    else await api.put(`/api/perfis/${editando}`, dados);
+    editando = null;
+    marcadas = new Set();
+    await recarregar();
+    toast("Perfil salvo. Quem usa esse perfil precisa entrar de novo.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function excluir(botao) {
+  const perfil = lista.find((p) => p.id === botao.dataset.excluir);
+  if (!confirm(`Excluir o perfil "${perfil.nome}"?`)) return;
+  botao.disabled = true;
+  try {
+    await api.del(`/api/perfis/${botao.dataset.excluir}`);
+    await recarregar();
+    toast("Perfil excluído.");
+  } catch (err) {
+    botao.disabled = false;
+    toast(err.message, "error");
+  }
+}

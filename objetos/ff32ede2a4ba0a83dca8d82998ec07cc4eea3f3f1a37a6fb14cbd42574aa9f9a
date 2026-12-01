@@ -1,0 +1,99 @@
+"use strict";
+
+/**
+ * OS MÓDULOS DESTA INSTALAÇÃO.
+ *
+ * A única lista no sistema que sabe quais módulos existem. Acrescentar o
+ * Spec.go ou o Conect Food é acrescentar uma linha aqui — nada na plataforma
+ * muda.
+ *
+ * POR QUE UMA LISTA ESCRITA, E NÃO VARRER A PASTA.
+ *
+ * Varrer `src/modulos/` seria mais automático e pior em duas frentes. Primeiro,
+ * a ordem passaria a depender do sistema de arquivos, e ordem de módulo é
+ * decisão: ela define a ordem do menu. Segundo, um arquivo esquecido na pasta
+ * — um rascunho, uma cópia de segurança — viraria módulo sem ninguém mandar.
+ *
+ * Uma lista explícita é uma linha a mais por módulo e deixa a pergunta "o que
+ * está instalado nesta casa?" com uma resposta só, legível, num lugar só.
+ *
+ * Mais adiante, quem decide o que entra nesta lista é a licença da casa — é
+ * aqui que o Launch.go vai encostar.
+ */
+
+const modulos = require("../nucleo/modulos");
+
+/** A ordem desta lista é a ordem do menu. */
+const INSTALADOS = [
+  require("./estoque"),
+  require("./fichas"),
+  require("./fin"),
+  require("./ponto"),
+];
+
+/**
+ * OS MÓDULOS QUE AINDA NÃO EXISTEM.
+ *
+ * Isto não é documentação: é o que a tela inicial do ConectFOOD mostra, em
+ * cinza, ao lado do que está de pé.
+ *
+ * POR QUE MOSTRAR O QUE NÃO FUNCIONA.
+ *
+ * Numa plataforma modular, a tela inicial com um único cartão não parece uma
+ * plataforma — parece um sistema só, com uma capa a mais na frente. Quem abre
+ * não entende o que está olhando, e o caminho mais curto a partir dali é
+ * remover a tela.
+ *
+ * Mostrando os quatro, a tela passa a dizer a verdade sobre a casa: o que já
+ * está de pé (estoque, fichas), o que está vindo, e o lugar onde vai aparecer
+ * é este. É também o que deixa claro, sem ninguém explicar, por que o módulo
+ * de estoque se chama Tag.go e a plataforma não.
+ *
+ * `previsto: true` marca os que não se pode abrir — o botão fica apagado. No
+ * dia em que um destes subir de verdade (como aconteceu com o Spec.go), ele
+ * sai desta lista e entra na de cima, e a tela não muda em nada.
+ */
+const PREVISTOS = [
+  {
+    id: "vendas",
+    nome: "Conect Food",
+    descricao:
+      "Importa as vendas do cardápio digital e do iFood, sem ninguém digitar nada.",
+    previsto: true,
+  },
+  {
+    id: "financeiro",
+    nome: "Análise",
+    descricao:
+      "CMV de verdade: junta o que o Tag.go comprou, o que o Conect Food vendeu e o que o Fin.go pagou.",
+    previsto: true,
+  },
+];
+
+/**
+ * Põe todos de pé e devolve quantos subiram.
+ *
+ * Nenhum módulo é obrigatório para a plataforma funcionar: um que falhe é
+ * anotado e o resto segue. Ver o comentário de `registrar`.
+ */
+function iniciar() {
+  let subiram = 0;
+  for (const modulo of INSTALADOS) {
+    /**
+     * CHAMAR DUAS VEZES NÃO PODE INVENTAR UMA FALHA.
+     *
+     * O servidor é montado mais de uma vez no mesmo processo — a suíte de
+     * testes levanta um por cenário. Sem esta guarda, a segunda montagem
+     * tentava registrar o mesmo módulo, `registrar` recusava com "já existe", e
+     * a tela de módulos passava a mostrar um erro que não aconteceu.
+     *
+     * Registro duplicado de verdade (o mesmo id em dois módulos da lista)
+     * continua sendo recusado e anotado, que é o caso em que o aviso importa.
+     */
+    if (modulos.temModulo(modulo.id)) continue;
+    if (modulos.registrar(modulo)) subiram += 1;
+  }
+  return subiram;
+}
+
+module.exports = { iniciar, INSTALADOS, PREVISTOS };

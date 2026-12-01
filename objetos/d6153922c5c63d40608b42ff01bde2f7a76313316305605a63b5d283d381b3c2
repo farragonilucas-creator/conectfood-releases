@@ -1,0 +1,452 @@
+/**
+ * ============================================================
+ *  PESSOAS — a tela de acesso do ConectFOOD
+ * ============================================================
+ *
+ * Quem está cadastrado, em que módulos entra, e onde cai ao entrar.
+ *
+ * O cadastro é o mesmo da tela de Funcionários do Tag.go — uma pessoa só, uma
+ * lista só. O que muda é o recorte: lá a pessoa é quem opera a cozinha (nome,
+ * código, matrícula); aqui é quem tem acesso ao sistema. Ver
+ * src/routes/pessoas.js para o porquê da separação.
+ *
+ * ESTA TELA NÃO É A TRAVA. A trava está no servidor, no portão que a
+ * plataforma monta antes das rotas de cada módulo (ver `auth.portaoDeModulo`).
+ * O que se faz aqui é editar a configuração; esconder um cartão seria
+ * conveniência, e quem souber o endereço da API chamaria direto.
+ */
+
+import { api } from "../api.js";
+import { el, esc, toast } from "../util.js";
+
+let dados = null;
+let carregando = false;
+let erro = "";
+
+/** Quem está com a linha aberta para edição. */
+let editando = null;
+
+/** O rascunho da edição, para o "cancelar" não precisar recarregar nada. */
+let rascunho = null;
+
+/** Formulário de cadastro de uma pessoa nova. null = fechado. */
+let novaPessoa = null;
+
+export async function carregar() {
+  carregando = true;
+  erro = "";
+  try {
+    dados = await api.get("/api/pessoas");
+  } catch (err) {
+    erro = err.message;
+    dados = null;
+  } finally {
+    carregando = false;
+  }
+}
+
+function nomeDoModulo(id) {
+  const m = (dados.modulos || []).find((x) => x.id === id);
+  return m ? m.nome : id;
+}
+
+function ondeCai(p) {
+  if (!p.caiEm) return "tela de módulos";
+  return `direto no ${esc(nomeDoModulo(p.caiEm))}`;
+}
+
+function linhaHTML(p) {
+  if (editando === p.id) return edicaoHTML(p);
+
+  const acesso = p.todos
+    ? `<span class="pe-todos">todos os módulos</span>`
+    : p.modulos.map((id) => `<span class="pe-mod">${esc(nomeDoModulo(id))}</span>`).join("");
+
+  return `
+    <div class="pe-linha">
+      <div class="pe-quem">
+        <b>${esc(p.nome)}</b>
+        <span class="pe-perfil">${esc(p.perfilNome)}${p.matricula ? ` · matrícula ${esc(p.matricula)}` : ""}</span>
+      </div>
+      <div class="pe-acesso">
+        ${acesso}
+        <span class="pe-cai">entra ${ondeCai(p)}</span>
+      </div>
+      <button type="button" class="btn btn-outline btn-sm" data-editar="${esc(p.id)}">ajustar</button>
+    </div>`;
+}
+
+function edicaoHTML(p) {
+  const todosOsModulos = dados.modulos || [];
+
+  /**
+   * O administrador aparece travado, com o motivo escrito.
+   *
+   * Desabilitar sem explicar faria parecer defeito. E a trava existe por um
+   * motivo que vale dizer: é a saída de emergência — sem ela, um clique errado
+   * na própria conta tira a última pessoa capaz de desfazer o clique errado.
+   */
+  if (p.travadoAdmin) {
+    return `
+      <div class="pe-linha pe-editando">
+        <div class="pe-quem"><b>${esc(p.nome)}</b><span class="pe-perfil">administrador</span></div>
+        <div class="pe-aviso">
+          O administrador entra em todos os módulos, e isso não se muda.
+          É a saída de emergência: sem ela, um ajuste errado aqui trancaria a
+          única pessoa capaz de desfazer o ajuste errado.
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-cancelar="1">fechar</button>
+      </div>`;
+  }
+
+  const marcados = rascunho.todos ? todosOsModulos.map((m) => m.id) : rascunho.modulos;
+
+  return `
+    <div class="pe-linha pe-editando">
+      <div class="pe-quem"><b>${esc(p.nome)}</b><span class="pe-perfil">${esc(p.perfilNome)}</span></div>
+
+      <div class="pe-campo">
+        <span class="pe-rotulo">Nome</span>
+        <input id="pe_nome" type="text" maxlength="80" value="${esc(p.nome)}" />
+      </div>
+      <div class="pe-campo">
+        <span class="pe-rotulo">Novo código de acesso (deixe em branco para manter)</span>
+        <input id="pe_codigo" type="password" inputmode="numeric" maxlength="10" autocomplete="new-password" placeholder="6 a 10 dígitos" />
+      </div>
+
+      <div class="pe-campo">
+        <span class="pe-rotulo">Entra em</span>
+        <label class="pe-check">
+          <input type="checkbox" id="pe_todos" ${rascunho.todos ? "checked" : ""}/>
+          <span>Todos os módulos, inclusive os que forem instalados depois</span>
+        </label>
+        <div class="pe-lista ${rascunho.todos ? "pe-apagada" : ""}">
+          ${todosOsModulos
+            .map(
+              (m) => `
+            <label class="pe-check">
+              <input type="checkbox" data-modulo="${esc(m.id)}"
+                     ${marcados.includes(m.id) ? "checked" : ""}
+                     ${rascunho.todos ? "disabled" : ""}/>
+              <span>${esc(m.nome)}<small>${esc(m.descricao || "")}</small></span>
+            </label>`
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div class="pe-campo">
+        <span class="pe-rotulo">Ao entrar, vai para</span>
+        <select id="pe_tela">
+          <option value="">a tela de módulos</option>
+          ${todosOsModulos
+            .filter((m) => rascunho.todos || rascunho.modulos.includes(m.id))
+            .map(
+              (m) =>
+                `<option value="${esc(m.id)}" ${rascunho.telaInicial === m.id ? "selected" : ""}>direto no ${esc(m.nome)}</option>`
+            )
+            .join("")}
+        </select>
+        <div class="pe-dica">
+          Com um módulo só liberado, a pessoa já vai direto para ele — a tela de
+          módulos com um cartão único é um toque a mais por nada.
+        </div>
+      </div>
+
+      <div class="pe-acoes">
+        <button type="button" class="btn btn-primary btn-sm" data-salvar="${esc(p.id)}">salvar</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-cancelar="1">cancelar</button>
+        <button type="button" class="btn btn-ghost btn-sm pe-perigo" data-desativar="${esc(p.id)}">desativar pessoa</button>
+      </div>
+      <div class="pe-aviso-sessao">
+        Salvar encerra a sessão aberta desta pessoa — ela entra de novo já com o
+        acesso novo. Sem isso, a mudança só valeria no próximo login dela.
+      </div>
+    </div>`;
+}
+
+export function render() {
+  const alvo = el("pessoas-corpo");
+  if (!alvo) return;
+
+  if (carregando) {
+    alvo.innerHTML = `<div class="pe-vazio">carregando…</div>`;
+    return;
+  }
+
+  if (erro) {
+    alvo.innerHTML = `
+      <div class="launch-erro">
+        <b>Não consegui ler as pessoas.</b>
+        <span>${esc(erro)}</span>
+        <button type="button" class="btn btn-outline" id="pe_denovo">Tentar de novo</button>
+      </div>`;
+    const b = el("pe_denovo");
+    if (b)
+      b.addEventListener("click", async () => {
+        await carregar();
+        render();
+      });
+    return;
+  }
+
+  if (!dados) return;
+
+  alvo.innerHTML = `
+    <div class="pe-intro">
+      Quem entra em quais módulos, e onde cai ao entrar. O cadastro é o mesmo da
+      tela de Funcionários — aqui se decide só o acesso.
+    </div>
+
+    ${novaHTML()}
+
+    ${dados.pessoas.map(linhaHTML).join("")}
+
+    ${
+      dados.desativadas.length
+        ? `<details class="pe-desativadas">
+             <summary>${dados.desativadas.length} pessoa(s) desativada(s)</summary>
+             <div class="pe-dica" style="margin:8px 0;">
+               Não entram no sistema. Ficam aqui porque apagar partiria o histórico:
+               etiquetas e contagens antigas continuam mostrando quem foi o responsável.
+             </div>
+             ${dados.desativadas.map((p) => `<div class="pe-linha pe-off">
+                <div class="pe-quem"><b>${esc(p.nome)}</b><span class="pe-perfil">desativada</span></div>
+             </div>`).join("")}
+           </details>`
+        : ""
+    }`;
+
+  ligar(alvo);
+}
+
+/* ------------------------- Cadastrar uma pessoa nova ------------------------- */
+
+function novaHTML() {
+  if (!novaPessoa) {
+    return `<div class="pe-acoes-topo"><button type="button" class="btn btn-primary btn-sm" data-novo="1">+ cadastrar pessoa</button></div>`;
+  }
+  const todosOsModulos = dados.modulos || [];
+  const marcados = novaPessoa.todos ? todosOsModulos.map((m) => m.id) : novaPessoa.modulos;
+  return `
+    <div class="pe-linha pe-editando pe-nova">
+      <div class="pe-quem"><b>Nova pessoa</b><span class="pe-perfil">entra com o perfil de funcionário</span></div>
+      <div class="pe-campo">
+        <span class="pe-rotulo">Nome</span>
+        <input id="pn_nome" type="text" maxlength="80" value="${esc(novaPessoa.nome)}" />
+      </div>
+      <div class="pe-campo">
+        <span class="pe-rotulo">Código de acesso</span>
+        <input id="pn_codigo" type="password" inputmode="numeric" maxlength="10" autocomplete="new-password" placeholder="6 a 10 dígitos" value="${esc(novaPessoa.codigo)}" />
+      </div>
+      <div class="pe-campo">
+        <span class="pe-rotulo">Entra em</span>
+        <label class="pe-check">
+          <input type="checkbox" id="pn_todos" ${novaPessoa.todos ? "checked" : ""}/>
+          <span>Todos os módulos, inclusive os que forem instalados depois</span>
+        </label>
+        <div class="pe-lista ${novaPessoa.todos ? "pe-apagada" : ""}">
+          ${todosOsModulos
+            .map(
+              (m) => `
+            <label class="pe-check">
+              <input type="checkbox" data-novo-modulo="${esc(m.id)}" ${marcados.includes(m.id) ? "checked" : ""} ${novaPessoa.todos ? "disabled" : ""}/>
+              <span>${esc(m.nome)}<small>${esc(m.descricao || "")}</small></span>
+            </label>`
+            )
+            .join("")}
+        </div>
+      </div>
+      <div class="pe-campo">
+        <span class="pe-rotulo">Ao entrar, vai para</span>
+        <select id="pn_tela">
+          <option value="">a tela de módulos</option>
+          ${todosOsModulos
+            .filter((m) => novaPessoa.todos || novaPessoa.modulos.includes(m.id))
+            .map((m) => `<option value="${esc(m.id)}" ${novaPessoa.telaInicial === m.id ? "selected" : ""}>direto no ${esc(m.nome)}</option>`)
+            .join("")}
+        </select>
+      </div>
+      <div class="pe-acoes">
+        <button type="button" class="btn btn-primary btn-sm" data-novo-salvar="1">cadastrar</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-novo-cancelar="1">cancelar</button>
+      </div>
+    </div>`;
+}
+
+function ligarNova(alvo) {
+  const abrir = alvo.querySelector("[data-novo]");
+  if (abrir)
+    abrir.addEventListener("click", () => {
+      novaPessoa = { nome: "", codigo: "", todos: false, modulos: [], telaInicial: "" };
+      render();
+    });
+
+  const cancelar = alvo.querySelector("[data-novo-cancelar]");
+  if (cancelar)
+    cancelar.addEventListener("click", () => {
+      novaPessoa = null;
+      render();
+    });
+
+  const salvarNova = alvo.querySelector("[data-novo-salvar]");
+  if (salvarNova) salvarNova.addEventListener("click", () => cadastrarNova(salvarNova));
+
+  const todos = alvo.querySelector("#pn_todos");
+  if (todos)
+    todos.addEventListener("change", () => {
+      novaPessoa.todos = todos.checked;
+      guardarCampos();
+      render();
+    });
+
+  alvo.querySelectorAll("[data-novo-modulo]").forEach((c) =>
+    c.addEventListener("change", () => {
+      const id = c.dataset.novoModulo;
+      novaPessoa.modulos = c.checked
+        ? [...new Set([...novaPessoa.modulos, id])]
+        : novaPessoa.modulos.filter((x) => x !== id);
+      if (novaPessoa.telaInicial && !novaPessoa.modulos.includes(novaPessoa.telaInicial)) novaPessoa.telaInicial = "";
+      guardarCampos();
+      render();
+    })
+  );
+}
+
+/** Guarda o que foi digitado antes de redesenhar, para não perder o nome ao marcar um módulo. */
+function guardarCampos() {
+  if (!novaPessoa) return;
+  const nome = el("pn_nome");
+  const codigo = el("pn_codigo");
+  const tela = el("pn_tela");
+  if (nome) novaPessoa.nome = nome.value;
+  if (codigo) novaPessoa.codigo = codigo.value;
+  if (tela) novaPessoa.telaInicial = tela.value;
+}
+
+async function cadastrarNova(botao) {
+  guardarCampos();
+  botao.disabled = true;
+  try {
+    await api.post("/api/pessoas", {
+      nome: novaPessoa.nome,
+      pin: novaPessoa.codigo,
+      modulos: novaPessoa.todos ? null : novaPessoa.modulos,
+      telaInicial: novaPessoa.telaInicial,
+    });
+    novaPessoa = null;
+    await carregar();
+    render();
+    toast("Pessoa cadastrada.");
+  } catch (err) {
+    botao.disabled = false;
+    toast(err.message, "error");
+  }
+}
+
+async function desativar(id, botao) {
+  const p = dados.pessoas.find((x) => x.id === id);
+  if (!p) return;
+  if (!window.confirm(`Desativar ${p.nome}? Ela deixa de entrar no sistema agora. O histórico dela fica.`)) return;
+  botao.disabled = true;
+  try {
+    await api.put(`/api/pessoas/${id}`, { ativo: false });
+    editando = null;
+    rascunho = null;
+    await carregar();
+    render();
+    toast("Pessoa desativada.");
+  } catch (err) {
+    botao.disabled = false;
+    toast(err.message, "error");
+  }
+}
+
+function ligar(alvo) {
+  ligarNova(alvo);
+  alvo.querySelectorAll("[data-desativar]").forEach((b) =>
+    b.addEventListener("click", () => desativar(b.dataset.desativar, b))
+  );
+
+  alvo.querySelectorAll("[data-editar]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const p = dados.pessoas.find((x) => x.id === b.dataset.editar);
+      if (!p) return;
+      editando = p.id;
+      rascunho = { todos: p.todos, modulos: [...p.modulos], telaInicial: p.telaInicial };
+      render();
+    })
+  );
+
+  alvo.querySelectorAll("[data-cancelar]").forEach((b) =>
+    b.addEventListener("click", () => {
+      editando = null;
+      rascunho = null;
+      render();
+    })
+  );
+
+  const todos = el("pe_todos");
+  if (todos) {
+    todos.addEventListener("change", () => {
+      rascunho.todos = todos.checked;
+      /**
+       * Marcar "todos" não apaga a lista de baixo: quem desmarcar volta a ver
+       * o que tinha escolhido antes, em vez de começar do zero.
+       */
+      render();
+    });
+  }
+
+  alvo.querySelectorAll("[data-modulo]").forEach((c) =>
+    c.addEventListener("change", () => {
+      const id = c.dataset.modulo;
+      rascunho.modulos = c.checked
+        ? [...new Set([...rascunho.modulos, id])]
+        : rascunho.modulos.filter((x) => x !== id);
+
+      /**
+       * TIRAR O MÓDULO TIRA O DESTINO JUNTO.
+       *
+       * É o erro mais fácil de cometer nesta tela: desmarca-se o módulo e
+       * esquece-se de que a tela inicial ainda aponta para ele. O servidor
+       * recusa, mas recusar depois de clicar em salvar é pior que não deixar
+       * o estado inconsistente nem aparecer.
+       */
+      if (rascunho.telaInicial && !rascunho.modulos.includes(rascunho.telaInicial)) {
+        rascunho.telaInicial = "";
+      }
+      render();
+    })
+  );
+
+  const tela = el("pe_tela");
+  if (tela) tela.addEventListener("change", () => { rascunho.telaInicial = tela.value; });
+
+  alvo.querySelectorAll("[data-salvar]").forEach((b) =>
+    b.addEventListener("click", () => salvar(b, b.dataset.salvar))
+  );
+}
+
+async function salvar(botao, id) {
+  botao.disabled = true;
+  try {
+    const nome = el("pe_nome") ? el("pe_nome").value.trim() : "";
+    const codigo = el("pe_codigo") ? el("pe_codigo").value.trim() : "";
+    await api.put(`/api/pessoas/${id}`, {
+      nome,
+      ...(codigo ? { pin: codigo } : {}),
+      /** `null` quer dizer "todos, inclusive os futuros". Ver src/nucleo/acesso.js. */
+      modulos: rascunho.todos ? null : rascunho.modulos,
+      telaInicial: rascunho.telaInicial,
+    });
+    editando = null;
+    rascunho = null;
+    await carregar();
+    render();
+    toast("Acesso atualizado.");
+  } catch (err) {
+    botao.disabled = false;
+    toast(err.message, "error");
+  }
+}

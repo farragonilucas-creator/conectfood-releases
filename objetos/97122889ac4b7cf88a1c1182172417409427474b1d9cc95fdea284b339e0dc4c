@@ -1,0 +1,37 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  PESSOAS.GO — ponto, escala e fechamento, declarado para o ConectFOOD
+ * ============================================================
+ *
+ * Cartão de ponto com foto (posto de ponto), escala automática (5x2 por
+ * padrão), banco de horas e fechamento do mês pelas regras da CLT.
+ *
+ * Mesma forma de src/modulos/fin.js: este arquivo só declara. A regra mora em
+ * src/ponto/, as rotas em src/routes/ponto.js e as telas em public/ponto/.
+ *
+ * `permissao: "ponto.ver"` pelo mesmo motivo do Fin.go: a ficha tem salário,
+ * e o acesso por módulo nasce aberto. Quem não tem a permissão nem vê o cartão.
+ * O POSTO não depende disso: ele fica na tela de entrada e cada um bate o
+ * próprio ponto com o próprio código.
+ */
+
+module.exports = {
+  id: "ponto",
+  nome: "Time.go",
+  descricao: "Ponto com foto, escala 5x2 automática, banco de horas, benefícios e fechamento do mês (CLT).",
+  versao: require("../../package.json").version,
+  permissao: "ponto.ver",
+  permissoes: [
+    {
+      grupo: "Equipe e ponto (Time.go)",
+      itens: [
+        { chave: "ponto.ver", nome: "Ver ponto, escala, fichas (com salário) e fechamento" },
+        { chave: "ponto.gerenciar", nome: "Editar fichas, gerar escala, ajustar marcações e lançar atestados" },
+      ],
+    },
+  ],
+  abas: [{ id: "ponto", label: "Time", icone: "🕘", permissao: "ponto.ver" }],
+  rotas: [{ caminho: "/api/ponto", router: require("../routes/ponto") }],
+};

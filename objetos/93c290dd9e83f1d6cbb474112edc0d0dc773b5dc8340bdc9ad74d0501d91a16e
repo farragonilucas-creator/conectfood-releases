@@ -1,0 +1,44 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  FIN.GO — o financeiro, declarado para o ConectFOOD
+ * ============================================================
+ *
+ * O RITO Financeiro (cópia melhorada do Conta Azul: contas a pagar e
+ * receber, extrato e conciliação, NF-e de entrada direto da SEFAZ, boletos ×
+ * nota, DRE) deixou de ser um servidor separado na porta 3200 e virou módulo:
+ * mesmo login, mesmo serviço do Windows, mesmo endereço na rede da casa.
+ *
+ * Mesma forma de src/modulos/fichas.js: este arquivo só declara. A regra mora
+ * em src/fin/motor.js, as rotas em src/routes/fin.js e a tela em public/fin/.
+ */
+
+module.exports = {
+  id: "fin",
+  nome: "Fin.go",
+  descricao:
+    "Financeiro: contas a pagar e receber, bancos, conciliação, notas da SEFAZ, boletos e DRE.",
+  versao: require("../../package.json").version,
+
+  /**
+   * O cartão só aparece para quem tem fin.ver. O acesso a módulos da pessoa
+   * (src/nucleo/acesso.js) libera tudo quando ninguém restringiu — certo para
+   * estoque e fichas, errado para saldo de banco. Ver src/routes/painel.js.
+   */
+  permissao: "fin.ver",
+
+  permissoes: [
+    {
+      grupo: "Financeiro (Fin.go)",
+      itens: [
+        { chave: "fin.ver", nome: "Ver o financeiro (contas, extrato, notas, relatórios)" },
+        { chave: "fin.lancar", nome: "Lançar no financeiro, conciliar e buscar na SEFAZ e nos bancos" },
+      ],
+    },
+  ],
+
+  abas: [{ id: "fin", label: "Financeiro", icone: "💰", permissao: "fin.ver" }],
+
+  rotas: [{ caminho: "/api/fin", router: require("../routes/fin") }],
+};

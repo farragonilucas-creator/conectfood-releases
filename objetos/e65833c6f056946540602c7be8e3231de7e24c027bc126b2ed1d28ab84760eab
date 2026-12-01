@@ -1,0 +1,1567 @@
+import { api, baixarArquivo, pedirBlob, enviarBinario } from "../api.js";
+import { estado, ehAdmin } from "../state.js";
+import { recarregar } from "../bus.js";
+import { el, esc, dataHoraBR, toast } from "../util.js";
+
+/**
+ * CONFIGURAÇÕES DO TAG.GO — só o que é deste módulo.
+ *
+ * Código do administrador, nome, logo, backup, impressão do celular, agente e
+ * estado do sistema são da CASA (ConectFOOD), e moram em renderCentral().
+ * Aqui ficam impressora de etiquetas, dia da contagem e posto de saída.
+ */
+export function render() {
+  const alvo = el("tab-config");
+  if (!ehAdmin()) {
+    alvo.innerHTML = `<div class="empty">Acesso restrito ao administrador.</div>`;
+    return;
+  }
+
+  alvo.innerHTML = `
+    <h2 class="section">Configurações do Tag.go</h2>
+    <div class="subtle" style="margin-bottom:14px;max-width:640px;">
+      Aqui fica só o que é do Tag.go. Código, backup, marca e acessos estão na tela
+      do ConectFOOD (botão ConectFOOD no menu, aba Configurações).
+    </div>
+    <div class="grid2">
+      <div>
+        <div class="card">
+          <div class="font-display" style="margin-bottom:12px;">Impressora de etiquetas</div>
+          <div id="c_impressora" class="subtle">carregando…</div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:4px;">Dia da contagem</div>
+          <div class="subtle" style="margin-bottom:12px;">
+            É o dia em que a contagem de estoque é feita — e, por consequência, o dia em que a
+            semana do Tag.go fecha. Toda semana passa a ter sete dias, então uma pode ser comparada
+            com a outra no CMV.
+          </div>
+          <div id="c_dia" class="subtle">carregando…</div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Posto de saída</div>
+          <div id="c_posto" class="subtle">carregando…</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  carregarImpressora();
+  carregarDiaDaContagem();
+  carregarPosto();
+}
+
+/**
+ * CONFIGURAÇÕES DA CASA — mora na plataforma ConectFOOD.
+ *
+ * `alvoId` é o contêiner da aba Configurações do launcher. Quem chama já confere
+ * a permissão; a rota continua recusando quem não pode.
+ */
+export function renderCentral(alvoId = "config-corpo") {
+  const alvo = el(alvoId);
+  if (!alvo) return;
+  if (!estado.pode("config.gerenciar")) {
+    alvo.innerHTML = `<div class="empty">Seu perfil não permite mudar as configurações da casa.</div>`;
+    return;
+  }
+
+  alvo.innerHTML = `
+    <h2 class="section">Configurações da casa</h2>
+    <div class="subtle" style="margin-bottom:14px;max-width:640px;">
+      Valem para todos os módulos do ConectFOOD: código do administrador, nome, marca,
+      backup e impressão do celular.
+    </div>
+    <div class="grid2">
+      <div>
+        <div class="card">
+          <div class="font-display" style="margin-bottom:12px;">Trocar código do administrador</div>
+          <label class="field"><span>Código atual</span>
+            <input id="c_atual" type="password" inputmode="numeric" autocomplete="current-password"/></label>
+          <label class="field"><span>Novo código (6 a 10 dígitos)</span>
+            <input id="c_novo" type="password" inputmode="numeric" autocomplete="new-password"/></label>
+          <label class="field"><span>Confirmar novo código</span>
+            <input id="c_conf" type="password" inputmode="numeric" autocomplete="new-password"/></label>
+          <div id="c_msg"></div>
+          <button type="button" class="btn btn-primary" id="c_trocar">Salvar novo código</button>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Nome do sistema</div>
+          <label class="field"><span>Aparece na aba do navegador e ao lado da marca</span>
+            <input id="c_nome" value="${esc(estado.nomeSistema)}" maxlength="60"/></label>
+          <div id="c_nomeMsg"></div>
+          <button type="button" class="btn btn-outline" id="c_salvarNome">Salvar nome</button>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:4px;">Logo da loja</div>
+          <div class="subtle" style="margin-bottom:12px;">
+            Sai impressa no alto de toda etiqueta, no lugar onde hoje aparece a palavra
+            Tag.go. Prefira uma imagem <strong>sólida e escura sobre fundo claro ou
+            transparente</strong> — impressora térmica não tem cinza: cada ponto queima
+            ou não queima.
+          </div>
+          <div id="c_logo" class="subtle">carregando…</div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Imprimir do celular</div>
+          <div id="c_rede" class="subtle">carregando…</div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Agente de impressão</div>
+          <div id="c_agente" class="subtle">carregando…</div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Estado do sistema</div>
+          <div id="c_saude" class="subtle">carregando…</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="font-display" style="margin-bottom:12px;">Backup</div>
+          <div id="c_backup" class="subtle">carregando…</div>
+
+          <div style="display:flex;gap:8px;margin-top:16px;">
+            <button type="button" class="btn btn-primary" id="c_backupAgora">Fazer backup agora</button>
+            <button type="button" class="btn btn-outline" id="c_baixarDados" style="white-space:nowrap;">⬇ Baixar</button>
+          </div>
+          <div id="c_backupMsg" style="margin-top:12px;"></div>
+
+          <div class="subtle" style="margin-top:14px;border-top:1px solid var(--line-suave);padding-top:12px;">
+            <strong>Baixar</strong> traz a base completa para o seu computador. Vale fazer de vez em
+            quando e guardar fora do OneDrive — é o que protege se a conta da nuvem for perdida.
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:8px;">Backup completo (todos os módulos)</div>
+          <div class="subtle" style="margin-bottom:10px;">
+            Leva a base, o Financeiro e o Time.go num arquivo só, cifrado com a senha que você
+            escolher. É o arquivo para levar a casa para outro servidor. A cópia-mãe automática
+            é gravada sozinha nas pastas de backup e no OneDrive, sem credenciais bancárias.
+          </div>
+          <input id="c_bcSenha" type="password" placeholder="senha do arquivo (mínimo 6 caracteres)" style="width:100%;margin-bottom:8px;" />
+          <label style="display:flex;gap:6px;align-items:center;margin-bottom:10px;">
+            <input id="c_bcCred" type="checkbox" />
+            <span>incluir credenciais bancárias (Inter, Bradesco, Pluggy)</span>
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" id="c_bcGerar">⬇ Gerar backup completo</button>
+            <button type="button" class="btn btn-outline" id="c_bcMae">Atualizar cópia-mãe agora</button>
+          </div>
+          <div id="c_bcMsg" style="margin-top:10px;"></div>
+
+          <div style="margin-top:16px;border-top:1px solid var(--line-suave);padding-top:12px;">
+            <div class="font-display" style="margin-bottom:6px;">Importar backup completo</div>
+            <div class="subtle">
+              Troca a base e os módulos por este arquivo. A base atual é guardada antes.
+              Depois de importar, reinicie o ConectFOOD para o Financeiro e o Time.go carregarem.
+            </div>
+            <input id="c_bcArq" type="file" accept=".tgbk" style="width:100%;margin:8px 0;" />
+            <input id="c_bcSenhaImp" type="password" placeholder="senha do arquivo" style="width:100%;margin-bottom:8px;" />
+            <input id="c_bcConf" placeholder="digite RESTAURAR para confirmar" style="width:100%;margin-bottom:8px;" />
+            <button type="button" class="btn btn-ghost" id="c_bcImportar">Importar backup completo</button>
+            <div id="c_bcImportMsg" style="margin-top:10px;"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Últimos backups</div>
+          <div id="c_listaBackups" class="subtle">carregando…</div>
+        </div>
+
+        <div class="card zona-perigo" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:4px;">Começar do zero</div>
+          <div class="subtle" style="margin-bottom:12px;">
+            Para sair do teste e entrar na operação de verdade.
+          </div>
+          <div id="c_zerar">carregando…</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  el("c_trocar").addEventListener("click", () => trocarPin(el("c_trocar")));
+  el("c_salvarNome").addEventListener("click", () => salvarNome(el("c_salvarNome")));
+  el("c_backupAgora").addEventListener("click", () => backupAgora(el("c_backupAgora")));
+  el("c_baixarDados").addEventListener("click", () => baixarBase(el("c_baixarDados")));
+  el("c_bcGerar").addEventListener("click", () => gerarCompleto(el("c_bcGerar")));
+  el("c_bcMae").addEventListener("click", () => atualizarMae(el("c_bcMae")));
+  el("c_bcImportar").addEventListener("click", () => importarCompleto(el("c_bcImportar")));
+  carregarSaude();
+  carregarBackup();
+  carregarRede();
+  carregarAgente();
+  carregarLogo();
+  carregarZerar();
+}
+
+async function carregarSaude() {
+  const alvo = el("c_saude");
+  try {
+    const s = await api.get("/api/saude");
+    alvo.innerHTML = `
+      <div>onde os dados ficam: <strong>${esc(s.backend === "firestore" ? "Firestore (nuvem)" : "arquivo (este computador)")}</strong></div>
+      <div>gravação: <strong>${s.ok ? "ok" : `com erro (${esc(s.ultimoErroDeGravacao || "")})`}</strong></div>
+      ${s.schemaVersion ? `<div>versão da base: <strong>${s.schemaVersion}</strong></div>` : ""}
+      <div>sessões abertas agora: <strong>${s.sessoesAtivas}</strong></div>
+      <div style="margin-top:6px;">
+        ${s.contagens.produtos} produtos · ${s.contagens.etiquetas} etiquetas ·
+        ${s.contagens.recebimentos} recebimentos · ${s.contagens.movimentacoes} movimentações
+      </div>`;
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+/* ------------------------------ Backup ------------------------------ */
+
+async function carregarBackup() {
+  const alvo = el("c_backup");
+  const lista = el("c_listaBackups");
+  try {
+    const b = await api.get("/api/backup");
+
+    const ultimo = b.ultimo
+      ? `<div>último backup: <strong>${dataHoraBR(b.ultimo.quando)}</strong>
+           <span class="subtle">(${esc(b.ultimo.motivo)})</span></div>`
+      : `<div class="neg">nenhum backup feito ainda nesta execução</div>`;
+
+    /**
+     * O backup vai para lugares diferentes conforme onde o sistema roda, e a tela
+     * precisa dizer isso com todas as letras — a pessoa que aperta "Fazer backup
+     * agora" tem que saber para onde o arquivo foi.
+     *
+     *   na cozinha  → uma pasta neste computador + uma pasta do OneDrive
+     *   publicado   → o espaço de arquivos do próprio projeto no Firebase
+     *                 (o computador da Google não tem pasta que sobreviva, e por
+     *                  muito tempo isso fez o backup falhar calado)
+     */
+    const principal = b.naNuvem
+      ? `<div style="margin-top:10px;">
+           <div><strong>No espaço de arquivos do projeto</strong></div>
+           <div style="word-break:break-all;font-size:10px;">${esc(b.localDir || "")}</div>
+           <div class="subtle" style="margin-top:2px;">
+             Fica fora do banco: mesmo que os dados sejam apagados, os backups continuam lá.
+           </div>
+         </div>`
+      : `<div style="margin-top:10px;">
+           <div><strong>Neste computador</strong></div>
+           <div style="word-break:break-all;font-size:10px;">${esc(b.localDir || "")}</div>
+         </div>
+         <div style="margin-top:10px;">
+           <div><strong>Na nuvem (OneDrive)</strong></div>
+           ${
+             b.nuvemAtiva
+               ? `<div class="pos">✓ cópia automática na nuvem ligada</div>
+                  <div style="word-break:break-all;font-size:10px;margin-top:2px;">${esc(b.nuvemDir)}</div>`
+               : `<div class="neg">✗ cópia na nuvem desligada</div>
+                  <div style="margin-top:2px;">Defina <code>BACKUP_NUVEM_DIR</code> no arquivo
+                  <code>.env</code> com uma pasta do OneDrive.</div>`
+           }
+         </div>`;
+
+    alvo.innerHTML = `
+      ${ultimo}
+      <div>automático: <strong>a cada mudança</strong> (cópia contínua, sempre a última versão), a cada <strong>${b.cadaHoras}h</strong>, ao ligar e ao desligar o sistema</div>
+      ${principal}
+      <div style="margin-top:10px;">
+        guarda <strong>${b.retencao.diarios}</strong> diários,
+        <strong>${b.retencao.semanais}</strong> semanais e
+        <strong>${b.retencao.mensais}</strong> mensais
+      </div>
+      ${b.ultimoErro ? `<div class="msg warn" style="margin-top:10px;">${esc(b.ultimoErro)}</div>` : ""}
+    `;
+
+    lista.innerHTML = (b.destinosAtuais || [])
+      .map((d) => {
+        const titulo =
+          d.tipo !== "nuvem"
+            ? "Neste computador"
+            : b.naNuvem
+              ? "No espaço de arquivos do projeto"
+              : "Na nuvem";
+        if (d.erro) return `<div><strong>${titulo}</strong>: <span class="neg">${esc(d.erro)}</span></div>`;
+        if (d.quantidade === 0) return `<div><strong>${titulo}</strong>: nenhum arquivo ainda</div>`;
+        return `
+          <div style="margin-bottom:12px;">
+            <div><strong>${titulo}</strong> — ${d.quantidade} arquivo(s)</div>
+            <table class="simple" style="margin-top:6px;">
+              <tbody>
+                ${d.arquivos
+                  .slice(0, 6)
+                  .map(
+                    (a) => `<tr>
+                      <td style="font-size:11px;">${esc(a.nome.replace("taggo-backup-", ""))}</td>
+                      <td class="num" style="font-size:11px;">${esc(a.tamanho)}</td>
+                    </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+            ${d.quantidade > 6 ? `<div style="margin-top:4px;">e mais ${d.quantidade - 6}…</div>` : ""}
+          </div>`;
+      })
+      .join("");
+    lista.insertAdjacentHTML("beforeend", blocoRestaurar(b));
+    const sel = el("c_restSel");
+    const botao = el("c_restBotao");
+    if (sel && botao) {
+      botao.addEventListener("click", () => restaurarBackupUI(botao));
+    }
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+    lista.innerHTML = "";
+  }
+}
+
+/**
+ * Restaurar é a operação mais perigosa do sistema: troca a base inteira. Por isso
+ * exige digitar RESTAURAR, e o servidor guarda a base atual antes de trocar.
+ */
+function blocoRestaurar(b) {
+  const arquivos = (b.destinosAtuais || []).flatMap((d) => (d.arquivos || []).map((a) => a.nome));
+  const unicos = [...new Set(arquivos)].sort().reverse();
+  if (!unicos.length) return "";
+  return `
+    <div class="card" style="margin-top:16px;">
+      <div class="font-display" style="margin-bottom:8px;">Restaurar uma cópia</div>
+      <div class="subtle" style="margin-bottom:10px;">
+        Troca TODA a base pelo conteúdo da cópia escolhida. A base atual é guardada antes,
+        então dá para voltar. Use só quando tiver certeza.
+      </div>
+      <select id="c_restSel" style="width:100%;margin-bottom:8px;">
+        ${unicos.map((n) => `<option value="${esc(n)}">${esc(n.replace("taggo-backup-", ""))}</option>`).join("")}
+      </select>
+      <input id="c_restConf" placeholder="digite RESTAURAR para confirmar" style="width:100%;margin-bottom:8px;" />
+      <button type="button" class="btn btn-ghost" id="c_restBotao">Restaurar esta cópia</button>
+    </div>`;
+}
+
+async function restaurarBackupUI(botao) {
+  const nome = el("c_restSel").value;
+  const confirmar = el("c_restConf").value.trim();
+  if (confirmar !== "RESTAURAR") {
+    el("c_backupMsg").innerHTML = `<div class="msg error">Para restaurar, digite RESTAURAR no campo de confirmação.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  try {
+    const r = await api.post("/api/backup/restaurar", { nome, confirmar: "RESTAURAR" });
+    el("c_backupMsg").innerHTML = `<div class="msg ok">Base restaurada. A base anterior foi guardada em ${esc(r.segurancaEm || "")}. Recarregue a página.</div>`;
+  } catch (err) {
+    el("c_backupMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+async function backupAgora(botao) {
+  const msg = el("c_backupMsg");
+  botao.disabled = true;
+  msg.innerHTML = `<div class="subtle">gravando e conferindo…</div>`;
+  try {
+    const r = await api.post("/api/backup", {});
+    const destinos = r.registro.destinos
+      .map((d) => (d.ok ? `${d.tipo} (${d.tamanho})` : `${d.tipo}: falhou`))
+      .join(" · ");
+    msg.innerHTML = `<div class="msg ok">Backup feito: ${esc(destinos)}</div>`;
+    toast("Backup feito e conferido.");
+    await carregarBackup();
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+async function baixarBase(botao) {
+  botao.disabled = true;
+  try {
+    const nome = await baixarArquivo("/api/backup/baixar");
+    toast(`Baixado: ${nome}`);
+  } catch (err) {
+    el("c_backupMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+/* ------------------------ Backup completo ------------------------ */
+
+async function gerarCompleto(botao) {
+  const msg = el("c_bcMsg");
+  const senha = el("c_bcSenha").value;
+  if (senha.length < 6) {
+    msg.innerHTML = `<div class="msg error">A senha do arquivo precisa de pelo menos 6 caracteres.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  msg.innerHTML = `<div class="subtle">gerando o arquivo completo…</div>`;
+  try {
+    const blob = await pedirBlob("/api/backup/completo", {
+      senha,
+      incluirCredenciais: el("c_bcCred").checked,
+    });
+    const data = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `ConectFOOD-completo-${data}.tgbk`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    msg.innerHTML = `<div class="msg ok">Backup completo gerado (${esc(String(Math.round(blob.size / 1024)))} KB). Guarde o arquivo e a senha juntos, em lugar seguro.</div>`;
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+async function atualizarMae(botao) {
+  const msg = el("c_bcMsg");
+  botao.disabled = true;
+  try {
+    const r = await api.post("/api/backup/mae", {});
+    const destinos = (r.destinos || [])
+      .map((d) => (d.ok ? `${d.tipo}: ok` : `${d.tipo}: falhou`))
+      .join(" · ");
+    msg.innerHTML = `<div class="msg ${r.ok ? "ok" : "error"}">Cópia-mãe gravada. ${esc(destinos)}</div>`;
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+async function importarCompleto(botao) {
+  const msg = el("c_bcImportMsg");
+  const arquivo = el("c_bcArq").files[0];
+  if (!arquivo) {
+    msg.innerHTML = `<div class="msg error">Escolha o arquivo .tgbk.</div>`;
+    return;
+  }
+  if (el("c_bcConf").value.trim() !== "RESTAURAR") {
+    msg.innerHTML = `<div class="msg error">Para importar, digite RESTAURAR no campo de confirmação.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  msg.innerHTML = `<div class="subtle">importando… não feche a janela.</div>`;
+  try {
+    const bytes = await arquivo.arrayBuffer();
+    const r = await enviarBinario("/api/backup/completo/importar", bytes, {
+      "x-senha": encodeURIComponent(el("c_bcSenhaImp").value),
+      "x-confirmar": "RESTAURAR",
+    });
+    msg.innerHTML = `<div class="msg ok">
+      Importado: ${r.arquivos} arquivos${r.incluiCredenciais ? " (com credenciais bancárias)" : ""}.
+      A situação anterior ficou guardada em <strong>${esc(r.seguranca)}</strong>.
+      <strong>Reinicie o ConectFOOD agora</strong> para o Financeiro e o Time.go carregarem os dados novos.
+    </div>`;
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+/* --------------------------- Código e nome --------------------------- */
+
+async function trocarPin(botao) {
+  const atual = el("c_atual").value;
+  const novo = el("c_novo").value;
+  const conf = el("c_conf").value;
+  const msg = el("c_msg");
+
+  if (!atual || !novo) {
+    msg.innerHTML = `<div class="msg error">Preencha o código atual e o novo.</div>`;
+    return;
+  }
+  if (novo !== conf) {
+    msg.innerHTML = `<div class="msg error">A confirmação não confere com o novo código.</div>`;
+    return;
+  }
+  if (!/^\d{6,10}$/.test(novo)) {
+    msg.innerHTML = `<div class="msg error">O novo código deve ter de 6 a 10 dígitos.</div>`;
+    return;
+  }
+
+  botao.disabled = true;
+  try {
+    await api.put("/api/config", { adminPinAtual: atual, adminPinNovo: novo });
+    msg.innerHTML = `<div class="msg ok">Código atualizado.</div>`;
+    ["c_atual", "c_novo", "c_conf"].forEach((id) => { el(id).value = ""; });
+    toast("Código do administrador atualizado.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+async function salvarNome(botao) {
+  const nome = el("c_nome").value.trim();
+  if (!nome) return;
+  botao.disabled = true;
+  try {
+    const r = await api.put("/api/config", { nomeSistema: nome });
+    estado.nomeSistema = r.nomeSistema;
+    /**
+     * O nome do cliente vai para a ABA DO NAVEGADOR, não para o menu.
+     *
+     * A marca Tag.go no menu é fixa: é o produto que ele está usando. O nome da
+     * casa é o que distingue duas abas abertas lado a lado — que é o problema
+     * real de quem cuida de mais de uma unidade.
+     */
+    document.title = r.nomeSistema === "Tag.go" ? "Tag.go · Controle de cozinha" : `${r.nomeSistema} · Tag.go`;
+    el("c_nomeMsg").innerHTML = `<div class="msg ok">Nome atualizado.</div>`;
+  } catch (err) {
+    el("c_nomeMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+/* ------------------------------ Impressora ------------------------------ */
+
+/**
+ * A Tomate MDK-007 é equipamento OEM e nenhuma ficha técnica diz qual linguagem
+ * ela fala. Em vez de adivinhar, existe o botão de etiqueta de teste: a
+ * impressora demonstra, e o que sair bonito é o que fica.
+ */
+async function carregarImpressora(escolhida = "") {
+  const alvo = el("c_impressora");
+  try {
+    const [cfg, disp] = await Promise.all([
+      api.get("/api/impressao"),
+      api.get(`/api/impressao/disponiveis${escolhida ? `?impressora=${encodeURIComponent(escolhida)}` : ""}`),
+    ]);
+
+    if (!disp.suportado) {
+      alvo.innerHTML = `<div class="msg warn">${esc(disp.motivo)}</div>
+        <div>A impressão pelo navegador continua funcionando em qualquer sistema.</div>`;
+      return;
+    }
+
+    const lista = disp.impressoras || [];
+
+    /**
+     * ============================================================
+     *  QUAL IMPRESSORA FICA MARCADA NA LISTA
+     * ============================================================
+     *
+     * ESTE ERRO FAZIA A TELA PARECER QUEBRADA.
+     *
+     * Trocar a impressora no seletor dispara uma releitura — cada driver tem a
+     * própria lista de papéis, então é preciso perguntar de novo. Só que a
+     * releitura remontava o seletor marcando `cfg.impressora`, que é a
+     * impressora SALVA, e não a que a pessoa acabou de escolher.
+     *
+     * O efeito: você escolhia a impressora, a lista piscava, e voltava para a
+     * anterior. Parecia que o clique não pegava. E como nunca ficava
+     * selecionada, nunca dava para salvar — ou seja, era impossível cadastrar
+     * a primeira impressora da casa.
+     *
+     * A escolha de quem está mexendo vence a que está gravada. É só na hora de
+     * desenhar: salvar continua sendo um ato separado, com botão próprio.
+     */
+    const atual = escolhida || cfg.impressora || "";
+
+    /**
+     * TROCOU DE IMPRESSORA, O PAPEL SALVO NÃO VALE MAIS.
+     *
+     * O papel é da impressora: "Etiqueta 40x60" do driver de uma não é a mesma
+     * da outra, e pode nem existir lá. Manter o papel antigo marcado faria o
+     * sistema imprimir no papel errado — que é exatamente o defeito do QR
+     * cortado, de volta por outro caminho.
+     */
+    const trocouDeImpressora = Boolean(escolhida) && escolhida !== cfg.impressora;
+    const papelSalvo = trocouDeImpressora ? null : cfg.papel;
+
+    const fila = disp.fila || { trabalhos: [] };
+    const presos = fila.trabalhos || [];
+    const rolos = cfg.rolos || [];
+
+    alvo.innerHTML = `
+      <label class="field"><span>Impressora do computador</span>
+        <select id="c_impNome">
+          <option value="">— nenhuma —</option>
+          ${lista.map((n) => `<option value="${esc(n)}" ${atual === n ? "selected" : ""}>${esc(n)}</option>`).join("")}
+          ${atual && !lista.includes(atual)
+            ? `<option value="${esc(atual)}" selected>${esc(atual)} (não encontrada agora)</option>`
+            : ""}
+        </select>
+      </label>
+
+      <label class="field"><span>Rolo carregado na impressora</span>
+        <select id="c_impRolo">
+          ${rolos.map((r) =>
+            `<option value="${esc(r.id)}" ${cfg.rolo === r.id ? "selected" : ""}>${esc(r.nome)}</option>`
+          ).join("")}
+        </select>
+      </label>
+      <div class="subtle" style="margin:-6px 0 14px;" id="c_roloInfo">
+        ${(() => {
+          const r = rolos.find((x) => x.id === cfg.rolo) || rolos[0];
+          if (!r) return "";
+          return `${esc(r.descricao)}<br/>
+            ${r.larguraMm} × ${r.alturaMm} mm · impressão
+            <strong>${r.modo === "driver" ? "pelo driver do Windows" : "por comando TSPL direto"}</strong>.
+            ${r.modo === "driver"
+              ? "Funciona em qualquer impressora instalada, inclusive por Wi-Fi — quem fala com a rede é o driver."
+              : "Só serve para impressora que entende TSPL. Se der erro de conexão, o rolo escolhido está errado."}`;
+        })()}
+      </div>
+      <div class="subtle" style="margin:-8px 0 14px;">
+        O rolo fica preso à impressora, e não à tela de quem etiqueta: pedir um tamanho
+        diferente do rolo que está na máquina descalibra o sensor dela.
+      </div>
+
+      <label class="field"><span>Papel, como o driver da impressora chama</span>
+        <select id="c_impPapel">
+          <option value="">— deixar o sistema escolher —</option>
+          ${(disp.papeis || []).map((pp) => {
+            const valor = `${pp.nome}|${pp.larguraMm}|${pp.alturaMm}`;
+            const igual = papelSalvo && papelSalvo.nome === pp.nome;
+            return `<option value="${esc(valor)}" ${igual ? "selected" : ""}>
+              ${esc(pp.nome)} — ${pp.larguraMm} × ${pp.alturaMm} mm</option>`;
+          }).join("")}
+          ${papelSalvo && !(disp.papeis || []).some((pp) => pp.nome === papelSalvo.nome)
+            ? `<option value="${esc(`${papelSalvo.nome}|${papelSalvo.larguraMm}|${papelSalvo.alturaMm}`)}" selected>
+                 ${esc(papelSalvo.nome)} (não está mais no driver)</option>`
+            : ""}
+        </select>
+      </label>
+      <div class="subtle" style="margin:-6px 0 14px;">
+        <strong>É aqui que o QR cortado se resolve.</strong> Antes o sistema escolhia o papel
+        “mais parecido” com a medida do rolo — e quando nenhum casava, montava um papel
+        personalizado. Driver de etiquetadora recusa papel personalizado sem avisar e imprime
+        no papel que estava selecionado nele: se esse for menor, corta tudo que passa,
+        começando pelo rodapé, que é justamente onde ficam a validade e o QR.
+        ${(disp.papeis || []).length === 0
+          ? `<br/><span class="neg">Nenhum papel foi lido do driver${disp.erroPapeis ? `: ${esc(disp.erroPapeis)}` : ""}.
+             Escolha a impressora e clique em Salvar para eu tentar de novo.</span>`
+          : ""}
+      </div>
+
+      <label class="field"><span>Folga nas bordas (mm)</span>
+        <input id="c_impMargem" type="number" min="0" max="10" step="0.5"
+          value="${esc(cfg.margemMm || "")}" placeholder="${esc(String((cfg.medida && cfg.medida.margem) || 4))}"/></label>
+      <div class="subtle" style="margin:-6px 0 14px;">
+        Quanto o desenho se afasta da borda. A área imprimível de uma etiquetadora não é a
+        etiqueta inteira — a QL-810W imprime 58 dos 62 mm da fita — e cada driver informa isso
+        de um jeito. Se ainda cortar, aumente meio milímetro e imprima o teste de novo.
+        Em branco usa o padrão do rolo (${esc(String((cfg.medida && cfg.medida.margem) || 4))} mm).
+      </div>
+
+      <div class="subtle" style="margin:-6px 0 14px;">
+        Desenhando em <strong>${esc(String((cfg.medida && cfg.medida.largura) || "?"))} ×
+        ${esc(String((cfg.medida && cfg.medida.altura) || "?"))} mm</strong>,
+        QR de ${esc(String(Math.round(((cfg.medida && cfg.medida.qr) || 0) * 10) / 10))} mm.
+      </div>
+
+      ${disp.erro ? `<div class="msg warn">${esc(disp.erro)}</div>` : ""}
+      ${lista.length === 0 ? `<div class="msg warn">Nenhuma impressora instalada no Windows foi encontrada.</div>` : ""}
+
+      ${presos.length > 0 ? `
+        <div class="msg ${fila.comErro ? "error" : "warn"}">
+          <strong>${presos.length} trabalho(s) na fila de ${esc(cfg.impressora)}</strong>
+          ${fila.comErro ? " — em erro." : "."}
+          <div class="subtle" style="margin-top:4px;">
+            Trabalho que falha não sai da fila sozinho: ele segura todos os seguintes, e a
+            impressora passa a não imprimir nada. Limpar a fila resolve.
+          </div>
+          <div style="margin-top:8px;">
+            ${presos.slice(0, 5).map((t) => `<div class="subtle">#${esc(t.id)} · ${esc(t.estado)} · ${esc(t.documento)}</div>`).join("")}
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" id="c_impFila" style="margin-top:8px;">
+            Limpar a fila</button>
+        </div>` : ""}
+
+      <div id="c_impMsg"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" id="c_impSalvar">Salvar</button>
+        <button type="button" class="btn btn-outline" id="c_impTeste" style="white-space:nowrap;">Etiqueta de teste</button>
+        ${presos.length === 0 && cfg.impressora
+          ? `<button type="button" class="btn btn-ghost btn-sm" id="c_impFila">limpar a fila</button>`
+          : ""}
+      </div>
+      <div class="subtle" style="margin-top:12px;">
+        O celular pede e o computador imprime — Android e iPhone não enxergam impressora
+        USB compartilhada do Windows, então quem imprime é sempre esta máquina.
+      </div>`;
+
+    // Trocar o rolo redesenha a explicação: o modo de impressão muda com ele
+    el("c_impRolo").addEventListener("change", () => {
+      const r = rolos.find((x) => x.id === el("c_impRolo").value);
+      const info = el("c_roloInfo");
+      if (r && info) {
+        info.innerHTML = `${esc(r.descricao)}<br/>
+          ${r.larguraMm} × ${r.alturaMm} mm · impressão
+          <strong>${r.modo === "driver" ? "pelo driver do Windows" : "por comando TSPL direto"}</strong>.`;
+      }
+    });
+    const botaoFila = el("c_impFila");
+    if (botaoFila) botaoFila.addEventListener("click", () => limparFila(botaoFila));
+
+    // Trocar a impressora relê os papéis DELA: cada driver tem a sua lista
+    el("c_impNome").addEventListener("change", (e) => {
+      alvo.innerHTML = `<div class="subtle">lendo os papéis desta impressora…</div>`;
+      carregarImpressora(e.target.value);
+    });
+
+    el("c_impSalvar").addEventListener("click", () => salvarImpressora(el("c_impSalvar")));
+    el("c_impTeste").addEventListener("click", () => testarImpressora(el("c_impTeste")));
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+/**
+ * Imprimir do celular na impressora do computador.
+ *
+ * Três coisas precisam estar certas ao mesmo tempo, e quando uma falta o sintoma é
+ * sempre o mesmo — "não imprime" — sem dizer qual. Este bloco confere as três
+ * separadamente e mostra o que resolver:
+ *
+ *   1. o celular tem que abrir o endereço DE REDE do computador (não localhost,
+ *      que no celular aponta para o próprio celular);
+ *   2. o firewall do Windows tem que deixar a porta entrar;
+ *   3. a impressora tem que estar escolhida aqui.
+ */
+/**
+ * O papel escolhido, já com a medida que o driver informou.
+ *
+ * A medida vai guardada junto do nome de propósito: se o driver for reinstalado e
+ * aquele papel desaparecer, o desenho continua na medida certa e a impressão avisa
+ * que o papel sumiu, em vez de imprimir em qualquer um.
+ */
+function papelEscolhido() {
+  const bruto = el("c_impPapel") ? el("c_impPapel").value : "";
+  if (!bruto) return null;
+  const [nome, largura, altura] = bruto.split("|");
+  return { nome, larguraMm: Number(largura), alturaMm: Number(altura) };
+}
+
+/**
+ * O agente de impressão: quem imprime quando o sistema está na nuvem.
+ *
+ * Servidor no Firebase não alcança impressora na cozinha — nenhuma nuvem alcança. A
+ * ponte é ao contrário do intuitivo: quem inicia a conversa é o computador da
+ * cozinha, perguntando "tem etiqueta para imprimir?". Por isso funciona sem abrir
+ * porta no roteador, sem IP fixo e sem VPN.
+ */
+async function carregarAgente() {
+  const alvo = el("c_agente");
+  try {
+    const a = await api.get("/api/impressao/agente");
+    const p6 = a.pareamento;
+
+    const estado = !a.habilitado
+      ? `<div class="msg warn">
+           <strong>Desligado.</strong> Enquanto estiver assim, a versão publicada na internet
+           não consegue imprimir na cozinha — só o computador que roda o iniciar.bat imprime.
+         </div>`
+      : a.ouvindo
+        ? `<div class="msg ok"><strong>✓ A cozinha está ouvindo.</strong>
+             O agente apareceu ${a.minutosDesdeQueApareceu === 0 ? "agora" : `há ${a.minutosDesdeQueApareceu} min`}.
+             Etiqueta gerada de qualquer aparelho sai lá em segundos.</div>`
+        : `<div class="msg warn"><strong>Ligado, mas ninguém está ouvindo.</strong>
+             ${a.minutosDesdeQueApareceu === null
+               ? "O agente nunca apareceu."
+               : `O agente não aparece há ${a.minutosDesdeQueApareceu} min.`}
+             Abra o <code>agente.bat</code> no computador da cozinha.</div>`;
+
+    alvo.innerHTML = `
+      ${estado}
+      ${a.naFila > 0
+        ? `<div class="msg warn"><strong>${a.naFila} etiqueta(s) esperando na fila.</strong>
+             Elas saem sozinhas quando o agente aparecer — ninguém precisa reimprimir.</div>`
+        : ""}
+
+      ${a.servidorImprimeSozinho && !a.habilitado
+        ? `<div class="subtle" style="margin-bottom:12px;">
+             Rodando aqui na cozinha pelo <code>iniciar.bat</code>, o agente é dispensável:
+             este computador imprime direto. Ele passa a ser necessário quando a equipe usa
+             o endereço publicado na internet.</div>`
+        : ""}
+
+      <!--
+        O CÓDIGO DE PAREAMENTO é o caminho normal de instalação.
+
+        A chave de 43 caracteres continua ali embaixo, escondida, para quem já
+        tem o agente rodando e só precisa conferir. Mas quem está instalando não
+        deveria ver chave nenhuma: ele ouve seis dígitos por telefone e digita.
+      -->
+      ${p6 ? `
+        <div class="card" style="margin:12px 0;background:var(--cappuccino-fundo);border-color:var(--cappuccino);">
+          <div class="subtle" style="margin-bottom:4px;">Dite este código para quem está instalando:</div>
+          <div style="font-size:44px;font-weight:700;letter-spacing:0.18em;line-height:1.1;
+                      font-variant-numeric:tabular-nums;color:var(--grao);">
+            ${esc(p6.codigo)}
+          </div>
+          <div class="subtle" style="margin-top:6px;">
+            vale por <strong>${p6.minutosRestantes} min</strong> · uma vez só ·
+            ${p6.errosRestantes} tentativa(s) antes de expirar
+          </div>
+        </div>` : ""}
+
+      ${a.versaoAgente ? `
+        <div class="${a.agenteDesatualizado ? "msg warn" : "subtle"}" style="margin-bottom:12px;">
+          ${a.agenteDesatualizado
+            ? `<strong>O agente está na versão ${esc(a.versaoAgente)} e o sistema na ${esc(a.versaoServidor)}.</strong>
+               Mudanças de tela e de regra já chegaram sozinhas — mas o que mexe na IMPRESSÃO
+               (desenho da etiqueta, driver, rolo) só entra reinstalando o agente:
+               gere um código novo e rode o INSTALAR.bat lá de novo.`
+            : `Agente na versão ${esc(a.versaoAgente)}, igual à do sistema.
+               ${a.maquinaAgente ? `Computador: <strong>${esc(a.maquinaAgente)}</strong>.` : ""}`}
+        </div>` : ""}
+
+      ${a.pareadoEm ? `<div class="subtle" style="margin-bottom:12px;">
+        Último computador pareado: <strong>${esc(a.pareadoPor || "sem nome")}</strong>
+        em ${dataHoraBR(a.pareadoEm)}.</div>` : ""}
+
+      ${a.habilitado ? `
+        <details style="margin-bottom:12px;">
+          <summary class="subtle" style="cursor:pointer;">configurar na mão (sem o instalador)</summary>
+          <div class="subtle" style="margin-top:10px;">
+            No computador da cozinha, dentro da pasta do sistema, o arquivo <code>.env</code>
+            precisa destas duas linhas — depois é só rodar o <code>agente.bat</code>:
+            <div class="codigo-copiar">AGENTE_URL=${esc(window.location.origin)}
+AGENTE_CHAVE=${esc(a.chave)}</div>
+            Quem tiver esta chave lê a fila de impressão, então ela vale como senha.
+          </div>
+        </details>` : ""}
+
+      <div id="c_agMsg"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" id="c_agParear">
+          ${p6 ? "Gerar outro código" : "🔗 Instalar em um computador"}</button>
+        ${a.habilitado ? `<button type="button" class="btn btn-ghost btn-sm" id="c_agGerar">trocar a chave</button>` : ""}
+        ${a.habilitado ? `<button type="button" class="btn btn-ghost btn-sm" id="c_agDesligar">desligar</button>` : ""}
+      </div>
+      ${a.habilitado ? `<div class="subtle" style="margin-top:10px;">
+        Gerar chave nova derruba o agente que estiver rodando — ele precisa do
+        <code>.env</code> atualizado para voltar.</div>` : ""}`;
+
+    el("c_agParear").addEventListener("click", () => gerarCodigoDePareamento(el("c_agParear")));
+    const gerar = el("c_agGerar");
+    if (gerar) gerar.addEventListener("click", () => gerarChaveDoAgente(gerar));
+    const desligar = el("c_agDesligar");
+    if (desligar) desligar.addEventListener("click", () => desligarAgente(desligar));
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+/**
+ * Gera o código de seis dígitos e recarrega a tela para mostrá-lo grande.
+ *
+ * Não guarda o código em lugar nenhum aqui: quem manda é o servidor, que sabe
+ * quando ele vence e quantas tentativas restam. A tela só desenha o que veio.
+ */
+async function gerarCodigoDePareamento(botao) {
+  botao.disabled = true;
+  try {
+    const r = await api.post("/api/impressao/agente/parear", {});
+    toast(`Código ${r.codigo} — vale por ${r.minutos} minutos.`);
+    carregarAgente();
+  } catch (err) {
+    el("c_agMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function gerarChaveDoAgente(botao) {
+  botao.disabled = true;
+  try {
+    await api.post("/api/impressao/agente/chave", {});
+    toast("Chave gerada. Copie as duas linhas para o .env do computador da cozinha.");
+    carregarAgente();
+  carregarZerar();
+  } catch (err) {
+    el("c_agMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function desligarAgente(botao) {
+  if (!confirm("Desligar o agente? A versão publicada na internet deixa de imprimir na cozinha.")) return;
+  botao.disabled = true;
+  try {
+    await api.del("/api/impressao/agente/chave");
+    toast("Agente desligado.");
+    carregarAgente();
+  carregarZerar();
+  } catch (err) {
+    el("c_agMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/**
+ * O DIA DA CONTAGEM define a semana do Tag.go. Ver src/semana.js.
+ *
+ * Lido do servidor e não do estado da tela: o estado guarda o que veio no login,
+ * e este ajuste pode ter sido mudado por outra pessoa depois — num sistema com
+ * dois administradores, a tela mostraria o valor velho sem nenhum sinal disso.
+ */
+async function carregarDiaDaContagem() {
+  const alvo = el("c_dia");
+  try {
+    const cfg = await api.get("/api/config");
+    const dias = cfg.diasDaSemana || [];
+    const atual = Number(cfg.diaDaContagem);
+
+    alvo.innerHTML = `
+      <label class="field">
+        <span>A contagem é feita na</span>
+        <select id="c_diaContagem">
+          ${dias
+            .map(
+              (nome, i) =>
+                `<option value="${i}" ${atual === i ? "selected" : ""}>${esc(nome)}</option>`
+            )
+            .join("")}
+        </select>
+      </label>
+      <div class="msg ok" style="margin-bottom:12px;">
+        A semana do Tag.go fecha na <strong>${esc(dias[atual] || "")}</strong> — de
+        ${esc(dias[(atual + 1) % 7] || "")} a ${esc(dias[atual] || "")}.
+      </div>
+      <div id="c_diaMsg"></div>
+      <button type="button" class="btn btn-outline" id="c_salvarDia">Salvar dia</button>
+      <div class="subtle" style="margin-top:10px;">
+        Trocar o dia redesenha todas as semanas do histórico. O faturamento já lançado fica
+        preso às semanas antigas — vale conferir a tela de Análise depois de mudar.
+      </div>`;
+
+    el("c_salvarDia").addEventListener("click", () => salvarDiaDaContagem(el("c_salvarDia")));
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+async function salvarDiaDaContagem(botao) {
+  botao.disabled = true;
+  try {
+    const dia = Number(el("c_diaContagem").value);
+    await api.put("/api/config", { diaDaContagem: dia });
+    toast("Dia da contagem salvo. A semana do Tag.go passa a fechar nesse dia.");
+    carregarDiaDaContagem();
+  } catch (err) {
+    el("c_diaMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/* ------------------------- Posto de saída -------------------------
+ *
+ * O tablet na porta da câmara. Ver src/posto.js para o desenho; aqui é só o
+ * lugar onde o administrador liga, desliga e pega o link para abrir no aparelho.
+ */
+
+async function carregarPosto() {
+  const alvo = el("c_posto");
+  try {
+    const p = await api.get("/api/posto/admin");
+    const link = `${window.location.origin}/posto.html#chave=${encodeURIComponent(p.chave || "")}`;
+
+    const estado = !p.habilitado
+      ? `<div class="msg warn">
+           <strong>Desligado.</strong> Enquanto estiver assim, a saída só pode ser registrada
+           por quem entra no sistema e abre a aba Saída.
+         </div>`
+      : p.dePe
+        ? `<div class="msg ok"><strong>✓ O posto está de pé.</strong>
+             Falou com o servidor ${p.minutosDesdeQueApareceu === 0 ? "agora" : `há ${p.minutosDesdeQueApareceu} min`}.</div>`
+        : `<div class="msg warn"><strong>Ligado, mas o tablet não aparece.</strong>
+             ${p.minutosDesdeQueApareceu === null
+               ? "Nenhum aparelho foi autorizado ainda."
+               : `Última vez há ${p.minutosDesdeQueApareceu} min.`}</div>`;
+
+    /**
+     * Quem está sem matrícula aparece em destaque. Sem número a pessoa não
+     * consegue usar o posto — e descobriria isso na porta da câmara, de mãos
+     * ocupadas. Melhor o administrador saber antes.
+     */
+    const faltando = p.semMatricula.length
+      ? `<div class="msg warn" style="margin-top:12px;">
+           <strong>Sem matrícula:</strong> ${p.semMatricula.map(esc).join(", ")}.
+           Abra o cadastro dessas pessoas e salve — o número sai sozinho.
+         </div>`
+      : "";
+
+    const tabela = p.matriculas.length
+      ? `<table class="simple" style="margin-top:12px;">
+           <tbody>
+             ${p.matriculas
+               .map(
+                 (m) => `<tr>
+                   <td>${esc(m.nome)}</td>
+                   <td class="num"><strong>${esc(m.matricula || "—")}</strong></td>
+                 </tr>`
+               )
+               .join("")}
+           </tbody>
+         </table>`
+      : "";
+
+    alvo.innerHTML = `
+      ${estado}
+      ${p.habilitado ? `
+        <!--
+          O BOTÃO VEM ANTES DO ENDEREÇO.
+
+          Aqui havia só o endereço escrito, para copiar. Isso serve para levar o
+          posto a OUTRO aparelho — mas o caso mais comum é abrir aqui mesmo, e
+          para esse o endereço copiado é trabalho inventado: selecionar, copiar,
+          abrir aba, colar.
+
+          O botão abre direto, em aba nova. O endereço continua logo abaixo,
+          porque é ele que vai para o tablet.
+        -->
+        <button type="button" class="btn btn-primary" id="c_poAbrir" style="margin-bottom:12px;">
+          Abrir o posto de saída em outra aba
+        </button>
+
+        <div class="field"><span>Ou leve este endereço para o tablet</span>
+          <div class="codigo-copiar">${esc(link)}</div>
+        </div>
+        <div class="subtle" style="margin-bottom:12px;">
+          Abra este endereço no tablet UMA vez: ele guarda a autorização e não pede mais nada,
+          nem quando reiniciar. Deixe a tela aberta e ligada na tomada.
+          <strong>Quem tiver este link consegue dar baixa em etiqueta</strong>, então ele vale
+          como senha — mas é só isso que ele faz, e toda baixa fica registrada com a matrícula
+          de quem digitou.
+        </div>` : ""}
+
+      ${faltando}
+      ${p.habilitado ? tabela : ""}
+
+      <div id="c_poMsg"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+        <button type="button" class="btn ${p.habilitado ? "btn-outline" : "btn-primary"}" id="c_poGerar">
+          ${p.habilitado ? "Gerar chave nova" : "Ligar o posto"}</button>
+        ${p.habilitado ? `<button type="button" class="btn btn-ghost btn-sm" id="c_poDesligar">desligar</button>` : ""}
+      </div>
+      ${p.habilitado ? `<div class="subtle" style="margin-top:10px;">
+        Gerar chave nova desautoriza o tablet na hora — útil se o aparelho for perdido.
+        Depois é preciso abrir o link novo nele.</div>` : ""}`;
+
+    const abrir = el("c_poAbrir");
+    if (abrir) {
+      abrir.addEventListener("click", () => {
+        /**
+         * `noopener` não é formalidade: sem ele a aba nova recebe uma
+         * referência de volta para esta, e qualquer script carregado lá
+         * poderia redirecionar a janela do sistema. O posto é uma tela de
+         * corredor que fica aberta o dia inteiro — não é lugar de deixar essa
+         * porta encostada.
+         *
+         * O `_blank` nomeado como "posto" faz a segunda chamada reaproveitar a
+         * mesma aba em vez de encher o navegador de cópias do posto.
+         */
+        const nova = window.open(link, "posto", "noopener");
+        if (!nova) {
+          toast("O navegador bloqueou a aba. Libere os pop-ups deste endereço, ou copie o link abaixo.", "warn");
+          return;
+        }
+        toast("Posto aberto em outra aba.");
+      });
+    }
+
+    el("c_poGerar").addEventListener("click", () => gerarChaveDoPosto(el("c_poGerar")));
+    const desligar = el("c_poDesligar");
+    if (desligar) desligar.addEventListener("click", () => desligarPosto(desligar));
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+async function gerarChaveDoPosto(botao) {
+  botao.disabled = true;
+  try {
+    await api.post("/api/posto/admin/chave", {});
+    toast("Chave gerada. Abra o link no tablet do posto.");
+    carregarPosto();
+  } catch (err) {
+    el("c_poMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function desligarPosto(botao) {
+  if (!confirm("Desligar o posto? O tablet para de registrar saída na hora.")) return;
+  botao.disabled = true;
+  try {
+    await api.del("/api/posto/admin/chave");
+    toast("Posto desligado.");
+    carregarPosto();
+  } catch (err) {
+    el("c_poMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/**
+ * COMEÇAR DO ZERO.
+ *
+ * O bloco mostra o TAMANHO do que vai sumir antes de perguntar qualquer coisa —
+ * "1.240 movimentações" pesa diferente de um "tem certeza?". E diz em voz alta o que
+ * sobrevive, porque o medo de perder o acesso é o que faz as pessoas nunca limparem
+ * o teste e conviverem para sempre com dados sujos.
+ */
+async function carregarZerar() {
+  const alvo = el("c_zerar");
+  try {
+    const z = await api.get("/api/zerar");
+
+    alvo.innerHTML = `
+      ${z.escopos.map((e) => `
+        <div style="border:1px solid var(--line);border-radius:var(--raio);padding:12px 14px;margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;">
+            <strong>${esc(e.nome)}</strong>
+            <button type="button" class="btn btn-outline btn-sm" data-zerar="${esc(e.id)}">escolher</button>
+          </div>
+          <div class="subtle" style="margin-top:4px;">${esc(e.descricao)}</div>
+          ${e.vaiSumir.length
+            ? `<div class="subtle" style="margin-top:6px;">
+                 Some agora: ${e.vaiSumir.map((v) => `<strong>${v.quantos}</strong> ${esc(v.rotulo)}`).join(" · ")}
+               </div>`
+            : `<div class="subtle" style="margin-top:6px;">Não há nada para apagar neste escopo.</div>`}
+        </div>`).join("")}
+
+      <div class="msg ok" style="margin-top:4px;">
+        <strong>Continua valendo, nos dois casos:</strong>
+        <div style="margin-top:4px;">
+          ${z.preservado.map((p) => `<div class="subtle">· ${esc(p)}</div>`).join("")}
+        </div>
+      </div>
+      <div class="subtle" style="margin-top:8px;">
+        Um backup completo é gravado antes de apagar — e se ele falhar, nada é apagado.
+      </div>
+      <div id="c_zerarMsg"></div>`;
+
+    alvo.querySelectorAll("[data-zerar]").forEach((b) =>
+      b.addEventListener("click", () => confirmarZerar(z, b.dataset.zerar))
+    );
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+/**
+ * A confirmação pede a palavra E o código do administrador.
+ *
+ * A sessão dura horas e o tablet fica na bancada: quem passar por ele está logado
+ * como administrador sem ter digitado nada. Para uma operação sem volta, valer a
+ * sessão não basta — tem que ser a pessoa, agora. E digitar a palavra obriga a ler o
+ * que ela significa, coisa que um botão vermelho não consegue.
+ */
+function confirmarZerar(z, escopoId) {
+  const escopo = z.escopos.find((e) => e.id === escopoId);
+  if (!escopo) return;
+
+  const anterior = document.getElementById("zerar-dialogo");
+  if (anterior) anterior.remove();
+
+  const caixa = document.createElement("div");
+  caixa.id = "zerar-dialogo";
+  caixa.className = "motivo-fundo no-print";
+  caixa.innerHTML = `
+    <div class="motivo-cartao" style="max-width:440px;">
+      <div class="motivo-titulo" style="color:var(--vencida-c);">${esc(escopo.nome)}</div>
+      <div class="motivo-sub">${esc(escopo.descricao)}</div>
+
+      ${escopo.vaiSumir.length ? `
+        <div class="msg error" style="margin-top:12px;">
+          <strong>Vai apagar para sempre:</strong>
+          <div style="margin-top:4px;">
+            ${escopo.vaiSumir.map((v) => `<div>· ${v.quantos} ${esc(v.rotulo)}</div>`).join("")}
+          </div>
+        </div>` : ""}
+
+      <label class="field" style="margin-top:12px;">
+        <span>Digite ${esc(z.confirmacao)} para confirmar</span>
+        <input id="zr_palavra" autocomplete="off" placeholder="${esc(z.confirmacao)}"/></label>
+
+      <label class="field"><span>Seu código de administrador</span>
+        <input id="zr_pin" type="password" inputmode="numeric" autocomplete="current-password"/></label>
+
+      <div id="zr_msg"></div>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button type="button" class="btn btn-primary" id="zr_ok"
+          style="background:var(--vencida-c);border-color:var(--vencida-c);">
+          Fazer backup e zerar</button>
+        <button type="button" class="btn btn-ghost" id="zr_cancelar">cancelar</button>
+      </div>
+    </div>`;
+  document.body.appendChild(caixa);
+
+  const fechar = () => caixa.remove();
+  el("zr_cancelar").addEventListener("click", fechar);
+  caixa.addEventListener("click", (e) => {
+    if (e.target === caixa) fechar();
+  });
+
+  el("zr_ok").addEventListener("click", async () => {
+    const botao = el("zr_ok");
+    botao.disabled = true;
+    try {
+      const r = await api.post("/api/zerar", {
+        escopo: escopoId,
+        confirmacao: el("zr_palavra").value,
+        pin: el("zr_pin").value,
+      });
+      fechar();
+      const apagado = Object.entries(r.apagado || {})
+        .filter(([, q]) => q > 0)
+        .map(([k, q]) => `${q} ${k}`)
+        .join(", ");
+      el("c_zerarMsg").innerHTML = `<div class="msg ok" style="margin-top:10px;">
+        <strong>Pronto — ${esc(r.nome)}.</strong>
+        ${apagado ? `Apagados: ${esc(apagado)}.` : ""}
+        <div class="subtle" style="margin-top:4px;">
+          Backup de segurança gravado como <code>${esc(r.backup.arquivo || "—")}</code>.
+          Se precisar voltar atrás, use o restaurar.bat com esse arquivo.
+        </div>
+      </div>`;
+      toast("Sistema zerado. Backup gravado antes.");
+      await recarregar();
+      carregarZerar();
+      carregarSaude();
+    } catch (err) {
+      el("zr_msg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+      botao.disabled = false;
+    }
+  });
+}
+
+/** Limpa a fila travada e recarrega o bloco da impressora. */
+async function limparFila(botao) {
+  const msg = el("c_impMsg");
+  botao.disabled = true;
+  try {
+    const r = await api.post("/api/impressao/fila/limpar", {});
+    msg.innerHTML = `<div class="msg ok">${r.removidos} trabalho(s) removidos da fila.</div>`;
+    toast(r.removidos > 0 ? "Fila limpa. Tente imprimir de novo." : "A fila já estava vazia.");
+    carregarImpressora();
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function carregarRede() {
+  const alvo = el("c_rede");
+  try {
+    const r = await api.get("/api/impressao/rede");
+
+    if (!r.servidorImprime) {
+      alvo.innerHTML = `<div class="msg warn">
+        Este servidor não é o computador da cozinha (ou não é Windows), então ele não
+        alcança a etiquetadora. Para imprimir do celular, o sistema precisa estar rodando
+        pelo <code>iniciar.bat</code> no computador em que a impressora está ligada.</div>`;
+      return;
+    }
+
+    const enderecos = r.enderecos || [];
+    const passos = [
+      {
+        ok: enderecos.length > 0,
+        titulo: "Endereço para abrir no celular",
+        detalhe: enderecos.length
+          ? enderecos
+              .map((e) => `<div style="font-size:13px;"><strong>${esc(e.url)}</strong>
+                 <span class="subtle">(${esc(e.interface)})</span></div>`)
+              .join("")
+          : "Este computador não está numa rede. Ligue o Wi-Fi ou o cabo.",
+      },
+      {
+        ok: r.firewall.verificado ? r.firewall.liberado : null,
+        titulo: `Firewall liberando a porta ${r.porta}`,
+        detalhe: r.firewall.verificado
+          ? r.firewall.liberado
+            ? "Regra encontrada — o celular consegue entrar."
+            : `Sem regra. Enquanto isso o celular só fica girando sem carregar.
+               Abra o <strong>PowerShell como administrador</strong> e rode:
+               <div class="codigo-copiar"><code>New-NetFirewallRule -DisplayName "Tag.go" -Direction Inbound -Protocol TCP -LocalPort ${r.porta} -Action Allow</code></div>`
+          : `Não deu para conferir${r.firewall.erro ? `: ${esc(r.firewall.erro)}` : ""}.`,
+      },
+      {
+        ok: r.configurada,
+        titulo: "Impressora escolhida",
+        detalhe: r.configurada
+          ? `${esc(r.impressora)} — é ela que vai imprimir o que o celular pedir.`
+          : "Escolha a impressora no bloco acima.",
+      },
+    ];
+
+    alvo.innerHTML = `
+      ${passos
+        .map(
+          (p) => `<div style="margin-bottom:10px;">
+            <div><strong>${p.ok === true ? "✓" : p.ok === false ? "✗" : "•"} ${esc(p.titulo)}</strong></div>
+            <div class="${p.ok === false ? "neg" : ""}" style="margin-top:2px;">${p.detalhe}</div>
+          </div>`
+        )
+        .join("")}
+      <div style="border-top:1px solid var(--line-suave);padding-top:10px;margin-top:4px;">
+        No celular: abra o endereço, entre com o código, e em Etiquetas escolha
+        <strong>“Direto na impressora da cozinha”</strong>. O celular pede, o computador imprime.
+        ${r.noServidor ? "" : `<div class="pos" style="margin-top:6px;">
+          Você já está acessando de outro aparelho — o caminho está funcionando.</div>`}
+      </div>
+      <div class="subtle" style="margin-top:10px;">
+        O computador precisa ficar ligado com o <code>iniciar.bat</code> aberto, e os dois
+        aparelhos na mesma rede. Trocar de rede troca o endereço.
+      </div>`;
+  } catch (err) {
+    alvo.innerHTML = `<span class="neg">${esc(err.message)}</span>`;
+  }
+}
+
+async function salvarImpressora(botao) {
+  botao.disabled = true;
+  const msg = el("c_impMsg");
+  try {
+    await api.put("/api/config", {
+      impressora: el("c_impNome").value,
+      rolo: el("c_impRolo").value,
+      papel: papelEscolhido(),
+      margemMm: el("c_impMargem").value === "" ? 0 : Number(el("c_impMargem").value),
+    });
+    msg.innerHTML = `<div class="msg ok">Salvo.</div>`;
+    toast("Impressora configurada.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+async function testarImpressora(botao) {
+  const nome = el("c_impNome").value;
+  const msg = el("c_impMsg");
+  if (!nome) {
+    msg.innerHTML = `<div class="msg error">Escolha uma impressora primeiro.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  msg.innerHTML = `<div class="subtle">enviando etiqueta de teste…</div>`;
+  try {
+    // O teste usa o que está NA TELA, para dar para ajustar e testar sem salvar
+    const r = await api.post("/api/impressao/teste", {
+      impressora: nome,
+      rolo: el("c_impRolo").value,
+      papel: papelEscolhido(),
+      margemMm: el("c_impMargem").value === "" ? 0 : Number(el("c_impMargem").value),
+    });
+    msg.innerHTML = `<div class="msg ok">
+      Enviado ${esc(r.nomeDoRolo || r.rolo)} ${r.via === "driver" ? "pelo driver do Windows" : "por comando TSPL"}.
+      Se a etiqueta saiu com o texto e o QR no lugar, está tudo certo.
+      ${r.via === "tspl"
+        ? "Se saiu em branco ou com códigos estranhos, esta impressora não entende TSPL — troque o rolo para o da Brother, que imprime pelo driver."
+        : `Desenhado em ${r.medida ? `${r.medida.largura} × ${r.medida.altura} mm com ${r.medida.margem} mm de folga` : "medida padrão"}.
+           Se o QR ou a validade saíram cortados, aumente a folga em meio milímetro e teste de novo —
+           ou escolha outro papel na lista do driver.`}</div>`;
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+/* ------------------------- Logo da loja -------------------------
+ *
+ * A CONVERSÃO ACONTECE AQUI, NO NAVEGADOR, e a decisão está explicada em
+ * src/logo.js: nenhuma das quatro dependências do sistema lê imagem, e trazer
+ * uma biblioteca nativa de processamento gráfica só para isso seria o maior
+ * acréscimo de peso do projeto — para uma tarefa que o `<canvas>` faz sozinho.
+ *
+ * O servidor não confia no que sai daqui: ele confere tudo de novo.
+ */
+
+const LOGO_ALTURA = 40; // pontos; 5 mm numa cabeça térmica de 8 pontos/mm
+const LOGO_LARGURA_MAXIMA = 176;
+
+/**
+ * O LIMIAR DE PRETO E BRANCO. Abaixo disso vira ponto aceso.
+ *
+ * 0,62 e não 0,5. Marca costuma ser desenhada para tela, onde cinza médio ainda
+ * lê como cor; na térmica ele desaparece. Puxando o limiar para o claro, o traço
+ * de cinza médio sobrevive à conversão — e a prévia mostra o resultado antes de
+ * gastar etiqueta, que é o que permite a pessoa julgar sozinha.
+ */
+const LIMIAR = 0.62;
+
+let logoPendente = null;
+
+async function carregarLogo() {
+  const alvo = el("c_logo");
+  try {
+    const cfg = await api.get("/api/config");
+    desenharLogo(alvo, cfg.logoLoja || null);
+  } catch (err) {
+    alvo.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  }
+}
+
+function desenharLogo(alvo, logo) {
+  const atual = logo
+    ? `<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px;">
+         <div style="background:#fff;border:1px solid var(--linha);border-radius:8px;padding:8px 10px;">
+           <img src="${esc(logo.png)}" alt="Logo da loja" style="height:38px;display:block;" />
+         </div>
+         <div class="subtle" style="font-size:13px;">
+           <div><strong>${esc(logo.nome)}</strong></div>
+           <div>${logo.largura} × ${logo.altura} pontos — sai com cerca de
+                ${(logo.largura / 8).toFixed(1)} mm de largura na etiqueta</div>
+         </div>
+       </div>`
+    : `<div class="subtle" style="margin-bottom:12px;">
+         Nenhuma logo enviada. As etiquetas saem com a palavra Tag.go no alto.
+       </div>`;
+
+  alvo.innerHTML = `
+    ${atual}
+    <label class="field"><span>Escolha o arquivo (PNG, JPG ou SVG)</span>
+      <input id="c_logoArq" type="file" accept="image/png,image/jpeg,image/svg+xml,image/webp" /></label>
+    <div id="c_logoPrevia"></div>
+    <div id="c_logoMsg"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+      <button type="button" class="btn btn-primary" id="c_logoSalvar" disabled>Salvar logo</button>
+      ${logo ? `<button type="button" class="btn btn-ghost" id="c_logoRemover">Remover</button>` : ""}
+    </div>`;
+
+  el("c_logoArq").addEventListener("change", (e) => prepararLogo(e.target.files[0]));
+  el("c_logoSalvar").addEventListener("click", (e) => salvarLogo(e.currentTarget));
+  const remover = el("c_logoRemover");
+  if (remover) remover.addEventListener("click", (e) => removerLogo(e.currentTarget));
+}
+
+/**
+ * Lê o arquivo, reduz para a altura de impressão e converte para preto e branco.
+ *
+ * O fundo é pintado de BRANCO antes de desenhar. Sem isso, PNG com transparência
+ * chega com os pixels de fora zerados em todos os canais — inclusive no alfa — e
+ * o cálculo de brilho os lê como PRETO. O resultado é a marca correta dentro de
+ * um retângulo preto do tamanho da imagem, e é o erro mais comum deste caminho.
+ */
+async function prepararLogo(arquivo) {
+  const msg = el("c_logoMsg");
+  const previa = el("c_logoPrevia");
+  logoPendente = null;
+  el("c_logoSalvar").disabled = true;
+  previa.innerHTML = "";
+  msg.innerHTML = "";
+  if (!arquivo) return;
+
+  if (arquivo.size > 4 * 1024 * 1024) {
+    msg.innerHTML = `<div class="msg error">Arquivo grande demais. Use uma imagem de até 4 MB.</div>`;
+    return;
+  }
+
+  try {
+    const imagem = await carregarImagem(arquivo);
+    const proporcao = imagem.width / imagem.height || 1;
+    const largura = Math.max(8, Math.min(LOGO_LARGURA_MAXIMA, Math.round(LOGO_ALTURA * proporcao)));
+
+    const tela = document.createElement("canvas");
+    tela.width = largura;
+    tela.height = LOGO_ALTURA;
+    const pincel = tela.getContext("2d");
+    pincel.fillStyle = "#fff";
+    pincel.fillRect(0, 0, largura, LOGO_ALTURA);
+    pincel.drawImage(imagem, 0, 0, largura, LOGO_ALTURA);
+
+    const pixels = pincel.getImageData(0, 0, largura, LOGO_ALTURA).data;
+    const bits = [];
+    for (let linha = 0; linha < LOGO_ALTURA; linha += 1) {
+      let texto = "";
+      for (let coluna = 0; coluna < largura; coluna += 1) {
+        const p = (linha * largura + coluna) * 4;
+        // Brilho perceptual: o olho enxerga o verde muito mais que o azul
+        const brilho = (pixels[p] * 0.299 + pixels[p + 1] * 0.587 + pixels[p + 2] * 0.114) / 255;
+        texto += brilho < LIMIAR ? "1" : "0";
+      }
+      bits.push(texto);
+    }
+
+    if (!bits.some((l) => l.includes("1"))) {
+      msg.innerHTML = `<div class="msg error">
+        A imagem ficou toda em branco depois da conversão. Isso acontece com marcas muito
+        claras ou em degradê — tente uma versão sólida e escura.</div>`;
+      return;
+    }
+
+    logoPendente = {
+      nome: arquivo.name || "logo",
+      largura,
+      altura: LOGO_ALTURA,
+      bits,
+      png: tela.toDataURL("image/png"),
+    };
+
+    previa.innerHTML = `
+      <div class="subtle" style="margin:10px 0 6px;font-size:13px;">
+        <strong>Assim vai sair na etiqueta</strong> — preto e branco puro, no tamanho real:
+      </div>
+      <div style="background:#fff;border:1px solid var(--linha);border-radius:8px;
+                  padding:10px 12px;display:inline-block;">
+        <img src="${logoPendente.png}" alt="Prévia da logo"
+             style="height:38px;display:block;image-rendering:pixelated;" />
+      </div>`;
+    el("c_logoSalvar").disabled = false;
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">Não consegui ler essa imagem: ${esc(err.message)}</div>`;
+  }
+}
+
+function carregarImagem(arquivo) {
+  return new Promise((resolve, reject) => {
+    const leitor = new FileReader();
+    leitor.onerror = () => reject(new Error("arquivo ilegível"));
+    leitor.onload = () => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("formato não reconhecido"));
+      img.src = leitor.result;
+    };
+    leitor.readAsDataURL(arquivo);
+  });
+}
+
+async function salvarLogo(botao) {
+  if (!logoPendente) return;
+  botao.disabled = true;
+  try {
+    await api.put("/api/config", { logoLoja: logoPendente });
+    logoPendente = null;
+    toast("Logo salva. As próximas etiquetas já saem com ela.");
+    await carregarLogo();
+  } catch (err) {
+    el("c_logoMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function removerLogo(botao) {
+  if (!confirm("Remover a logo? As etiquetas voltam a sair com a palavra Tag.go no alto.")) return;
+  botao.disabled = true;
+  try {
+    await api.put("/api/config", { logoLoja: null });
+    toast("Logo removida.");
+    await carregarLogo();
+  } catch (err) {
+    el("c_logoMsg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}

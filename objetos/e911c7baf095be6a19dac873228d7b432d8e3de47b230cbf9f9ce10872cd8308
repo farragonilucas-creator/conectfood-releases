@@ -1,0 +1,181 @@
+/**
+ * A FILA DO POSTO — o que faz o tablet nunca parar.
+ *
+ * O posto fica na porta da câmara fria, que costuma ser o pior canto de wi-fi da
+ * casa: parede grossa, porta de metal, e o roteador do outro lado. Se cada bipada
+ * dependesse da rede estar de pé naquele segundo, a tela travaria no meio do
+ * serviço — e "travou" na porta da câmara com a fila atrás significa que alguém
+ * vai levar sem bipar. Uma vez que isso acontece, o controle acabou.
+ *
+ * Então a ordem é invertida. A bipada NÃO espera o servidor:
+ *
+ *   1. entra na fila, guardada no próprio tablet
+ *   2. a tela responde na hora (som e cor), porque a bipada já é um fato
+ *   3. a fila tenta subir, sozinha, em segundo plano
+ *   4. sem rede, fica esperando — inclusive se o tablet for desligado
+ *
+ * Ela sobrevive a reinício porque mora em `localStorage`, não na memória da
+ * página. Fechar a aba sem querer é comum; perder duas horas de saída por causa
+ * disso não pode ser.
+ *
+ * SEM DUPLICAR. O caso perigoso é a rede cair depois de o servidor gravar e antes
+ * de a resposta voltar: o tablet acha que falhou e reenvia. O servidor responde
+ * `ja-saiu` — e isso é tratado como SUCESSO, não como erro, porque a etiqueta só
+ * sai de circulação uma vez. É a própria etiqueta que faz o papel de número de
+ * controle, e por isso não existe um aqui.
+ */
+
+const CHAVE_FILA = "taggo.posto.fila";
+/** Espera crescente entre tentativas, para não martelar a rede que já está ruim. */
+const ESPERAS_MS = [2000, 5000, 15000, 30000, 60000];
+
+let fila = [];
+let enviando = false;
+let cronometro = null;
+let tentativasSeguidas = 0;
+let aoMudar = () => {};
+let enviar = async () => ({ ok: false });
+
+/* ------------------------------ Guardar ------------------------------ */
+
+function ler() {
+  try {
+    const bruto = localStorage.getItem(CHAVE_FILA);
+    const lista = bruto ? JSON.parse(bruto) : [];
+    return Array.isArray(lista) ? lista : [];
+  } catch {
+    /**
+     * Fila ilegível não pode derrubar o posto. Perder as pendentes é ruim; ficar
+     * sem registrar as próximas é pior — e é o que aconteceria se isso estourasse.
+     */
+    return [];
+  }
+}
+
+function gravar() {
+  try {
+    localStorage.setItem(CHAVE_FILA, JSON.stringify(fila));
+  } catch {
+    /* cota cheia: a fila segue na memória desta sessão */
+  }
+  aoMudar(situacao());
+}
+
+/* ------------------------------ Envio ------------------------------ */
+
+function agendar(ms) {
+  if (cronometro) clearTimeout(cronometro);
+  cronometro = setTimeout(() => {
+    cronometro = null;
+    escoar();
+  }, ms);
+}
+
+/**
+ * Tenta subir a fila, um por um e em ordem.
+ *
+ * Em ordem de propósito: se três pessoas bipam durante a queda, a sequência do
+ * que aconteceu é informação — e mandar tudo de uma vez faria o servidor gravar
+ * numa ordem que não foi a real.
+ */
+async function escoar() {
+  if (enviando || fila.length === 0) return;
+  if (navigator.onLine === false) {
+    agendar(ESPERAS_MS[0]);
+    return;
+  }
+
+  enviando = true;
+  try {
+    while (fila.length > 0) {
+      const item = fila[0];
+      let resposta;
+      try {
+        resposta = await enviar(item);
+      } catch {
+        /**
+         * Falhou em FALAR com o servidor. A bipada continua na fila — este é o
+         * caso que a fila existe para atender, e tirar daqui perderia o registro.
+         */
+        tentativasSeguidas += 1;
+        agendar(ESPERAS_MS[Math.min(tentativasSeguidas - 1, ESPERAS_MS.length - 1)]);
+        return;
+      }
+
+      /**
+       * Chegou ao servidor: sai da fila, tenha ele aceitado ou recusado.
+       *
+       * Recusa (etiqueta inexistente, matrícula errada) é resposta, não falha de
+       * rede. Reenviar seria repetir a mesma recusa para sempre e entupir a fila
+       * atrás dela. O que foi recusado vira aviso na tela.
+       */
+      fila.shift();
+      tentativasSeguidas = 0;
+      item.resposta = resposta;
+      gravar();
+      aoMudar(situacao(), item);
+    }
+  } finally {
+    enviando = false;
+  }
+}
+
+/* ------------------------------ Interface ------------------------------ */
+
+function situacao() {
+  return {
+    pendentes: fila.length,
+    online: navigator.onLine !== false,
+    tentando: enviando,
+  };
+}
+
+/**
+ * Liga a fila. `enviar` recebe um item e devolve a resposta do servidor; deve
+ * LANÇAR quando não conseguir falar com ele — é essa diferença que decide entre
+ * tirar da fila e continuar tentando.
+ */
+export function iniciar({ enviar: fn, aoMudar: cb }) {
+  enviar = fn;
+  aoMudar = cb || (() => {});
+  fila = ler();
+
+  // Rede voltou: tenta na hora, sem esperar o próximo cronômetro
+  window.addEventListener("online", () => {
+    tentativasSeguidas = 0;
+    escoar();
+  });
+  window.addEventListener("offline", () => aoMudar(situacao()));
+
+  /**
+   * Uma batida lenta de fundo, além dos eventos. `online` mente com frequência:
+   * o aparelho pode estar ligado ao roteador e o roteador sem internet, e nesse
+   * caso o evento nunca dispara. A batida é o que tira a fila do lugar.
+   */
+  setInterval(() => escoar(), 20000);
+
+  if (fila.length > 0) escoar();
+  aoMudar(situacao());
+}
+
+/** Põe uma bipada na fila e devolve na hora. A tela não espera o servidor. */
+export function empurrar(item) {
+  fila.push(item);
+  gravar();
+  escoar();
+  return situacao();
+}
+
+export function pendentes() {
+  return fila.slice();
+}
+
+export function estado() {
+  return situacao();
+}
+
+/** Força uma tentativa agora — o botão "tentar de novo" da tela. */
+export function tentarAgora() {
+  tentativasSeguidas = 0;
+  escoar();
+}

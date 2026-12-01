@@ -1,0 +1,204 @@
+"use strict";
+
+const express = require("express");
+const auth = require("../auth");
+const estoque = require("../estoque");
+const estoqueEtiquetas = require("../estoque-etiquetas");
+const { usar } = require("../dados");
+const modulos = require("../nucleo/modulos");
+const acesso = require("../nucleo/acesso");
+const { rota } = require("../rota");
+const { hojeISO, qtd, custo, dinheiro, num } = require("../util");
+
+const router = express.Router();
+
+function diasEntre(deISO, ateISO) {
+  const a = new Date(`${deISO}T00:00:00Z`);
+  const b = new Date(`${ateISO}T00:00:00Z`);
+  return Math.round((b - a) / 86400000);
+}
+
+function statusValidade(validadeISO, hoje) {
+  const dif = diasEntre(hoje, validadeISO);
+  if (dif < 0) return "vencida";
+  if (dif <= 1) return "atencao";
+  return "fresca";
+}
+
+/** Números do painel inicial calculados de uma vez no servidor — a tela só desenha. */
+router.get(
+  "/resumo",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    const bruto = await usar().resumo();
+    const hoje = hojeISO();
+    const ativos = bruto.produtos;
+
+    const validades = { fresca: 0, atencao: 0, vencida: 0 };
+    for (const l of bruto.etiquetasAtivas) validades[statusValidade(l.validade, hoje)] += 1;
+
+    const falta30 = dinheiro(
+      bruto.movimentacoesRecentes
+        .filter((m) => (m.tipo === "ajuste" && m.valor < 0) || m.origemTipo === "perda")
+        .reduce((s, m) => s + Math.abs(num(m.valor)), 0)
+    );
+    const entradas30 = dinheiro(
+      bruto.movimentacoesRecentes
+        .filter((m) => m.tipo === "entrada")
+        .reduce((s, m) => s + num(m.valor), 0)
+    );
+
+    /**
+     * O VALOR EM ESTOQUE VEM DAS ETIQUETAS EM CIRCULAÇÃO, não do saldo lançado.
+     *
+     * O saldo lançado é uma afirmação; a etiqueta é uma unidade que existe. Quando os
+     * dois divergem, quem está certo é a etiqueta — e a diferença não é erro do
+     * sistema, é a medida de quanto saiu sem ninguém registrar. Ver
+     * src/estoque-etiquetas.js.
+     */
+    const valorEtiquetado = estoqueEtiquetas.valorTotal(bruto.etiquetasAtivas, ativos);
+    const valorLancado = estoque.valorEmEstoque(ativos);
+    const semRastreio = estoqueEtiquetas.semRastreio(ativos, bruto.etiquetasAtivas);
+
+    res.json({
+      valorEstoque: valorEtiquetado,
+      /** O que o sistema calculou pelos lançamentos. Serve de contraprova. */
+      valorLancado,
+      diferencaDeControle: dinheiro(valorEtiquetado - valorLancado),
+      /**
+       * Produtos com saldo lançado e nenhuma etiqueta. Pela regra do sistema eles
+       * valem zero — e isso precisa aparecer, senão alguém vai procurar mercadoria
+       * que o estoque diz não ter.
+       */
+      semRastreio: semRastreio.slice(0, 10),
+      semRastreioTotal: semRastreio.length,
+      valorSemRastreio: dinheiro(semRastreio.reduce((s, p) => s + p.valorQueSumiu, 0)),
+      produtosAtivos: ativos.length,
+      semEstoque: ativos.filter((p) => qtd(p.estoqueAtual) <= 0).length,
+      emEstoqueMinimo: ativos.filter(
+        (p) => qtd(p.estoqueAtual) > 0 && qtd(p.estoqueAtual) <= qtd(p.estoqueMinimo)
+      ).length,
+      semCusto: ativos.filter((p) => qtd(p.estoqueAtual) > 0 && custo(p.custoMedio) <= 0).length,
+      validades,
+      etiquetasAtivas: bruto.etiquetasAtivas.length,
+      /** Falta apurada nas contagens dos últimos 30 dias. Não é prejuízo comprovado:
+       *  pode ser consumo sem baixa, perda ou erro de lançamento. */
+      falta30,
+      // Nome antigo, para telas que ainda não foram atualizadas
+      quebra30: falta30,
+      entradas30,
+      ultimaContagem: bruto.ultimaContagem
+        ? {
+            createdAt: bruto.ultimaContagem.createdAt,
+            responsavel: bruto.ultimaContagem.responsavel,
+            totalFaltaValor:
+              bruto.ultimaContagem.totalFaltaValor ?? bruto.ultimaContagem.totalQuebraValor,
+            totalQuebraValor: bruto.ultimaContagem.totalQuebraValor,
+          }
+        : null,
+    });
+  })
+);
+
+/**
+ * OS MÓDULOS DESTA INSTALAÇÃO.
+ *
+ * A primeira coisa que a plataforma responde sobre si mesma: o que está de pé,
+ * em que versão, e o que tentou subir e não conseguiu.
+ *
+ * `falhos` vai junto de propósito. Módulo que não sobe é a falha mais silenciosa
+ * possível numa plataforma modular: a tela simplesmente não aparece, e quem
+ * procura conclui que o recurso não existe — não que ele quebrou. Expor a lista
+ * transforma um sumiço inexplicável numa linha que diz o que houve.
+ */
+router.get(
+  "/modulos",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    const lista = modulos.listar();
+    const cfg = await usar().config.ler();
+
+    /**
+     * A LISTA É A DESTA PESSOA, não a da instalação.
+     *
+     * Mostrar um cartão de módulo que a pessoa não alcança produz um clique
+     * que leva a um 403 — e um 403 numa tela inicial parece defeito, não
+     * política. Quem não tem acesso ao módulo simplesmente não o vê.
+     *
+     * Os `falhos` continuam para todo mundo de propósito: módulo que não subiu
+     * é problema da instalação, e quem notar primeiro pode ser qualquer um.
+     */
+    const meus = acesso.modulosDe(req.usuario, lista.ativos);
+    lista.ativos = lista.ativos.filter((m) => meus.includes(m.id));
+    /**
+     * E O MÓDULO QUE EXIGE PERMISSÃO SÓ APARECE PARA QUEM A TEM.
+     *
+     * O acesso por módulo nasce aberto (quem não teve a lista restringida
+     * entra em tudo) — certo para estoque e fichas, errado para o financeiro,
+     * que tem saldo de banco e folha. O Fin.go declara `permissao: "fin.ver"`
+     * e some da tela de quem não tem; a trava de verdade continua sendo a das
+     * rotas dele (src/routes/fin.js).
+     */
+    lista.ativos = lista.ativos.filter(
+      (m) => !m.permissao || (req.usuario.permissoes || []).includes(m.permissao)
+    );
+    res.json({
+      plataforma: {
+        nome: "ConectFOOD",
+        versao: require("../../package.json").version,
+        /** O nome que a casa escolheu. É o que a tela inicial mostra embaixo. */
+        casa: cfg.nomeSistema || "",
+      },
+      ...lista,
+      /** O que ainda não existe, para a tela inicial mostrar em cinza. */
+      previstos: require("../modulos").PREVISTOS,
+      /** As abas que esta PESSOA pode ver — o menu sai daqui. */
+      abas: modulos
+        .abas()
+        .filter((a) => meus.includes(a.modulo))
+        .filter((a) => !a.permissao || req.usuario.permissoes.includes(a.permissao)),
+    });
+  })
+);
+
+/** Estado do sistema — útil para checar se o servidor online está saudável. */
+router.get(
+  "/saude",
+  auth.exigirLogin,
+  rota(async (req, res) => {
+    const dados = usar();
+    const saude = await dados.saude();
+
+    /**
+     * QUEM AINDA USA CÓDIGO CURTO.
+     *
+     * O mínimo subiu de 4 para 6 dígitos quando o sistema passou a poder ser
+     * alcançado de fora — ver src/routes/funcionarios.js. Os códigos antigos
+     * continuam valendo de propósito: invalidá-los trancaria a equipe inteira
+     * do lado de fora numa atualização, no meio do serviço.
+     *
+     * Mas eles precisam aparecer em algum lugar, senão ninguém troca. Aqui vai
+     * só a CONTA e os nomes — nunca o código nem o resumo dele, que não devem
+     * sair do servidor por rota nenhuma.
+     */
+    const equipe = await dados.funcionarios.listar();
+    const curtos = equipe
+      .filter((f) => f.ativo !== false && Number(f.pinDigitos || 0) > 0 && Number(f.pinDigitos) < 6)
+      .map((f) => f.nome);
+
+    res.json({
+      ...saude,
+      codigosCurtos: {
+        quantos: curtos.length,
+        nomes: curtos.slice(0, 20),
+        aviso:
+          curtos.length > 0
+            ? `${curtos.length} pessoa(s) ainda usam código de menos de 6 dígitos. ` +
+              "Com o acesso de fora ligado, troque antes de expor o sistema."
+            : "",
+      },
+    });
+  })
+);
+
+module.exports = router;

@@ -1,0 +1,53 @@
+# Marca — Tag.go
+
+| arquivo | uso |
+|---|---|
+| `simbolo.svg` | **o arquivo principal.** Usa `currentColor`: a cor vem do CSS, não do arquivo. Serve em verde sobre escuro, branco sobre verde e grafite sobre branco. |
+| `icone-32.png` | favicon, para navegador que ainda não aceita SVG |
+| `icone-180.png` | ícone ao adicionar à tela inicial do iPhone |
+| `icone-512.png` | ícone de aplicativo |
+| `simbolo-branco.png` | símbolo em branco, para quando PNG for exigido sobre fundo colorido |
+| `simbolo-grafite.png` | símbolo em grafite, para fundo claro e impressão |
+
+## A palavra-marca não é imagem
+
+"Tag.go" é **texto** no HTML, com `Tag` em Bold e `.go` na cor de destaque — como
+manda o manual. Em texto ela sai nítida em qualquer tela, acompanha o zoom de
+quem enxerga pouco e é lida por leitor de tela. Uma imagem borraria no tablet e
+não diria nada a quem não enxerga.
+
+O estilo está em `styles.css`, na classe `.palavra`.
+
+## Grafia
+
+| onde | como |
+|---|---|
+| texto corrido, documentos, telas | **Tag.go** |
+| ícones pequenos, onde o ponto não lê | **TagGo** |
+| identificadores técnicos (arquivos, chaves) | `taggo` |
+
+## Para refazer os PNG a partir do SVG
+
+O `currentColor` não é entendido por conversores de linha de comando, então a
+cor precisa ser escrita antes:
+
+```bash
+cd public/marca
+python3 -c "
+s=open('simbolo.svg',encoding='utf-8').read()
+open('/tmp/verde.svg','w',encoding='utf-8').write(s.replace('currentColor','#00C896'))
+"
+for t in 32 180 512; do
+  convert -background none -density 1200 -resize ${t}x${t} /tmp/verde.svg icone-$t.png
+done
+```
+
+## De onde vem o vetor
+
+O `simbolo.svg` é o **traçado do logotipo aprovado** — a forma real, não uma
+reconstrução. Uma primeira versão deste arquivo foi redesenhada a olho a partir
+da imagem do manual e ficava parecida sem ser igual: os ângulos do T e o corte
+do check não batiam. Foi substituída.
+
+O enquadramento é **quadrado** de propósito, para o símbolo não distorcer em
+campo quadrado — favicon, ícone de aplicativo, avatar.

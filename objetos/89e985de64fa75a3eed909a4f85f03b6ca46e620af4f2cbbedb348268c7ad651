@@ -1,0 +1,183 @@
+"use strict";
+
+/**
+ * Rotas da importação em massa de cadastros.
+ *
+ *   GET  /api/importacao/modelo            baixa o modelo (?comDados=1 traz o que já existe)
+ *   POST /api/importacao/previa            lê a planilha e mostra o que entraria — não grava
+ *   POST /api/importacao/importar          refaz a análise e grava, se estiver tudo limpo
+ *
+ * A planilha vai no corpo como base64 (JSON), para não depender de um
+ * multipart que o projeto não tem. O limite de tamanho está no app.js, antes do
+ * JSON global de 1 MB.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const backup = require("../backup");
+const importacao = require("../importacao");
+const planilhaLer = require("../planilhaLer");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { agora } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+const podeGerenciar = auth.exigir("cadastros.gerenciar");
+
+const TAMANHO_MAXIMO = 6 * 1024 * 1024;
+const MAXIMO_DE_IMPORTACOES = 100;
+
+/** Estado atual que a análise compara. Inclui inativos, para não duplicar nada. */
+async function estadoDaCasa(dados) {
+  const [categorias, locais, fornecedores, produtos] = await Promise.all([
+    dados.categorias.listar({ incluirInativos: true }),
+    dados.locais.listar({ incluirInativos: true }),
+    dados.fornecedores.listar({ incluirInativos: true }),
+    dados.produtos.listar({ incluirInativos: true }),
+  ]);
+  return { categorias, locais, fornecedores, produtos };
+}
+
+function decodificarArquivo(corpo) {
+  if (typeof corpo.arquivo !== "string" || !corpo.arquivo) {
+    return { erro: "Envie a planilha." };
+  }
+  const buffer = Buffer.from(corpo.arquivo, "base64");
+  if (buffer.length === 0) return { erro: "A planilha veio vazia." };
+  if (buffer.length > TAMANHO_MAXIMO) return { erro: "Planilha grande demais (máximo 6 MB)." };
+  return { buffer };
+}
+
+/** Lê e analisa; devolve a análise ou um erro de leitura do arquivo. */
+async function analisarArquivo(buffer, atualizarExistentes, dados) {
+  let abas;
+  try {
+    abas = planilhaLer.lerPlanilha(buffer);
+  } catch (err) {
+    return { erroDeLeitura: `Não consegui ler a planilha: ${err.message}. Salve como .xlsx ou .csv e tente de novo.` };
+  }
+  const estado = await estadoDaCasa(dados);
+  const analise = importacao.analisar({ abas, dados: estado, atualizarExistentes });
+  return { analise, hash: importacao.impressaoDoArquivo(buffer) };
+}
+
+function resumoParaTela(analise) {
+  return {
+    ok: analise.ok,
+    resumo: analise.resumo,
+    erros: analise.erros,
+    avisos: analise.avisos,
+    novos: {
+      categorias: analise.plano.categorias.map((c) => c.nome),
+      locais: analise.plano.locais.map((l) => l.nome),
+      fornecedores: analise.plano.fornecedores.map((f) => f.nome),
+      itens: analise.plano.itens.map((i) => i.nome),
+    },
+    atualizar: analise.plano.atualizarItens.map((a) => a.nome),
+  };
+}
+
+router.get(
+  "/modelo",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const estado = await estadoDaCasa(dados);
+    const buffer = importacao.montarModelo({
+      comDados: req.query.comDados === "1",
+      dados: estado,
+    });
+    const nome = req.query.comDados === "1" ? "tagGo-cadastros-atuais.xlsx" : "tagGo-modelo-cadastros.xlsx";
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${nome}"`);
+    res.send(buffer);
+  })
+);
+
+router.post(
+  "/previa",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const lido = decodificarArquivo(corpo);
+    if (lido.erro) return res.status(400).json({ error: lido.erro });
+
+    const resultado = await analisarArquivo(lido.buffer, corpo.atualizarExistentes === true, usar());
+    if (resultado.erroDeLeitura) return res.status(400).json({ error: resultado.erroDeLeitura });
+
+    const config = await usar().config.ler();
+    const jaImportada = (config.importacoes || []).find((i) => i.hash === resultado.hash) || null;
+
+    res.json({
+      ...resumoParaTela(resultado.analise),
+      jaImportada: jaImportada ? { quando: jaImportada.quando, nome: jaImportada.nome } : null,
+    });
+  })
+);
+
+router.post(
+  "/importar",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const lido = decodificarArquivo(corpo);
+    if (lido.erro) return res.status(400).json({ error: lido.erro });
+
+    const dados = usar();
+
+    // TRAVA 1: o mesmo arquivo não entra duas vezes
+    const config = await dados.config.ler();
+    const importacoes = Array.isArray(config.importacoes) ? config.importacoes : [];
+    const hash = importacao.impressaoDoArquivo(lido.buffer);
+    const jaFoi = importacoes.find((i) => i.hash === hash);
+    if (jaFoi) {
+      return res.status(409).json({
+        error: `Esta planilha já foi importada em ${new Date(jaFoi.quando).toLocaleString("pt-BR")}. Para importar de novo, altere ao menos uma linha.`,
+      });
+    }
+
+    // A análise é refeita aqui, do zero: a prévia de antes não vale para gravar
+    const resultado = await analisarArquivo(lido.buffer, corpo.atualizarExistentes === true, dados);
+    if (resultado.erroDeLeitura) return res.status(400).json({ error: resultado.erroDeLeitura });
+    const { analise } = resultado;
+
+    // TRAVA 2: tudo ou nada
+    if (!analise.ok) {
+      return res.status(422).json({
+        error: `Encontrei ${analise.erros.length} erro(s). Nada foi importado: corrija a planilha e envie de novo.`,
+        erros: analise.erros,
+      });
+    }
+
+    const totalNovo = Object.values(analise.resumo).reduce((s, r) => s + r.novos + (r.atualizar || 0), 0);
+    if (totalNovo === 0) {
+      return res.status(400).json({ error: "Não há nada novo para importar nesta planilha." });
+    }
+
+    // TRAVA 3: backup antes de gravar. Sem backup, não grava.
+    const backupFeito = await backup.executar({ motivo: "antes-importacao", dados });
+    if (!backupFeito || backupFeito.ok === false) {
+      return res.status(500).json({
+        error: `Não consegui fazer o backup antes de importar (${backupFeito?.erro || "sem destino de backup configurado"}). Nada foi importado.`,
+      });
+    }
+
+    const feitos = await importacao.gravar({ plano: analise.plano, dados });
+
+    const registro = {
+      hash,
+      nome: String(corpo.nome || "planilha").slice(0, 120),
+      quando: agora(),
+      resumo: feitos,
+    };
+    await dados.config.salvar({
+      importacoes: [...importacoes, registro].slice(-MAXIMO_DE_IMPORTACOES),
+    });
+
+    res.json({ ok: true, feitos, avisos: analise.avisos });
+  })
+);
+
+module.exports = router;

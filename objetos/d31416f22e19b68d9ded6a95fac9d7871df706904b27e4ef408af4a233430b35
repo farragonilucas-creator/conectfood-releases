@@ -1,0 +1,228 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  ATUALIZAÇÃO LEVE — só os arquivos que mudaram
+ * ============================================================
+ *
+ * O .msi reinstala tudo a cada versão: Node embutido, dependências, serviço e
+ * código. São dezenas de megabytes para trocar, quase sempre, meia dúzia de
+ * arquivos de código — e passa pelo Windows Installer, que é a parte que mais
+ * falha (1603 e 1619 no RITO, em 30/11 e 01/12).
+ *
+ * A atualização leve troca só o CÓDIGO (src, public e os arquivos da raiz do
+ * app), e só o que mudou:
+ *
+ *   1. quem publica sobe para o GitHub os arquivos novos, cada um guardado
+ *      pelo próprio SHA-256 (`objetos/<sha256>`), e um ÍNDICE da versão que
+ *      diz qual SHA-256 vai em cada caminho. Arquivo que não mudou não sobe;
+ *   2. o servidor baixa o índice, compara com o que está instalado, baixa só
+ *      os diferentes e confere o SHA-256 de cada um;
+ *   3. um ajudante (atualizar-leve.ps1) para o serviço, troca os arquivos,
+ *      sobe o serviço, confere se o sistema respondeu e DESFAZ se não.
+ *
+ * QUANDO NÃO DÁ: se a "plataforma" mudou (versão do Node embutido, serviço do
+ * Windows, instalador) ou as dependências (package-lock.json), o código novo
+ * pode precisar de algo que a casa não tem. Aí vale o .msi, como sempre.
+ *
+ * A CONFIANÇA é a mesma da atualização por .msi, e não menor: o manifesto vem
+ * por https de host conhecido (src/nucleo/atualizacao.js), o índice só é aceito
+ * se o SHA-256 dele bater com o do manifesto, e cada arquivo só é aceito se o
+ * SHA-256 dele bater com o do índice. Quem trocar um arquivo no meio do caminho
+ * não consegue fazer o servidor instalá-lo.
+ *
+ * Este módulo é usado dos DOIS lados: pelo servidor (preparar) e por quem
+ * publica (instalador-msi/publicar-leve.js monta o índice com as mesmas regras).
+ */
+
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+/** Arquivos soltos da raiz do app que a atualização leve pode trocar. */
+const ARQUIVOS = ["server.js", "index.js", "package.json", "package-lock.json", "atualizar.ps1", "atualizar-leve.ps1"];
+/** Pastas que a atualização leve espelha. node_modules NÃO: dependência nova é .msi. */
+const PASTAS = ["src", "public"];
+
+const INDICE_MAXIMO_BYTES = 4 * 1024 * 1024;
+const ARQUIVO_MAXIMO_BYTES = 30 * 1024 * 1024;
+const ARQUIVOS_MAXIMO = 20000;
+
+const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+
+/**
+ * Um caminho relativo que veio de FORA (índice baixado) só é aceito se estiver
+ * dentro do escopo: um arquivo solto conhecido, ou algo dentro de src/ ou
+ * public/, sem `..`, sem barra invertida, sem caminho absoluto. Sem esta
+ * trava, um índice adulterado com "../../Windows/..." faria o ajudante — que
+ * roda como SYSTEM — escrever em qualquer lugar da máquina.
+ */
+function caminhoSeguro(rel) {
+  const r = String(rel || "");
+  if (!r || r.length > 400) return false;
+  if (r.includes("\\") || r.includes("\0") || r.startsWith("/") || /^[a-z]:/i.test(r)) return false;
+  const partes = r.split("/");
+  if (partes.some((p) => !p || p === "." || p === "..")) return false;
+  if (!/^[\w .@()+,=\-\[\]~#&'!$%]+$/.test(partes.join(""))) return false;
+  if (partes.length === 1) return ARQUIVOS.includes(r);
+  return PASTAS.includes(partes[0]);
+}
+
+/**
+ * Os arquivos do escopo numa pasta, como `{ "src/app.js": caminhoAbsoluto }`.
+ *
+ * `mapa` existe por causa de quem publica: na pasta do projeto o atualizar.ps1
+ * mora em instalador-msi/, e no app instalado ele mora na raiz.
+ */
+function listar(raiz, mapa = {}) {
+  const out = {};
+  for (const f of ARQUIVOS) {
+    const abs = path.join(raiz, mapa[f] || f);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) out[f] = abs;
+  }
+  const andar = (dir, rel) => {
+    let itens;
+    try { itens = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const it of itens) {
+      const abs = path.join(dir, it.name), r = rel + "/" + it.name;
+      if (it.isDirectory()) andar(abs, r);
+      else if (it.isFile()) out[r] = abs;
+    }
+  };
+  for (const d of PASTAS) andar(path.join(raiz, d), d);
+  return out;
+}
+
+/** `{ caminho: sha256 }` de tudo que está no escopo. */
+function indice(raiz, mapa = {}) {
+  const lista = listar(raiz, mapa), out = {};
+  for (const [rel, abs] of Object.entries(lista)) out[rel] = sha256(fs.readFileSync(abs));
+  return out;
+}
+
+/**
+ * O que trocar e o que apagar para `local` virar `remoto`.
+ *
+ * Só se apaga dentro de src/ e public/. Um arquivo solto da raiz que sumiu do
+ * índice fica onde está: apagar o server.js por um índice incompleto deixaria
+ * a casa sem sistema, e o custo de sobrar um arquivo é nenhum.
+ */
+function diferenca(local, remoto) {
+  const copiar = Object.keys(remoto).filter((r) => remoto[r] !== local[r]).sort();
+  const apagar = Object.keys(local).filter((r) => !(r in remoto) && PASTAS.includes(r.split("/")[0])).sort();
+  return { copiar, apagar };
+}
+
+/* ---------------- a "plataforma": o que só o .msi troca ---------------- */
+
+const ARQ_PLATAFORMA = "plataforma.json";
+
+function lerJson(p) {
+  try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; }
+}
+function hashArquivo(p) {
+  try { return sha256(fs.readFileSync(p)); } catch { return ""; }
+}
+
+/** A raiz do app instalado (onde está o server.js). */
+function raizDoApp() {
+  return path.join(__dirname, "..", "..");
+}
+
+/**
+ * Esta casa pode receber a atualização leve deste manifesto?
+ *
+ * Três condições, e todas têm motivo:
+ *   - a casa sabe a própria plataforma (plataforma.json, gravado pelo .msi a
+ *     partir desta versão). Casa instalada antes disso precisa de um .msi
+ *     primeiro — é a única vez;
+ *   - a plataforma é a mesma do pacote leve;
+ *   - as dependências (package-lock.json) são as mesmas.
+ */
+function aplicavel(manifesto, { raiz = raizDoApp() } = {}) {
+  const leve = manifesto && manifesto.leve;
+  if (!leve) return { ok: false, motivo: "esta versão não tem pacote leve" };
+  const plat = lerJson(path.join(raiz, ARQ_PLATAFORMA));
+  if (!plat || !plat.plataforma) return { ok: false, motivo: "esta instalação ainda não sabe a própria plataforma (precisa de um .msi primeiro)" };
+  if (plat.plataforma !== leve.base) return { ok: false, motivo: "a plataforma mudou (Node, serviço ou instalador): precisa do .msi" };
+  if (hashArquivo(path.join(raiz, "package-lock.json")) !== leve.lock) return { ok: false, motivo: "as dependências mudaram: precisa do .msi" };
+  return { ok: true };
+}
+
+/* ---------------- o lado do servidor: baixar e preparar ---------------- */
+
+async function baixarTexto(url, buscar, maximo) {
+  const r = await buscar(url, { signal: AbortSignal.timeout(30000), headers: { "user-agent": "ConectFOOD-atualizador" }, redirect: "follow" });
+  if (!r.ok) throw new Error(`${url.split("/").slice(-2).join("/")} respondeu ${r.status}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (buf.length > maximo) throw new Error("arquivo maior que o esperado");
+  return buf;
+}
+
+/**
+ * Baixa o índice e os arquivos que mudaram para uma pasta de preparo, e
+ * escreve o plano que o ajudante executa. Não toca no app instalado.
+ *
+ * Devolve `{ ok, plano, copiar, apagar, bytes }` ou `{ ok: false, erro }`.
+ * Nunca lança.
+ */
+async function preparar(manifesto, { buscar = globalThis.fetch, raiz = raizDoApp(), pasta, confiavel = () => true } = {}) {
+  try {
+    const leve = manifesto.leve;
+    if (!confiavel(leve.indice) || !confiavel(leve.objetos)) return { ok: false, erro: "endereço do pacote leve não é https de um host conhecido" };
+
+    const bruto = await baixarTexto(leve.indice, buscar, INDICE_MAXIMO_BYTES);
+    if (sha256(bruto) !== leve.sha256) return { ok: false, erro: "o índice baixado não confere com o publicado" };
+    let ind;
+    try { ind = JSON.parse(bruto.toString("utf8")); } catch { return { ok: false, erro: "o índice não é um JSON válido" }; }
+    const remoto = (ind && ind.arquivos) || {};
+    const nomes = Object.keys(remoto);
+    if (!nomes.length || nomes.length > ARQUIVOS_MAXIMO) return { ok: false, erro: "índice vazio ou grande demais" };
+    for (const rel of nomes) {
+      if (!caminhoSeguro(rel)) return { ok: false, erro: `caminho recusado no índice: ${rel}` };
+      if (!/^[0-9a-f]{64}$/.test(String(remoto[rel]))) return { ok: false, erro: `SHA-256 inválido no índice: ${rel}` };
+    }
+    if (!remoto["server.js"] || !remoto["package.json"]) return { ok: false, erro: "índice sem server.js ou package.json — recusado" };
+
+    const { copiar, apagar } = diferenca(indice(raiz), remoto);
+    const destino = path.join(pasta, "arquivos");
+    fs.rmSync(pasta, { recursive: true, force: true });
+    fs.mkdirSync(destino, { recursive: true });
+
+    let bytes = 0;
+    const base = leve.objetos.replace(/\/+$/, "");
+    const cache = {};
+    for (const rel of copiar) {
+      const h = remoto[rel];
+      if (!cache[h]) {
+        const buf = await baixarTexto(`${base}/${h}`, buscar, ARQUIVO_MAXIMO_BYTES);
+        if (sha256(buf) !== h) return { ok: false, erro: `o arquivo ${rel} baixado não confere com o publicado` };
+        cache[h] = buf;
+        bytes += buf.length;
+      }
+      const alvo = path.join(destino, ...rel.split("/"));
+      fs.mkdirSync(path.dirname(alvo), { recursive: true });
+      fs.writeFileSync(alvo, cache[h]);
+    }
+
+    const plano = path.join(pasta, "plano.json");
+    fs.writeFileSync(plano, JSON.stringify({ versao: manifesto.versao, app: raiz, arquivos: destino, copiar, apagar }, null, 2));
+    return { ok: true, plano, copiar, apagar, bytes };
+  } catch (err) {
+    return { ok: false, erro: `falhou ao preparar a atualização leve: ${err.message}` };
+  }
+}
+
+module.exports = {
+  ARQUIVOS,
+  PASTAS,
+  ARQ_PLATAFORMA,
+  sha256,
+  caminhoSeguro,
+  listar,
+  indice,
+  diferenca,
+  aplicavel,
+  preparar,
+  raizDoApp,
+};

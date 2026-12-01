@@ -1,0 +1,166 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  CASAMENTO — item da nota fiscal × produto do estoque
+ * ============================================================
+ *
+ * A nota traz o nome que o FORNECEDOR usa ("LEITE COND PIRACANJUBA 395G"); o
+ * estoque tem o nome da CASA ("Leite condensado"). Este módulo decide o vínculo
+ * e, quando não tem certeza, devolve candidatos para a pessoa escolher.
+ *
+ * A regra é deliberadamente conservadora:
+ *   - "certo" só por código de barras (EAN) ou por um apelido já confirmado
+ *     antes. Nunca por palpite de nome.
+ *   - Nome parecido vira "duvida", com os candidatos ordenados.
+ *   - Nada parecido vira "novo": a pessoa cria o produto ali mesmo.
+ *   - Mesmo "certo" vira "duvida" se a unidade da nota não bate com a do
+ *     produto (ex.: a nota vem em CX e o produto é em kg). Peso errado no
+ *     estoque é o erro caro, então isso sempre pergunta.
+ *
+ * Tudo aqui é função pura: não lê banco nem disco. Quem chama passa os dados.
+ */
+
+/** Palavras que não identificam o produto. Ficam fora da comparação. */
+const IRRELEVANTES = new Set([
+  "DE", "DA", "DO", "DAS", "DOS", "COM", "SEM", "E", "EM", "P", "C",
+  "CX", "CAIXA", "PCT", "PC", "PACOTE", "UND", "UN", "UNID", "LATA",
+  "GARRAFA", "SACO", "EMB", "EMBALAGEM", "KG", "G", "GR", "L", "LT", "ML",
+]);
+
+/** Quantidade grudada na descrição: 395G, 1,5KG, 2L, 12UN. Não diz o produto. */
+const QUANTIDADE = /\b\d+(?:[.,]\d+)?\s*(?:KG|GR|G|ML|LT|L|UN|UND|CX)?\b/g;
+
+/**
+ * Nome do item, reduzido às palavras que identificam o produto. Sem acento,
+ * sem caixa, sem quantidade, sem palavras vazias. Devolve a lista de palavras.
+ */
+function palavras(texto) {
+  return String(texto || "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toUpperCase()
+    .replace(QUANTIDADE, " ")
+    .replace(/[^A-Z ]+/g, " ")
+    .split(/\s+/)
+    .filter((p) => p.length > 1 && !IRRELEVANTES.has(p));
+}
+
+/** Chave estável de uma descrição: as palavras ordenadas e unidas. Usada para lembrar vínculos. */
+function chaveDescricao(texto) {
+  return [...new Set(palavras(texto))].sort().join(" ");
+}
+
+/**
+ * Duas palavras são "a mesma" quando são iguais ou quando uma é a abreviação
+ * da outra. Nota fiscal abrevia muito: COND por CONDENSADO, CREM por CREME.
+ * O mínimo de 3 letras evita casar coisa demais (DE com DESNATADO, por exemplo).
+ */
+function palavrasCasam(a, b) {
+  if (a === b) return true;
+  if (a.length >= 3 && b.startsWith(a)) return true;
+  if (b.length >= 3 && a.startsWith(b)) return true;
+  return false;
+}
+
+/**
+ * Quanto do nome do produto aparece no item da nota, de 0 a 1.
+ * 1 = todas as palavras do produto estão no item. Quem tem 1 é o candidato forte.
+ */
+function cobertura(nomeProduto, descricaoItem) {
+  const doProduto = [...new Set(palavras(nomeProduto))];
+  const doItem = palavras(descricaoItem);
+  if (doProduto.length === 0 || doItem.length === 0) return 0;
+  const achadas = doProduto.filter((p) => doItem.some((i) => palavrasCasam(p, i)));
+  return achadas.length / doProduto.length;
+}
+
+/**
+ * Unidades que a nota pode usar, mapeadas para as do sistema. Unidade de
+ * embalagem (CX, FD, PCT) não tem equivalência segura: fica de fora de propósito.
+ */
+const UNIDADE_NOTA = {
+  KG: "kg", QUILO: "kg", KILO: "kg",
+  G: "g", GR: "g", GRAMA: "g",
+  UN: "un", UND: "un", UNID: "un", UNIDADE: "un", PC: "un", PCT: "un",
+  L: "l", LT: "l", LITRO: "l",
+  ML: "ml",
+};
+
+/** A unidade da nota bate com a do produto? Unidade desconhecida não bate. */
+function unidadeCompativel(unidadeNota, unidadeProduto) {
+  const u = UNIDADE_NOTA[String(unidadeNota || "").trim().toUpperCase()];
+  return !!u && u === String(unidadeProduto || "").toLowerCase();
+}
+
+/**
+ * Decide o vínculo de UM item da nota.
+ *
+ * @param item      { ean, descricao, unidade }  — do XML
+ * @param produtos  lista de produtos ativos       — cada um com id, nome, unidade, ean, apelidos
+ * @param fornecedor nome do fornecedor da nota (apelido pode ser específico dele)
+ * @returns { status: "certo"|"duvida"|"novo", produtoId?, por?, motivo?, candidatos: [] }
+ */
+function casarItem(item, produtos, { fornecedor = "" } = {}) {
+  const lista = Array.isArray(produtos) ? produtos : [];
+  const chave = chaveDescricao(item.descricao);
+  const ean = String(item.ean || "").trim();
+
+  let achado = null;
+  let por = "";
+
+  // 1. Código de barras: o mais confiável. Vale direto.
+  if (ean) {
+    const p = lista.find((x) => x.ean && String(x.ean) === ean);
+    if (p) { achado = p; por = "ean"; }
+  }
+
+  // 2. Apelido já confirmado antes. Vale para o mesmo texto, de QUALQUER fornecedor:
+  //    o aprendizado é geral. O fornecedor fica guardado só como histórico.
+  if (!achado && chave) {
+    const p = lista.find((x) => (x.apelidos || []).some((a) => a.chave === chave));
+    if (p) { achado = p; por = "apelido"; }
+  }
+
+  if (achado) {
+    if (!unidadeCompativel(item.unidade, achado.unidade)) {
+      return {
+        status: "duvida",
+        motivo: `A nota vem em ${item.unidade || "?"} e o produto é em ${achado.unidade}. Confirme a quantidade.`,
+        candidatos: [{ produtoId: achado.id, nome: achado.nome, unidade: achado.unidade, motivo: "vínculo anterior" }],
+      };
+    }
+    return { status: "certo", produtoId: achado.id, por, candidatos: [] };
+  }
+
+  // 3. Nome parecido: nunca vincula sozinho, só sugere.
+  const candidatos = lista
+    .map((p) => ({ produtoId: p.id, nome: p.nome, unidade: p.unidade, cobertura: cobertura(p.nome, item.descricao) }))
+    .filter((c) => c.cobertura >= 1)
+    .sort((a, b) => b.cobertura - a.cobertura || a.nome.length - b.nome.length)
+    .slice(0, 5);
+
+  if (candidatos.length === 0) {
+    return { status: "novo", candidatos: [], sugestaoNome: nomeSugerido(item.descricao) };
+  }
+  return { status: "duvida", motivo: "Nome parecido com produtos do estoque.", candidatos };
+}
+
+/**
+ * Nome sugerido para um produto novo: a descrição da nota sem a quantidade e
+ * sem o código de marca no fim, em caixa de título. A pessoa corrige se preciso.
+ */
+function nomeSugerido(descricao) {
+  const limpo = String(descricao || "").replace(QUANTIDADE, " ").replace(/\s+/g, " ").trim();
+  if (!limpo) return "";
+  return limpo.charAt(0).toUpperCase() + limpo.slice(1).toLowerCase();
+}
+
+module.exports = {
+  palavras,
+  chaveDescricao,
+  cobertura,
+  unidadeCompativel,
+  casarItem,
+  nomeSugerido,
+};

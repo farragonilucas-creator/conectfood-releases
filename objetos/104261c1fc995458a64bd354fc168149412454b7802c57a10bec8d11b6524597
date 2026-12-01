@@ -1,0 +1,122 @@
+"use strict";
+
+/**
+ * "Imprimir agora" resolvido de um jeito só, para as duas formas de rodar.
+ *
+ * Havia dois caminhos possíveis e escolher entre eles estava espalhado pelas rotas de
+ * etiqueta e de recebimento — o que garante que um dia divirjam:
+ *
+ *   rodando na COZINHA   o servidor é o próprio computador da impressora. Imprime na
+ *                        hora, direto pelo driver ou por TSPL.
+ *   rodando no FIREBASE  o servidor está na nuvem e não alcança impressora nenhuma.
+ *                        Marca as etiquetas como pendentes e o agente da cozinha
+ *                        imprime o lote inteiro na volta seguinte.
+ *
+ * Quem chama não precisa saber em qual dos dois está: chama isto e recebe o que
+ * aconteceu, já em texto que serve para mostrar na tela.
+ */
+
+const impressora = require("./impressora");
+const { usar } = require("./dados");
+const { agora } = require("./util");
+
+/**
+ * O servidor consegue falar com a impressora daqui?
+ *
+ * Windows = é a máquina da cozinha. Cloud Function roda em Linux.
+ *
+ * EM TESTE, NUNCA. Isto não é detalhe: como os testes rodam no mesmo computador que
+ * tem a etiquetadora, e o cenário chega a criar 32 etiquetas de uma vez, rodar
+ * `npm test` na cozinha mandava esse lote para a impressora de verdade — queimando
+ * rolo e travando a fila. Pior: o resultado do teste passava a depender de a
+ * impressora estar ligada, então ele passava no meu ambiente e falhava no do Lucas,
+ * bloqueando a publicação por um motivo que nada tinha a ver com o código.
+ */
+function servidorAlcancaImpressora() {
+  if (process.env.NODE_ENV === "test") return false;
+  return process.platform === "win32";
+}
+
+/**
+ * Imprime, ou põe na fila do agente.
+ *
+ * Nunca lança: a impressão é acessório: as etiquetas já existem e o pior caso é
+ * reimprimir depois. Derrubar o recebimento por causa da impressora seria trocar um
+ * problema pequeno por um grande.
+ */
+async function imprimirOuEnfileirar({ etiquetas, cfg }) {
+  const lista = (etiquetas || []).filter(Boolean);
+  if (lista.length === 0) return null;
+
+  if (!cfg.impressora) {
+    return {
+      ok: false,
+      erro: "Nenhuma impressora escolhida. O administrador configura em Configurações → Impressora de etiquetas.",
+    };
+  }
+
+  const rolo = impressora.acharRolo(cfg.rolo).id;
+  const medida = impressora.medidaDeImpressao(cfg);
+
+  /* ---------- na cozinha: imprime agora ---------- */
+  if (servidorAlcancaImpressora()) {
+    try {
+      const r = await impressora.imprimir({
+        etiquetas: lista,
+        rolo,
+        medida,
+        quantidade: 1,
+        impressora: cfg.impressora,
+      });
+      return { ok: true, quantidade: lista.length, via: r.via };
+    } catch (err) {
+      return { ok: false, erro: err.message };
+    }
+  }
+
+  /* ---------- na nuvem: entra na fila ---------- */
+  if (!cfg.agenteChave) {
+    return {
+      ok: false,
+      naFila: false,
+      erro:
+        "O sistema está publicado na internet, e servidor na nuvem não alcança a impressora da cozinha. " +
+        "Ligue o agente de impressão: o administrador gera a chave em Configurações e roda o agente.bat no computador da cozinha.",
+    };
+  }
+
+  try {
+    await usar().etiquetas.marcarImpressao(
+      lista.map((e) => e.id),
+      {
+        impressaoPendente: true,
+        impressaoPedidaEm: agora(),
+        impressaoEm: null,
+        impressaoErro: null,
+      }
+    );
+  } catch (err) {
+    return { ok: false, erro: `Não deu para pôr na fila de impressão: ${err.message}` };
+  }
+
+  const minutos = cfg.agenteVistoEm
+    ? Math.round((Date.now() - new Date(cfg.agenteVistoEm).getTime()) / 60000)
+    : null;
+  // Agente visto nos últimos 2 minutos = está ouvindo; sai em segundos
+  const ouvindo = minutos !== null && minutos <= 2;
+
+  return {
+    ok: true,
+    naFila: true,
+    quantidade: lista.length,
+    via: "fila",
+    agenteOuvindo: ouvindo,
+    aviso: ouvindo
+      ? `${lista.length} etiqueta(s) na fila — saem na impressora da cozinha em alguns segundos.`
+      : `${lista.length} etiqueta(s) na fila. O agente da cozinha ${
+          minutos === null ? "nunca apareceu" : `não aparece há ${minutos} min`
+        } — elas saem assim que o computador da cozinha estiver ligado com o agente.bat aberto.`,
+  };
+}
+
+module.exports = { imprimirOuEnfileirar, servidorAlcancaImpressora };

@@ -1,0 +1,90 @@
+"use strict";
+
+/**
+ * De onde vem o custo de um insumo da ficha técnica.
+ *
+ * Isto nasceu como um cliente HTTP imaginário para "o Tag.go" visto de fora
+ * (ver histórico do Spec.go como projeto separado). Dentro do ConectFOOD de
+ * verdade não existe "o Tag.go" como outro sistema: é o mesmo processo, o
+ * mesmo `dados` — então isto é só uma função que lê `dados.produtos` e
+ * `dados.movimentacoes`, igual qualquer rota deste servidor.
+ *
+ * A regra de negócio continua a mesma, e é ela que importa:
+ *
+ *   1. Produto com histórico de recebimento real SEMPRE vence, mesmo que a
+ *      ficha tenha um valor de mercado salvo — é o "o custo do Tag.go vai
+ *      tomando conta sozinho, conforme a casa recebe de verdade" que foi
+ *      pedido.
+ *   2. "Tem histórico" não é `produto.custoMedio > 0` — um produto nasce com
+ *      `custoMedio: 0` (src/routes/produtos.js) e só muda por recebimento ou
+ *      contagem (src/dados/arquivo.js). Uma amostra recebida de graça
+ *      (`valorNF: 0`) tem recebimento real e custoMedio 0 ao mesmo tempo; se
+ *      "tem histórico" fosse `custoMedio > 0`, esse caso cairia no fallback
+ *      de mercado por engano, escondendo um custo que na verdade é zero de
+ *      verdade. Por isso a pergunta certa é "existe alguma movimentação de
+ *      entrada para este produto", não o valor do campo.
+ *   3. Sem histórico E sem valor de mercado preenchido na ficha: nunca
+ *      inventa zero. Devolve `custoUnitario: null` e quem chama (ver
+ *      servico/custoFicha.js) trata isso como ficha incompleta.
+ */
+
+/**
+ * @param {Object} deps
+ * @param {Object} deps.dados - `require('../dados').usar()` deste processo.
+ */
+function criarResolvedorCustoInsumo({ dados }) {
+  if (!dados || typeof dados.produtos?.achar !== "function") {
+    throw new Error("criarResolvedorCustoInsumo precisa de `dados` (require('../dados').usar())");
+  }
+
+  async function buscarProduto(produtoId) {
+    if (!produtoId) return null;
+
+    const produto = await dados.produtos.achar(produtoId);
+    if (!produto) return null;
+
+    const movimentacoes = await dados.movimentacoes.consultar({
+      productId: produtoId,
+      tipo: "entrada",
+      limite: 1,
+    });
+
+    return {
+      produtoId,
+      custoMedio: produto.custoMedio != null ? produto.custoMedio : null,
+      unidade: produto.unidade || null,
+      estoqueAtual: produto.estoqueAtual != null ? produto.estoqueAtual : null,
+      temHistorico: (movimentacoes?.total || 0) > 0,
+    };
+  }
+
+  /**
+   * Resolve o custo unitário de um ingrediente da ficha que referencia um
+   * produto do Tag.go, aplicando a regra de fallback pra valor de mercado.
+   *
+   * @param {Object} ingrediente
+   * @param {string} ingrediente.produtoId
+   * @param {number|null} [ingrediente.precoMercadoFallback] valor digitado à
+   *   mão na ficha, usado só enquanto o produto não tiver histórico
+   * @param {string} [ingrediente.unidadeFallback] unidade do valor de
+   *   mercado, usada só se o produto nem existir ainda no cadastro
+   */
+  async function custoDoInsumo(ingrediente) {
+    const produto = await buscarProduto(ingrediente.produtoId);
+
+    if (produto && produto.temHistorico && produto.custoMedio != null) {
+      return { custoUnitario: produto.custoMedio, unidade: produto.unidade, origem: "tag.go" };
+    }
+
+    if (ingrediente.precoMercadoFallback != null) {
+      const unidade = (produto && produto.unidade) || ingrediente.unidadeFallback || null;
+      return { custoUnitario: ingrediente.precoMercadoFallback, unidade, origem: "mercado" };
+    }
+
+    return { custoUnitario: null, unidade: null, origem: "sem_preco" };
+  }
+
+  return { custoDoInsumo, buscarProduto };
+}
+
+module.exports = { criarResolvedorCustoInsumo };

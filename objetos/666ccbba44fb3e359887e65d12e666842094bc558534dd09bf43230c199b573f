@@ -1,0 +1,364 @@
+import { api } from "../api.js";
+import { estado, acharProduto } from "../state.js";
+import { el, esc, brl, qtdBR, formatBR, dataHoraBR, toISODate, baixarCSV, toast } from "../util.js";
+
+const PERIODOS = [["hoje", "Hoje"], ["7dias", "7 dias"], ["30dias", "30 dias"], ["todos", "Todos"]];
+let periodo = "30dias";
+let aba = "recebimentos";
+let movimentacoes = [];
+let carregandoMov = false;
+let periodoCarregado = null;
+let versaoCarregada = -1;
+
+function inicioDoPeriodo() {
+  if (periodo === "todos") return null;
+  const d = new Date();
+  if (periodo === "hoje") d.setHours(0, 0, 0, 0);
+  if (periodo === "7dias") d.setDate(d.getDate() - 7);
+  if (periodo === "30dias") d.setDate(d.getDate() - 30);
+  return d;
+}
+
+function dentroDoPeriodo(dataISO) {
+  const inicio = inicioDoPeriodo();
+  if (!inicio) return true;
+  return new Date(dataISO) >= inicio;
+}
+
+export async function render() {
+  const alvo = el("tab-relatorios");
+
+  // As perdas vêm do livro de movimentações — busca uma vez por período para o
+  // resumo do topo já sair certo, sem esperar a pessoa abrir a aba.
+  const desatualizado = periodoCarregado !== periodo || versaoCarregada !== estado.versao;
+  if (desatualizado && !carregandoMov) await buscarMovimentacoes();
+
+  const recebimentos = estado.recebimentos.filter((r) => dentroDoPeriodo(r.createdAt));
+  const contagens = estado.contagens.filter((c) => dentroDoPeriodo(c.createdAt));
+
+  const totalNF = recebimentos.reduce((s, r) => s + Number(r.valorNF || 0), 0);
+  /**
+   * FALTA em contagem ≠ PERDA. A falta é o que não apareceu na contagem: pode ser
+   * consumo sem baixa, perda ou erro de lançamento. A perda é o que alguém declarou
+   * como perda, com motivo. Somar as duas no mesmo número contaria a mesma coisa duas
+   * vezes e inflaria o prejuízo — por isso são dois cartões separados.
+   */
+  const faltaContagens = contagens.reduce(
+    (s, c) => s + Number(c.totalFaltaValor ?? c.totalQuebraValor ?? 0),
+    0
+  );
+  const perdasMov = movimentacoes.filter((m) => m.origemTipo === "perda");
+  const totalPerdas = perdasMov.reduce((s, m) => s + Math.abs(Number(m.valor || 0)), 0);
+
+  alvo.innerHTML = `
+    <h2 class="section">📄 Relatórios</h2>
+    <div id="rl_controle"></div>
+    <div class="chip-group" style="margin-bottom:16px;">
+      ${PERIODOS.map(([id, label]) =>
+        `<button type="button" class="chip ${periodo === id ? "active" : ""}" data-periodo="${id}">${label}</button>`
+      ).join("")}
+    </div>
+
+    <div class="stats" style="grid-template-columns:repeat(4,1fr);">
+      <div class="stat" style="border-color:var(--cappuccino);background:var(--cappuccino-fundo);">
+        <div class="num" style="color:var(--brass-texto);">${brl(totalNF)}</div>
+        <div class="lbl" style="color:var(--brass-texto);">Entradas (NF)</div>
+      </div>
+      <div class="stat" style="border-color:var(--vencida-c);background:var(--vencida-bg);">
+        <div class="num neg">${brl(faltaContagens)}</div>
+        <div class="lbl neg" title="O que não apareceu na contagem. Pode ser consumo sem baixa, perda ou erro de lançamento.">
+          Falta em contagens</div>
+      </div>
+      <div class="stat" style="border-color:var(--vencida-c);background:var(--surface);">
+        <div class="num neg">${brl(-totalPerdas)}</div>
+        <div class="lbl neg">Perdas lançadas</div>
+      </div>
+      <div class="stat" style="border-color:var(--ink);background:var(--surface);">
+        <div class="num">${recebimentos.length}/${contagens.length}</div>
+        <div class="lbl" style="color:var(--muted2);">Recebimentos / contagens</div>
+      </div>
+    </div>
+
+    <div class="chip-group" style="margin:18px 0 12px;">
+      ${[["recebimentos", "Recebimentos"], ["porFornecedor", "Por fornecedor"], ["porCategoria", "Por categoria"], ["contagens", "Contagens"], ["movimentacoes", "Movimentações"]].map(([id, label]) =>
+        `<button type="button" class="chip ${aba === id ? "active" : ""}" data-aba="${id}">${label}</button>`
+      ).join("")}
+    </div>
+
+    <div id="conteudoRelatorio"></div>
+  `;
+
+  carregarControle();
+
+  alvo.querySelectorAll("[data-periodo]").forEach((b) =>
+    b.addEventListener("click", () => { periodo = b.dataset.periodo; render(); })
+  );
+  alvo.querySelectorAll("[data-aba]").forEach((b) =>
+    b.addEventListener("click", () => { aba = b.dataset.aba; render(); })
+  );
+
+  const conteudo = el("conteudoRelatorio");
+  if (aba === "recebimentos") desenharRecebimentos(conteudo, recebimentos);
+  if (aba === "porFornecedor") desenharPorFornecedor(conteudo, recebimentos);
+  if (aba === "porCategoria") desenharPorCategoria(conteudo, recebimentos);
+  if (aba === "contagens") desenharContagens(conteudo, contagens);
+  if (aba === "movimentacoes") desenharMovimentacoes(conteudo);
+}
+
+async function buscarMovimentacoes() {
+  carregandoMov = true;
+  try {
+    const inicio = inicioDoPeriodo();
+    const query = inicio ? `?desde=${inicio.toISOString()}&limite=800` : "?limite=800";
+    const resposta = await api.get(`/api/movimentacoes${query}`);
+    movimentacoes = resposta.movimentacoes;
+    periodoCarregado = periodo;
+    versaoCarregada = estado.versao;
+  } catch (err) {
+    toast(err.message, "error");
+    movimentacoes = [];
+  } finally {
+    carregandoMov = false;
+  }
+}
+
+function desenharRecebimentos(alvo, lista) {
+  alvo.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 class="section" style="margin:0;font-size:14px;">Recebimentos (${lista.length})</h3>
+      <button type="button" class="btn btn-outline btn-sm" id="exportRec">⬇ exportar CSV</button>
+    </div>
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple">
+        <thead><tr>
+          <th>Data</th><th>Produto</th><th class="num">Qtd</th><th class="num">Valor NF</th>
+          <th class="num">Unitário</th><th>NF nº</th><th>Fornecedor</th><th>Responsável</th>
+        </tr></thead>
+        <tbody>
+          ${lista.length === 0 ? `<tr><td colspan="8" class="subtle" style="text-align:center;">Nenhum recebimento no período.</td></tr>` :
+            lista.map((r) => `<tr>
+              <td>${formatBR(r.dataRecebimento)}</td>
+              <td>${esc(r.productNome)}</td>
+              <td class="num">${qtdBR(r.quantidade)} ${esc(r.unidade)}</td>
+              <td class="num">${brl(r.valorNF)}</td>
+              <td class="num">${brl(r.custoUnitario || r.valorNF / r.quantidade)}</td>
+              <td>${esc(r.numeroNF)}</td><td>${esc(r.fornecedor)}</td><td>${esc(r.responsavel)}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+  el("exportRec").addEventListener("click", () =>
+    baixarCSV(`recebimentos-${toISODate(new Date())}.csv`, [
+      ["Data", "Produto", "Quantidade", "Unidade", "Valor NF", "Custo unitário", "Número NF", "Fornecedor", "Responsável"],
+      ...lista.map((r) => [
+        formatBR(r.dataRecebimento), r.productNome, r.quantidade, r.unidade,
+        r.valorNF, (r.custoUnitario || r.valorNF / r.quantidade).toFixed(4), r.numeroNF, r.fornecedor, r.responsavel,
+      ]),
+    ])
+  );
+}
+
+function desenharContagens(alvo, lista) {
+  alvo.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 class="section" style="margin:0;font-size:14px;">Contagens (${lista.length})</h3>
+      <button type="button" class="btn btn-outline btn-sm" id="exportCont">⬇ exportar CSV (item a item)</button>
+    </div>
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple">
+        <thead><tr>
+          <th>Data</th><th>Categoria</th><th class="num">Itens</th><th class="num">Com diferença</th>
+          <th class="num">Falta</th><th class="num">Sobra</th><th>Responsável</th>
+        </tr></thead>
+        <tbody>
+          ${lista.length === 0 ? `<tr><td colspan="7" class="subtle" style="text-align:center;">Nenhuma contagem no período.</td></tr>` :
+            lista.map((c) => `<tr>
+              <td>${dataHoraBR(c.createdAt)}</td><td>${esc(c.categoria)}</td>
+              <td class="num">${c.itens.length}</td><td class="num">${c.itensComDiferenca ?? "—"}</td>
+              <td class="num neg">${brl(c.totalFaltaValor ?? c.totalQuebraValor)}</td>
+              <td class="num pos">${brl(c.totalSobraValor)}</td>
+              <td>${esc(c.responsavel)}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+    ${lista[0] && lista[0].itensComDiferenca ? `
+      <h3 class="section" style="font-size:13px;color:var(--muted);text-transform:uppercase;margin-top:22px;">
+        Diferenças da última contagem</h3>
+      <div class="card" style="overflow-x:auto;">
+        <table class="simple">
+          <thead><tr><th>Produto</th><th class="num">Sistema</th><th class="num">Contado</th><th class="num">Diferença</th><th class="num">Em R$</th></tr></thead>
+          <tbody>
+            ${lista[0].itens.filter((i) => Number(i.diferenca) !== 0).map((i) => `<tr>
+              <td>${esc(i.produtoNome)}</td>
+              <td class="num">${qtdBR(i.quantidadeAnterior)}</td>
+              <td class="num">${qtdBR(i.quantidadeContada)}</td>
+              <td class="num ${i.diferenca < 0 ? "neg" : "pos"}">${i.diferenca > 0 ? "+" : ""}${qtdBR(i.diferenca)}</td>
+              <td class="num ${i.valorDiferenca < 0 ? "neg" : "pos"}">${brl(i.valorDiferenca)}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>` : ""}
+  `;
+
+  el("exportCont").addEventListener("click", () =>
+    baixarCSV(`contagens-${toISODate(new Date())}.csv`, [
+      ["Data", "Categoria", "Responsável", "Produto", "Unidade", "Sistema", "Contado", "Diferença", "Custo unitário", "Valor diferença"],
+      ...lista.flatMap((c) =>
+        c.itens.map((i) => [
+          dataHoraBR(c.createdAt), c.categoria, c.responsavel, i.produtoNome, i.unidade || "",
+          i.quantidadeAnterior, i.quantidadeContada, i.diferenca, i.custoUnitario, i.valorDiferenca,
+        ])
+      ),
+    ])
+  );
+}
+
+const ROTULO_TIPO = { entrada: "entrada", saida: "saída", ajuste: "ajuste" };
+
+function desenharMovimentacoes(alvo) {
+  if (carregandoMov) {
+    alvo.innerHTML = `<div class="subtle" style="padding:16px;">Carregando movimentações…</div>`;
+    return;
+  }
+  alvo.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 class="section" style="margin:0;font-size:14px;">Movimentações (${movimentacoes.length})</h3>
+      <button type="button" class="btn btn-outline btn-sm" id="exportMov">⬇ exportar CSV</button>
+    </div>
+    <div class="subtle" style="margin-bottom:10px;">
+      Cada linha é uma mudança de estoque com origem, responsável e valor — é aqui que se reconstrói
+      como o estoque chegou onde está.
+    </div>
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple">
+        <thead><tr>
+          <th>Quando</th><th>Tipo</th><th>Produto</th><th class="num">Qtd</th>
+          <th class="num">Saldo</th><th class="num">Valor</th><th>Motivo</th><th>Responsável</th>
+        </tr></thead>
+        <tbody>
+          ${movimentacoes.length === 0 ? `<tr><td colspan="8" class="subtle" style="text-align:center;">Nenhuma movimentação no período.</td></tr>` :
+            movimentacoes.map((m) => `<tr>
+              <td>${dataHoraBR(m.criadoEm)}</td>
+              <td>${ROTULO_TIPO[m.tipo] || esc(m.tipo)}</td>
+              <td>${esc(m.productNome)}</td>
+              <td class="num ${m.quantidade < 0 ? "neg" : "pos"}">${m.quantidade > 0 ? "+" : ""}${qtdBR(m.quantidade)} ${esc(m.unidade)}</td>
+              <td class="num">${qtdBR(m.estoqueDepois)}</td>
+              <td class="num ${m.valor < 0 ? "neg" : "pos"}">${brl(m.valor)}</td>
+              <td>${esc(m.motivo)}</td>
+              <td>${esc(m.responsavel)}</td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+  el("exportMov").addEventListener("click", () =>
+    baixarCSV(`movimentacoes-${toISODate(new Date())}.csv`, [
+      ["Quando", "Tipo", "Produto", "Unidade", "Quantidade", "Estoque antes", "Estoque depois", "Custo unitário", "Valor", "Motivo", "Origem", "Responsável"],
+      ...movimentacoes.map((m) => [
+        dataHoraBR(m.criadoEm), m.tipo, m.productNome, m.unidade, m.quantidade,
+        m.estoqueAntes, m.estoqueDepois, m.custoUnitario, m.valor, m.motivo, m.origemTipo, m.responsavel,
+      ]),
+    ])
+  );
+}
+
+
+/* ==================== AGRUPAMENTOS ==================== */
+
+/**
+ * O motivo de existir o cadastro de fornecedores: aqui as compras somam por
+ * fornecedor de verdade, sem o mesmo nome escrito de três jeitos virar três
+ * linhas diferentes.
+ */
+function agrupar(recebimentos, chaveDe, rotuloDe) {
+  const grupos = new Map();
+  for (const r of recebimentos) {
+    const chave = chaveDe(r) || "—";
+    if (!grupos.has(chave)) {
+      grupos.set(chave, { rotulo: rotuloDe(r, chave), total: 0, itens: 0, notas: new Set(), produtos: new Set() });
+    }
+    const g = grupos.get(chave);
+    g.total += Number(r.valorNF || 0);
+    g.itens += 1;
+    if (r.numeroNF && r.numeroNF !== "—") g.notas.add(r.numeroNF);
+    g.produtos.add(r.productNome);
+  }
+  return [...grupos.values()].sort((a, b) => b.total - a.total);
+}
+
+function tabelaAgrupada(alvo, titulo, explicacao, grupos, nomeColuna, nomeArquivo) {
+  const total = grupos.reduce((s, g) => s + g.total, 0);
+  alvo.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3 class="section" style="margin:0;font-size:14px;">${titulo}</h3>
+      <button type="button" class="btn btn-outline btn-sm" id="exportAgrupado">⬇ exportar CSV</button>
+    </div>
+    <div class="subtle" style="margin-bottom:10px;">${explicacao}</div>
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple">
+        <thead><tr>
+          <th>${nomeColuna}</th><th class="num">Entradas</th><th class="num">Produtos</th>
+          <th class="num">Notas</th><th class="num">Total</th><th class="num">% do período</th>
+        </tr></thead>
+        <tbody>
+          ${grupos.length === 0 ? `<tr><td colspan="6" class="subtle" style="text-align:center;">Nenhum recebimento no período.</td></tr>` :
+            grupos.map((g) => `<tr>
+              <td>${esc(g.rotulo)}</td>
+              <td class="num">${g.itens}</td>
+              <td class="num">${g.produtos.size}</td>
+              <td class="num">${g.notas.size || "—"}</td>
+              <td class="num">${brl(g.total)}</td>
+              <td class="num">${total > 0 ? `${Math.round((g.total / total) * 100)}%` : "—"}</td>
+            </tr>`).join("")}
+        </tbody>
+        ${grupos.length ? `<tfoot><tr>
+          <th>Total</th><th class="num">${grupos.reduce((s, g) => s + g.itens, 0)}</th>
+          <th></th><th></th><th class="num">${brl(total)}</th><th class="num">100%</th>
+        </tr></tfoot>` : ""}
+      </table>
+    </div>
+  `;
+  el("exportAgrupado").addEventListener("click", () =>
+    baixarCSV(`${nomeArquivo}-${toISODate(new Date())}.csv`, [
+      [nomeColuna, "Entradas", "Produtos distintos", "Notas", "Total"],
+      ...grupos.map((g) => [g.rotulo, g.itens, g.produtos.size, g.notas.size, g.total]),
+    ])
+  );
+}
+
+function desenharPorFornecedor(alvo, recebimentos) {
+  const grupos = agrupar(
+    recebimentos,
+    (r) => r.fornecedor || "—",
+    (r, chave) => chave
+  );
+  tabelaAgrupada(
+    alvo,
+    `Compras por fornecedor (${grupos.length})`,
+    "Quanto foi comprado de cada fornecedor no período. Serve para negociar preço e para conferir se alguém está concentrando compra demais em um só.",
+    grupos,
+    "Fornecedor",
+    "compras-por-fornecedor"
+  );
+}
+
+function desenharPorCategoria(alvo, recebimentos) {
+  const grupos = agrupar(
+    recebimentos,
+    (r) => {
+      const p = acharProduto(r.productId);
+      return (p && p.categoria) || "— sem categoria —";
+    },
+    (r, chave) => chave
+  );
+  tabelaAgrupada(
+    alvo,
+    `Compras por categoria (${grupos.length})`,
+    "Para onde o dinheiro da cozinha foi no período. É o corte que mostra se o custo subiu em proteína, em laticínio ou em embalagem.",
+    grupos,
+    "Categoria",
+    "compras-por-categoria"
+  );
+}

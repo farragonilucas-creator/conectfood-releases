@@ -1,0 +1,140 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  ATUALIZAÇÃO — as rotas
+ * ============================================================
+ *
+ * Só administrador. Não é zelo exagerado: atualizar derruba o servidor da casa
+ * por alguns minutos, e isso não é decisão de quem está etiquetando frango às
+ * onze da manhã.
+ *
+ * A trava que importa está no `POST /instalar`: ele NÃO ACEITA endereço nem
+ * hash vindos do navegador. O que instalar sai do manifesto já conferido pelo
+ * servidor (ver `src/nucleo/atualizacao.js`). Se este corpo aceitasse uma url,
+ * a rota deixaria de ser um atualizador e passaria a ser um jeito de mandar o
+ * serviço executar qualquer coisa como SYSTEM.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const atualizacao = require("../nucleo/atualizacao");
+const instalador = require("../nucleo/instalador");
+const config = require("../config");
+const { rota } = require("../rota");
+
+const router = express.Router();
+/**
+ * Andamento da instalação, para a barra da tela. FICA FORA DO LOGIN de propósito:
+ * a sessão vive na memória, e a instalação reinicia o processo — quem está
+ * acompanhando perderia o login no meio e veria "sessão expirada" em vez de
+ * "reiniciando". Não expõe nada além de fase, percentual e versão.
+ */
+router.get(
+  "/progresso",
+  rota(async (req, res) => {
+    res.json({
+      ...instalador.progressoAtual(),
+      versaoInstalada: atualizacao.versaoInstalada(),
+    });
+  })
+);
+
+router.use(auth.exigirLogin, auth.exigir("config.gerenciar"));
+
+/**
+ * Tem versão nova?
+ *
+ * `?agora=1` ignora o cache — é o botão "checar agora". Sem ele a resposta
+ * pode ter até seis horas, que é de propósito: a tela inicial abre a cada
+ * login, e não se vai à internet vinte vezes por dia para responder a mesma
+ * pergunta.
+ */
+router.get(
+  "/",
+  rota(async (req, res) => {
+    const forcar = req.query.agora === "1" || req.query.agora === "true";
+    const r = await atualizacao.checar({ forcar });
+    res.json({
+      ...r,
+      /** A tela precisa saber se dá para instalar daqui, ou se é à mão. */
+      podeInstalarSozinho: process.platform === "win32",
+      /** Se esta casa recebe só o que mudou (segundos) ou o .msi inteiro (minutos). */
+      leve: (() => {
+        const m = atualizacao.manifestoAtual();
+        return m ? require("../nucleo/leve").aplicavel(m) : { ok: false, motivo: "sem manifesto" };
+      })(),
+      fonte: config.atualizacaoUrl || null,
+    });
+  })
+);
+
+/**
+ * Instala a versão que a última checagem encontrou.
+ *
+ * ------------------------------------------------------------
+ *  A RESPOSTA SAI ANTES DA INSTALAÇÃO COMEÇAR
+ * ------------------------------------------------------------
+ *
+ * O msiexec para este serviço. Se a instalação começasse antes de a resposta
+ * ser enviada, o processo morreria com a conexão aberta — e o navegador
+ * mostraria erro de rede numa atualização que, na verdade, está acontecendo
+ * perfeitamente. A pessoa clicaria de novo, e aí sim teria duas instalações
+ * disputando a mesma máquina.
+ *
+ * Por isso: confere tudo o que dá para conferir ANTES, responde, e só depois
+ * manda baixar.
+ */
+router.post(
+  "/instalar",
+  rota(async (req, res) => {
+    const manifesto = atualizacao.manifestoAtual();
+    if (!manifesto) {
+      return res.status(409).json({
+        error: "Nenhuma atualização conferida. Use 'checar agora' primeiro.",
+      });
+    }
+
+    const atual = atualizacao.versaoInstalada();
+    if (!require("../nucleo/versao").maisNova(manifesto.versao, atual)) {
+      return res.status(409).json({
+        error: `A versão ${manifesto.versao} não é mais nova que a instalada (${atual}).`,
+      });
+    }
+
+    if (process.platform !== "win32") {
+      return res.status(501).json({
+        error: "A instalação automática só funciona no servidor Windows. Baixe o instalador à mão.",
+      });
+    }
+
+    const lv = require("../nucleo/leve").aplicavel(manifesto);
+    res.json({
+      ok: true,
+      versao: manifesto.versao,
+      leve: lv.ok,
+      aviso: lv.ok
+        ? "Baixando só o que mudou. O sistema reinicia em alguns segundos e volta sozinho."
+        : "Baixando e instalando. O sistema sai do ar por alguns minutos e volta sozinho. " +
+          "Não desligue o servidor.",
+    });
+
+    /**
+     * Daqui para baixo não há mais ninguém para avisar: a resposta já foi, e o
+     * processo vai morrer. O que der errado vai para o registro, que é onde se
+     * olha depois — e o ajudante também escreve o dele em
+     * ProgramData\ConectFOOD\registro\atualizacao.log.
+     */
+    try {
+      /* Só o que mudou, quando esta casa pode; senão, o .msi inteiro como sempre. */
+      const r = lv.ok ? await instalador.instalarLeve(manifesto) : await instalador.instalar(manifesto);
+      if (!lv.ok) console.log(`[atualização] pelo .msi: ${lv.motivo}`);
+      if (r.ok) console.log(`[atualização] instalação agendada para a ${r.versao}`);
+      else console.error(`[atualização] não deu: ${r.erro}`);
+    } catch (err) {
+      console.error(`[atualização] erro inesperado: ${err.message}`);
+    }
+  })
+);
+
+module.exports = router;

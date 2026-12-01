@@ -1,0 +1,180 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  QUEM ENTRA EM QUE MÓDULO
+ * ============================================================
+ *
+ * A plataforma cresceu e a pergunta mudou. Antes era "o que esta pessoa pode
+ * fazer" — e isso continua sendo das permissões, por tela e por botão. Agora
+ * existe uma pergunta anterior: "esta pessoa entra neste módulo?".
+ *
+ * São coisas diferentes e vale separar. A permissão diz se o cozinheiro pode
+ * excluir uma contagem. O acesso ao módulo diz se o financeiro sequer vê o
+ * Tag.go. Misturar as duas obrigaria a desmarcar trinta permissões para tirar
+ * alguém de um módulo, e bastaria esquecer uma para o acesso continuar aberto.
+ *
+ * ------------------------------------------------------------
+ *  AS TRÊS REGRAS QUE EVITAM TRANCAR ALGUÉM DO LADO DE FORA
+ * ------------------------------------------------------------
+ *
+ *   1. NÃO DIZER NADA É LIBERAR TUDO. Quem foi cadastrado antes desta tela
+ *      existir não tem a lista preenchida — e se "vazio" significasse "nenhum
+ *      módulo", a atualização trancaria a cozinha inteira na primeira partida.
+ *      Restringir é um ato explícito.
+ *   2. O ADMINISTRADOR ENTRA EM TUDO, SEMPRE. Não é privilégio: é a saída de
+ *      emergência. Sem ela, um clique errado na própria conta tira a última
+ *      pessoa capaz de desfazer o clique errado.
+ *   3. NINGUÉM FICA SEM LUGAR NENHUM. Uma pessoa sem módulo algum consegue
+ *      entrar e não tem para onde ir. A tela precisa dizer isso em vez de
+ *      mostrar uma lista vazia que parece defeito.
+ */
+
+/** O valor que significa "a plataforma", e não um módulo. */
+const PLATAFORMA = "";
+
+/**
+ * Os módulos que esta pessoa alcança.
+ *
+ * `disponiveis` são os que estão instalados nesta máquina — a lista nunca
+ * promete um módulo que não subiu. `pessoa.modulos` ausente ou nulo libera
+ * todos; ver a regra 1.
+ */
+function modulosDe(pessoa, disponiveis = []) {
+  const ids = disponiveis.map((m) => (typeof m === "string" ? m : m.id));
+
+  if (!pessoa) return [];
+  if (ehAdmin(pessoa)) return ids;
+
+  const lista = pessoa.modulos;
+  if (lista === null || lista === undefined) return ids;
+  if (!Array.isArray(lista)) return ids;
+
+  /**
+   * Filtra pelos instalados de propósito. Um módulo que saiu da instalação
+   * continuaria na lista de quem o tinha, e a tela mostraria um cartão para
+   * algo que não existe mais.
+   */
+  return ids.filter((id) => lista.includes(id));
+}
+
+function ehAdmin(pessoa) {
+  return Boolean(pessoa && pessoa.cargo === "admin");
+}
+
+/** Esta pessoa entra neste módulo? */
+function podeEntrar(pessoa, moduloId, disponiveis = []) {
+  if (!pessoa || !moduloId) return false;
+  if (ehAdmin(pessoa)) return true;
+
+  const lista = pessoa.modulos;
+  if (lista === null || lista === undefined || !Array.isArray(lista)) return true;
+  return lista.includes(moduloId);
+}
+
+/**
+ * Onde esta pessoa cai ao entrar.
+ *
+ * Devolve `""` para a tela de módulos, ou o id do módulo.
+ *
+ * A ESCOLHA DO ADMINISTRADOR VALE MAIS QUE A DO APARELHO. Existe também uma
+ * preferência de "abrir direto" guardada no navegador (ver
+ * public/js/views/launcher.js), e ela é conveniência de quem usa aquele
+ * tablet. Esta aqui é política da casa: o administrador decidiu que o
+ * cozinheiro entra no Tag.go e pronto.
+ *
+ * E ela nunca aponta para um módulo que a pessoa não alcança: configurar o
+ * destino e depois tirar o acesso produziria um login que cai numa tela em
+ * branco, sem caminho de volta.
+ */
+function telaInicialDe(pessoa, disponiveis = []) {
+  if (!pessoa) return PLATAFORMA;
+
+  const alcanca = modulosDe(pessoa, disponiveis);
+  const escolhida = typeof pessoa.telaInicial === "string" ? pessoa.telaInicial.trim() : "";
+
+  if (escolhida && alcanca.includes(escolhida)) return escolhida;
+
+  /**
+   * COM UM MÓDULO SÓ, VAI DIRETO.
+   *
+   * Hoje quase toda casa tem só o Tag.go. Mostrar uma tela de escolha com um
+   * cartão único, a cada login, é um toque a mais por nada — e ensina que a
+   * tela de módulos é um obstáculo em vez de um lugar.
+   *
+   * ISTO VALE INCLUSIVE QUANDO O DESTINO CONFIGURADO FICOU INVÁLIDO, e essa
+   * parte eu tinha errado: a regra só valia para quem não tinha destino
+   * nenhum. O caso que escapava é o mais provável de todos — tira-se o módulo
+   * da lista de alguém e esquece-se do destino, que passa a apontar para onde
+   * a pessoa não entra mais. Ela caía na tela de módulos com um cartão único,
+   * que é justamente o que esta regra existe para evitar.
+   *
+   * O caminho de volta continua existindo: o botão ConectFOOD no menu lateral.
+   */
+  if (alcanca.length === 1) return alcanca[0];
+
+  return PLATAFORMA;
+}
+
+/**
+ * Confere o que veio da tela antes de gravar.
+ *
+ * Devolve `{ ok, modulos, telaInicial }` ou `{ ok: false, erro }`. Nunca
+ * lança, e nunca grava pela metade.
+ */
+function conferir(pedido, disponiveis = [], { ehAdministrador = false } = {}) {
+  const ids = disponiveis.map((m) => (typeof m === "string" ? m : m.id));
+  const corpo = pedido && typeof pedido === "object" ? pedido : {};
+
+  /** `null` é uma resposta legítima: significa "todos", inclusive os futuros. */
+  let modulos = null;
+  if (Array.isArray(corpo.modulos)) {
+    const limpos = [...new Set(corpo.modulos.map((m) => String(m || "").trim()).filter(Boolean))];
+
+    const desconhecido = limpos.find((id) => !ids.includes(id));
+    if (desconhecido) {
+      return { ok: false, erro: `O módulo "${desconhecido}" não está instalado nesta máquina.` };
+    }
+
+    /**
+     * NINGUÉM FICA SEM LUGAR NENHUM — a não ser o administrador, que entra em
+     * tudo de qualquer jeito e para quem a lista é decorativa.
+     *
+     * Uma pessoa sem módulo nenhum consegue digitar o código, entrar, e
+     * encontrar uma tela vazia. Ela vai concluir que o sistema quebrou, não
+     * que foi configurada assim. Para tirar o acesso de alguém, o caminho é
+     * desativar a pessoa — que é explícito e tem outra mensagem.
+     */
+    if (limpos.length === 0 && !ehAdministrador) {
+      return {
+        ok: false,
+        erro: "Escolha ao menos um módulo. Para tirar o acesso de alguém, desative a pessoa.",
+      };
+    }
+
+    modulos = limpos;
+  }
+
+  const telaInicial = String(corpo.telaInicial || "").trim();
+  if (telaInicial) {
+    if (!ids.includes(telaInicial)) {
+      return { ok: false, erro: `O módulo "${telaInicial}" não está instalado nesta máquina.` };
+    }
+    /**
+     * Apontar o destino para um módulo que a pessoa não alcança produziria um
+     * login que cai em lugar nenhum. É o erro mais fácil de cometer nesta tela:
+     * tira-se o módulo da lista e esquece-se do destino.
+     */
+    const alcanca = ehAdministrador ? ids : modulos === null ? ids : modulos;
+    if (!alcanca.includes(telaInicial)) {
+      return {
+        ok: false,
+        erro: "A tela inicial aponta para um módulo que esta pessoa não acessa.",
+      };
+    }
+  }
+
+  return { ok: true, modulos, telaInicial };
+}
+
+module.exports = { modulosDe, podeEntrar, telaInicialDe, conferir, ehAdmin, PLATAFORMA };

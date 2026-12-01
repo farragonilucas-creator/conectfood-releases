@@ -1,0 +1,447 @@
+/**
+ * SAÍDA DO ESTOQUE — o posto na porta da câmara.
+ *
+ * Esta tela tem uma exigência que as outras não têm: **ela não pode atrasar o
+ * serviço.** Um controle de saída que custa três toques é burlado no primeiro dia
+ * corrido, e um controle burlado é pior que nenhum, porque dá a impressão de que os
+ * números estão certos.
+ *
+ * Por isso o desenho é: câmera sempre ligada, bipou e saiu. Sem confirmar, sem
+ * escolher motivo, sem digitar. O retorno é grande e colorido para ser lido de
+ * relance, de longe, por quem está de mãos ocupadas — e tem som, porque quem está
+ * carregando caixa não olha a tela.
+ *
+ * O motivo padrão é CONSUMO porque é o que acontece em 95% das saídas. Trocar o
+ * motivo é possível antes de bipar, para a rodada de descarte do fim do dia. E a
+ * última bipada pode ser desfeita em um toque, porque errar é inevitável e a
+ * alternativa seria a pessoa deixar para lá.
+ */
+
+import { api } from "../api.js";
+import { nomeParaEtiqueta } from "../folha.js";
+import { estado } from "../state.js";
+import { recarregar } from "../bus.js";
+import { abrir as abrirCamera, suporte as suporteCamera } from "../camera.js";
+import { el, esc, brl, qtdBR, toast } from "../util.js";
+
+let camera = null;
+let erroCamera = null;
+let abrindoCamera = false;
+let videoEl = null;
+
+/** O que saiu nesta sessão da tela. Some ao trocar de aba: é um diário, não um registro. */
+let saidas = [];
+/** O último retorno, mostrado em destaque. */
+let ultimo = null;
+let motivoEscolhido = "consumo";
+let motivosDisponiveis = [];
+let ocupado = false;
+
+/* ---------------------- Leitor de mão (o "bip") ----------------------
+
+   Um leitor de QR USB ou Bluetooth não é um aparelho especial para o navegador: ele
+   se comporta como TECLADO. Ao ler a etiqueta, "digita" o código muito rápido e
+   termina com Enter. É por isso que ele funciona sem driver, sem app e sem
+   integração — e é o caminho mais barato de ter um "bip" de verdade na porta.
+
+   O problema de depender de um campo com foco é que basta alguém tocar na tela para
+   o foco se perder, e a partir dali o leitor "digita" no vazio sem ninguém entender
+   por quê. Por isso a escuta é GLOBAL: qualquer sequência rápida terminada em Enter
+   é tratada como leitura, com foco ou sem foco.
+
+   O que separa o leitor de uma pessoa digitando é a VELOCIDADE. Leitor manda o código
+   inteiro em poucos milissegundos por tecla; ninguém digita dez caracteres em 300 ms.
+   Digitação humana continua caindo no campo de texto, como deve. */
+
+/**
+ * 120 ms, e não 50.
+ *
+ * Quase todo leitor USB sai de fábrica com um "atraso entre caracteres" de 20 a
+ * 50 ms — existe para dar conta de sistemas antigos que perdiam tecla. Com o
+ * limite em 50, o leitor caía bem em cima da linha e a bipada se partia ao meio
+ * de forma intermitente, que é o pior jeito de um defeito aparecer.
+ *
+ * 120 ms continua muito longe de dedo humano: ninguém digita dezesseis
+ * caracteres a oito por segundo. Mesmo raciocínio do posto de saída.
+ */
+/**
+ * A VELOCIDADE NÃO DECIDE NADA. O FORMATO DECIDE.
+ *
+ * As versões anteriores separavam leitor de dedo humano pelo RITMO das teclas, e
+ * toda tecla "lenta" reiniciava o buffer. Quebrou na cozinha com um leitor que
+ * manda devagar: a cada caractere o buffer se apagava, e no fim sobrava uma
+ * letra só. O leitor piscava verde, o Bloco de Notas escrevia certo, e a tela
+ * não fazia nada.
+ *
+ * Agora o buffer só é descartado depois de uma PAUSA DE VERDADE, que é o que
+ * separa uma leitura da seguinte. Mesma lógica do posto de saída.
+ */
+const PAUSA_ENTRE_LEITURAS = 1000;
+const MAX_BUFFER = 64;
+/** O que a etiqueta carrega: prefixo opcional + 10 hexa. Ver src/qr.js. */
+const CODIGO_DE_ETIQUETA = /^((TAGGO1|RITO1)[^0-9A-Za-z]?)?[0-9A-Fa-f]{10}$/i;
+
+let bufferDoLeitor = "";
+let ultimaTecla = 0;
+let escutaLigada = false;
+
+/**
+ * O que está no buffer é uma etiqueta nossa?
+ *
+ * `exigirPrefixo` mantém a única distinção que sobrou, e ela é importante:
+ *
+ *   NO MEIO DA DIGITAÇÃO (disparo automático, sem Enter) o prefixo é
+ *   OBRIGATÓRIO. Sem ele, qualquer sequência de dez dígitos dispararia — e um
+ *   código de barras de fornecedor passa por esse ponto no caminho: o EAN
+ *   7891000315507, ao chegar dígito a dígito, forma "7891000315" no décimo
+ *   caractere e seria lido como etiqueta antes de terminar.
+ *
+ *   NO ENTER o prefixo é dispensável, porque aí a pessoa terminou de digitar e
+ *   disse que acabou. É o caso de quem digita à mão o código impresso na
+ *   etiqueta, que existe exatamente para quando a câmera não abre.
+ *
+ * Os QR do sistema sempre levam o prefixo, então toda leitura de verdade dispara
+ * sozinha, sem depender de o leitor mandar Enter.
+ */
+function codigoNoBuffer(exigirPrefixo) {
+  const inteiro = bufferDoLeitor.trim();
+
+  const comPrefixo = inteiro.match(/(TAGGO1|RITO1)[^0-9A-Za-z]?[0-9A-Fa-f]{10}$/i);
+  if (comPrefixo) return comPrefixo[0];
+
+  if (exigirPrefixo) return null;
+  return CODIGO_DE_ETIQUETA.test(inteiro) ? inteiro : null;
+}
+
+function ligarEscutaDoLeitor() {
+  if (escutaLigada) return;
+  escutaLigada = true;
+
+  document.addEventListener("keydown", (e) => {
+    // Só quando esta tela está aberta
+    if (estado.abaAtual !== "saida") return;
+
+    const alvo = e.target;
+    const digitandoNoCampo =
+      alvo && (alvo.tagName === "INPUT" || alvo.tagName === "SELECT" || alvo.tagName === "TEXTAREA");
+    // No campo de código a tela já trata o Enter; nos outros, não atrapalha
+    if (digitandoNoCampo && alvo.id !== "sd_codigo") return;
+
+    const agora = Date.now();
+    const gap = agora - ultimaTecla;
+    ultimaTecla = agora;
+
+    /** Pausa longa: o que estava acumulado era outra leitura. */
+    if (gap > PAUSA_ENTRE_LEITURAS) bufferDoLeitor = "";
+
+    if (e.key === "Enter") {
+      const achado = codigoNoBuffer(false);
+      const cru = bufferDoLeitor.trim();
+      bufferDoLeitor = "";
+      if (achado || cru.length >= 6) {
+        e.preventDefault();
+        bipou(achado || cru);
+      }
+      return;
+    }
+
+    if (e.key.length !== 1) return;
+
+    bufferDoLeitor = (bufferDoLeitor + e.key).slice(-MAX_BUFFER);
+
+    /** Dispara assim que o código fecha: nem todo leitor manda Enter no fim. */
+    const achado = codigoNoBuffer(true);
+    if (achado) {
+      bufferDoLeitor = "";
+      bipou(achado);
+    }
+  });
+}
+
+/* ------------------------------ Som ------------------------------ */
+
+/**
+ * Um bipe curto, gerado na hora.
+ *
+ * Sem arquivo de áudio de propósito: um .mp3 seria mais um pedido de rede para
+ * carregar, e o navegador bloqueia áudio até o primeiro toque de qualquer jeito. Como
+ * a pessoa toca em "abrir a câmera" antes de bipar, esse toque já libera o som.
+ *
+ * Dois tons diferentes porque quem carrega caixa não olha a tela: o agudo diz "saiu",
+ * o grave diz "olha aqui".
+ */
+let audio = null;
+function bipar(ok) {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audio.createOscillator();
+    const ganho = audio.createGain();
+    osc.connect(ganho);
+    ganho.connect(audio.destination);
+    osc.frequency.value = ok ? 880 : 220;
+    ganho.gain.setValueAtTime(0.12, audio.currentTime);
+    ganho.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + (ok ? 0.12 : 0.32));
+    osc.start();
+    osc.stop(audio.currentTime + (ok ? 0.12 : 0.32));
+  } catch {
+    /* som é conforto, não requisito */
+  }
+}
+
+/* ------------------------------ Câmera ------------------------------ */
+
+function videoDaCamera() {
+  if (videoEl) return videoEl;
+  videoEl = document.createElement("video");
+  videoEl.id = "sd_video";
+  videoEl.className = "cam-video saida-video";
+  videoEl.muted = true;
+  videoEl.setAttribute("playsinline", "true");
+  return videoEl;
+}
+
+function pararCamera() {
+  if (camera) {
+    camera.parar();
+    camera = null;
+  }
+}
+
+async function ligarCamera() {
+  if (camera || abrindoCamera) return;
+  abrindoCamera = true;
+  erroCamera = null;
+  try {
+    camera = await abrirCamera({
+      video: videoDaCamera(),
+      aoLer: (codigo) => bipou(codigo),
+      aoErro: (e) => {
+        erroCamera = e.texto;
+        camera = null;
+      },
+    });
+  } finally {
+    abrindoCamera = false;
+  }
+  render();
+}
+
+/* ------------------------------ Saída ------------------------------ */
+
+/**
+ * Uma bipada.
+ *
+ * `ocupado` evita que duas leituras seguidas da mesma etiqueta virem dois pedidos: a
+ * câmera lê quatro vezes por segundo, e o servidor levaria os dois como saídas
+ * distintas — a segunda respondendo "já saiu" e assustando quem está bipando.
+ */
+async function bipou(codigo) {
+  if (ocupado) return;
+  ocupado = true;
+  try {
+    const r = await api.post("/api/labels/saida", { codigo, motivo: motivoEscolhido });
+    ultimo = r;
+    bipar(r.ok === true);
+
+    if (r.ok) {
+      saidas.unshift(r.etiqueta);
+      // Recarrega em segundo plano: a tela não pode travar entre uma bipada e outra
+      recarregar().catch(() => {});
+    }
+    pintarRetorno();
+  } catch (err) {
+    ultimo = { ok: false, situacao: "erro", aviso: err.message };
+    bipar(false);
+    pintarRetorno();
+  } finally {
+    // Uma janela curta impede a leitura repetida sem atrapalhar quem bipa rápido
+    setTimeout(() => {
+      ocupado = false;
+    }, 600);
+  }
+}
+
+async function desfazerUltimo() {
+  const alvo = saidas[0];
+  if (!alvo) return;
+  try {
+    await api.post("/api/labels/saida/desfazer", { id: alvo.id });
+    saidas.shift();
+    ultimo = { ok: false, situacao: "desfeito", aviso: `${nomeParaEtiqueta(alvo)} voltou para o estoque.` };
+    await recarregar();
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+/* ------------------------------ Tela ------------------------------ */
+
+function retornoHTML() {
+  if (!ultimo) {
+    return `<div class="saida-retorno saida-espera">
+      <div class="saida-grande">Aponte para o QR</div>
+      <div class="saida-sub">Cada etiqueta bipada sai do estoque na hora.</div>
+    </div>`;
+  }
+
+  if (ultimo.ok) {
+    const e = ultimo.etiqueta;
+    return `<div class="saida-retorno saida-ok">
+      <div class="saida-grande">✓ ${esc(nomeParaEtiqueta(e))}</div>
+      <div class="saida-sub">
+        ${qtdBR(e.pesoQuantidade || 0)} ${esc(e.unidade || "")}
+        ${e.valorEtiqueta ? ` · ${brl(e.valorEtiqueta)}` : ""} · ${esc(ultimo.motivoNome)}
+      </div>
+      <div class="saida-codigo">#${esc(e.id)}</div>
+    </div>`;
+  }
+
+  const jaSaiu = ultimo.situacao === "ja-saiu";
+  return `<div class="saida-retorno ${jaSaiu ? "saida-aviso" : "saida-erro"}">
+    <div class="saida-grande">${jaSaiu ? "⚠ Já tinha saído" : "✗ Não deu"}</div>
+    <div class="saida-sub">${esc(ultimo.aviso || "")}</div>
+  </div>`;
+}
+
+function pintarRetorno() {
+  const alvo = el("sd_retorno");
+  if (alvo) alvo.innerHTML = retornoHTML();
+  const lista = el("sd_lista");
+  if (lista) lista.innerHTML = listaHTML();
+  const desfazer = el("sd_desfazer");
+  if (desfazer) desfazer.disabled = saidas.length === 0;
+}
+
+function listaHTML() {
+  if (saidas.length === 0) {
+    return `<div class="subtle">Nada saiu ainda nesta sessão.</div>`;
+  }
+  const total = saidas.reduce((s, e) => s + Number(e.valorEtiqueta || 0), 0);
+  return `
+    <div class="font-display" style="font-size:12px;margin-bottom:8px;">
+      ${saidas.length} etiqueta(s) · ${brl(total)}
+    </div>
+    ${saidas.slice(0, 25).map((e) => `
+      <div class="cart-row">
+        <span>${esc(nomeParaEtiqueta(e))}
+          <span class="subtle">· ${qtdBR(e.pesoQuantidade || 0)} ${esc(e.unidade || "")}
+            ${e.valorEtiqueta ? `· ${brl(e.valorEtiqueta)}` : ""} · #${esc(e.id)}</span>
+        </span>
+      </div>`).join("")}
+    ${saidas.length > 25 ? `<div class="subtle">e mais ${saidas.length - 25}…</div>` : ""}`;
+}
+
+export async function render() {
+  const alvo = el("tab-saida");
+  ligarEscutaDoLeitor();
+
+  if (motivosDisponiveis.length === 0) {
+    try {
+      const r = await api.get("/api/labels/motivos");
+      motivosDisponiveis = r.baixa || [];
+    } catch {
+      motivosDisponiveis = [{ id: "consumo", nome: "Consumo", icone: "🍽" }];
+    }
+  }
+
+  const s = suporteCamera();
+
+  alvo.innerHTML = `
+    <h2 class="section">📤 Saída do estoque</h2>
+    <div class="subtle" style="margin-bottom:14px;">
+      Tudo que sair da câmara passa aqui. Bipou, saiu — sem confirmar nada. É o que
+      mantém o estoque igual ao que existe na prateleira.
+    </div>
+
+    <div class="grid2">
+      <div>
+        <div class="card">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            ${camera
+              ? `<button type="button" class="btn btn-outline" id="sd_camOff">parar</button>`
+              : `<button type="button" class="btn btn-primary" id="sd_camOn" ${s.ok ? "" : "disabled"}>
+                   📷 Abrir a câmera</button>`}
+            <button type="button" class="btn btn-outline btn-sm" id="sd_desfazer" ${saidas.length ? "" : "disabled"}>
+              ↩ desfazer a última</button>
+          </div>
+
+          ${!s.ok ? `<div class="msg warn">${esc(s.texto)}</div>` : ""}
+          ${erroCamera ? `<div class="msg error">${esc(erroCamera)}</div>` : ""}
+
+          <div style="${camera ? "" : "display:none;"}">
+            <div id="sd_camBox"></div>
+          </div>
+
+          <div id="sd_retorno" style="margin-top:12px;">${retornoHTML()}</div>
+
+          <label class="field" style="margin-top:14px;">
+            <span>Leitor de mão, ou código digitado</span>
+            <input id="sd_codigo" placeholder="ex: 4F2A9C1B0D" autocomplete="off" autofocus/></label>
+          <div class="subtle" style="margin:-8px 0 14px;">
+            Um leitor de QR USB ou Bluetooth funciona aqui <strong>sem instalar nada</strong>: para o
+            navegador ele é um teclado que digita o código e dá Enter. Não precisa nem clicar neste
+            campo — a tela escuta o leitor mesmo com o foco em outro lugar.
+          </div>
+
+          <label class="field"><span>Motivo da saída</span>
+            <select id="sd_motivo">
+              ${motivosDisponiveis.map((m) =>
+                `<option value="${esc(m.id)}" ${motivoEscolhido === m.id ? "selected" : ""}>
+                   ${m.icone || ""} ${esc(m.nome)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <div class="subtle" style="margin:-8px 0 0;">
+            Fica valendo para as próximas bipadas. Deixe em <strong>Consumo</strong> no dia a dia e
+            troque para <strong>Estragou</strong> ou <strong>Venceu</strong> na rodada de descarte.
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <h3 class="section" style="font-size:13px;color:var(--muted);">Saiu nesta sessão</h3>
+        <div class="card">
+          <div id="sd_lista">${listaHTML()}</div>
+        </div>
+        <div class="subtle" style="margin-top:10px;">
+          Esta lista é só um diário da tela — o registro de verdade fica na etiqueta, com quem
+          bipou e quando. Sair da tela não apaga nada.
+        </div>
+      </div>
+    </div>`;
+
+  const camOn = el("sd_camOn");
+  if (camOn) camOn.addEventListener("click", ligarCamera);
+  const camOff = el("sd_camOff");
+  if (camOff) camOff.addEventListener("click", () => { pararCamera(); render(); });
+
+  el("sd_desfazer").addEventListener("click", desfazerUltimo);
+
+  el("sd_motivo").addEventListener("change", (e) => {
+    motivoEscolhido = e.target.value;
+    const nome = motivosDisponiveis.find((m) => m.id === motivoEscolhido);
+    toast(`Saídas agora saem como: ${nome ? nome.nome : motivoEscolhido}`, "warn");
+  });
+
+  const campo = el("sd_codigo");
+  campo.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    const codigo = campo.value.trim();
+    if (!codigo) return;
+    campo.value = "";
+    await bipou(codigo);
+  });
+  // Deixa o campo pronto: quem usa leitor de mão não deveria precisar clicar em nada
+  setTimeout(() => {
+    try {
+      campo.focus();
+    } catch {}
+  }, 50);
+
+  const caixa = el("sd_camBox");
+  if (caixa && camera && videoEl) {
+    caixa.appendChild(videoEl);
+    videoEl.play().catch(() => {});
+  }
+}

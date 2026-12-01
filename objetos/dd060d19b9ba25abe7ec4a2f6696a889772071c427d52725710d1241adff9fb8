@@ -1,0 +1,116 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  REGISTRO DE ACESSOS — quem entrou, e o que fez
+ * ============================================================
+ *
+ * Tudo que muda o sistema deixa uma linha aqui: entrada e saída, tentativa
+ * recusada, cadastro, troca de acesso, baixa, backup, restauração, atualização.
+ * Quem consulta é só o MESTRE (ver `auth.ehMestre`): a pessoa que instalou e
+ * administra a casa. Os demais administradores não veem este registro.
+ *
+ * O QUE NUNCA ENTRA NO REGISTRO: código de acesso (PIN), hash, token de sessão
+ * e o corpo das requisições. Quem lê o registro precisa saber QUEM fez e O QUE
+ * fez, não reproduzir nenhum segredo.
+ *
+ * GRAVAÇÃO SEM ATRASAR A RESPOSTA: a linha é escrita depois que a resposta já
+ * saiu. Se falhar, o erro vai para o console e a operação do cliente segue —
+ * um registro que travasse a cozinha seria pior do que um registro com falha.
+ */
+
+const auth = require("../auth");
+const { usar } = require("../dados");
+
+/**
+ * Descrições em português para as ações mais comuns. O que não estiver aqui
+ * aparece com o método e o caminho — nada fica de fora do registro.
+ */
+const DESCRICOES = [
+  [/^POST \/api\/pessoas$/, "cadastrou uma pessoa"],
+  [/^PUT \/api\/pessoas\/[^/]+$/, "alterou o acesso de uma pessoa"],
+  [/^POST \/api\/employees$/, "cadastrou um funcionário"],
+  [/^PUT \/api\/employees\/[^/]+$/, "alterou um funcionário"],
+  [/^DELETE \/api\/employees\/[^/]+$/, "desativou um funcionário"],
+  [/^POST \/api\/perfis/, "criou ou alterou um perfil de acesso"],
+  [/^PUT \/api\/perfis/, "alterou um perfil de acesso"],
+  [/^DELETE \/api\/perfis/, "excluiu um perfil de acesso"],
+  [/^PUT \/api\/config/, "alterou as configurações"],
+  [/^POST \/api\/backup\/restaurar/, "restaurou um backup"],
+  [/^POST \/api\/backup$/, "fez um backup"],
+  [/^POST \/api\/zerar/, "zerou o sistema"],
+  [/^POST \/api\/atualizacao\/instalar/, "iniciou a atualização do sistema"],
+  [/^POST \/api\/importacao\/importar/, "importou uma planilha de cadastros"],
+  [/^POST \/api\/posto\/ligar$/, "ligou ou desligou o posto de saída"],
+  [/^POST \/api\/posto/, "registrou algo no posto de saída"],
+  [/^POST \/api\/etiquetas/, "mexeu em etiquetas"],
+  [/^DELETE \/api\/etiquetas/, "excluiu uma etiqueta"],
+  [/^POST \/api\/recebimentos\/nfe\/[^/]+\/desconsiderar$/, "desconsiderou uma nota da SEFAZ (com senha de administrador)"],
+  [/^POST \/api\/recebimentos/, "lançou um recebimento"],
+  [/^POST \/api\/contagens/, "fez uma contagem"],
+  [/^POST \/api\/produtos/, "cadastrou ou alterou um produto"],
+  [/^PUT \/api\/produtos/, "alterou um produto"],
+  [/^DELETE \/api\/produtos/, "desativou um produto"],
+];
+
+function descrever(metodo, caminho) {
+  const linha = `${metodo} ${caminho}`;
+  for (const [padrao, texto] of DESCRICOES) {
+    if (padrao.test(linha)) return texto;
+  }
+  if (metodo === "GET") return `consultou ${caminho}`;
+  return `${metodo} ${caminho}`;
+}
+
+/** Grava uma linha. Nunca lança: falha vai para o console e some dali. */
+async function registrar(entrada) {
+  try {
+    await usar().auditoria.registrar({ quando: new Date().toISOString(), ...entrada });
+  } catch (err) {
+    console.error("[tag.go] não consegui gravar no registro de acessos:", err.message);
+  }
+}
+
+/**
+ * Middleware: anota toda requisição que muda algo, toda recusa de permissão e
+ * toda tentativa de consulta de quem não pode. Leituras comuns (GET) não entram
+ * — são muitas, não dizem nada sobre quem fez o quê, e encheriam o registro.
+ *
+ * Usa `res.on("finish")`: só registra depois que a resposta saiu, então o
+ * status que aparece no registro é o de verdade.
+ */
+function registrarRequisicoes(req, res, next) {
+  if (!req.originalUrl.startsWith("/api")) return next();
+
+  res.on("finish", () => {
+    const status = res.statusCode;
+    const metodo = req.method;
+    const caminho = req.originalUrl.split("?")[0];
+
+    // Não registra o login e o logout: eles têm registro próprio, com mais detalhe
+    if (caminho === "/api/login" || caminho === "/api/logout") return;
+
+    // 401 é "ninguém logado" — acontece a cada abertura de tela, não diz nada
+    if (status === 401) return;
+
+    const recusado = status === 403;
+    if (metodo === "GET" && !recusado) return;
+
+    const usuario = req.usuario || null;
+    const posto = req.get("x-taggo-posto") ? "posto de saída" : null;
+    registrar({
+      pessoaId: usuario ? usuario.id : null,
+      pessoaNome: usuario ? usuario.nome : posto || "—",
+      acao: descrever(metodo, caminho),
+      metodo,
+      caminho,
+      status,
+      resultado: recusado ? "recusado" : status >= 400 ? "erro" : "ok",
+      ip: auth.ipDe(req),
+    });
+  });
+
+  next();
+}
+
+module.exports = { registrar, registrarRequisicoes, descrever };

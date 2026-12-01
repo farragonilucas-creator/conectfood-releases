@@ -1,0 +1,279 @@
+"use strict";
+
+// Motor de apuração mensal — regras CLT
+// Tolerância art. 58 §1º | Intervalo art. 71 | Interjornada art. 66 | Noturno art. 73
+// DSR: Lei 605/49 art. 6º (falta injustificada na semana => perde a remuneração do repouso)
+const U = require('./util');
+
+const PADRAO = {
+  toleranciaMarcacao: 5,          // min por marcação (art. 58 §1º)
+  toleranciaDia: 10,              // máximo diário (art. 58 §1º)
+  limiteAtrasosAssiduidade: 3,    // nº de atrasos/saídas antecipadas no mês que derruba a assiduidade
+  dsrDiasPorSemanaComFalta: 1,    // CLT: 1 DSR por semana. (5x2 tem 2 folgas, mas só 1 é DSR)
+  perdeFeriadoDaSemana: true,     // Lei 605/49: perde também o feriado da semana da falta
+  atrasoDebitaBanco: true,        // atraso/saída antecipada desconta do banco (senão, desconta em R$)
+  feriadoVaiProBanco: true,       // trabalho em feriado vai p/ banco (senão, pagar 100%)
+  folgaTrabalhadaVaiProBanco: true,
+  atestadoTiraAssiduidade: false,
+  adicionalNoturnoPct: 20,
+};
+
+const OCORRENCIAS = {
+  atestado: 'Atestado médico',
+  abono: 'Abono da empresa',
+  falta_justificada: 'Falta justificada (art. 473)',
+  ferias: 'Férias',
+  folga_banco: 'Folga compensada (banco)',
+  // lançada pelas Advertências (tipo suspensão), não pela tela de ocorrências
+  suspensao: 'Suspensão disciplinar',
+};
+
+function turnoDoFunc(f) {
+  const t = f.turno || {};
+  const ent = U.hm2min(t.entrada || '08:00');
+  let sai = U.hm2min(t.saida || '16:48');
+  if (sai <= ent) sai += 1440;
+  const intervalo = Number(t.intervaloMin ?? 60);
+  return { ent, sai, intervalo, previsto: sai - ent - intervalo };
+}
+
+function noturno(a, b) {
+  // minutos entre 22h e 5h dentro de [a,b] (minutos absolutos)
+  let tot = 0;
+  for (let k = Math.floor(a / 1440) - 1; k <= Math.floor(b / 1440); k++) {
+    const ini = k * 1440 + 22 * 60, fim = k * 1440 + 1440 + 5 * 60;
+    tot += Math.max(0, Math.min(b, fim) - Math.max(a, ini));
+  }
+  return tot;
+}
+
+function calcMarcacoes(regs) {
+  const r = { trabalhado: 0, pausa: 0, noturno: 0, incompleto: false, primeira: null, ultima: null, segmentos: [] };
+  let ini = null, iniP = null;
+  for (const x of regs) {
+    const t = U.tsMin(x.data, x.hora.slice(0, 5));
+    switch (x.tipo) {
+      case 'entrada':
+        if (ini != null || iniP != null) r.incompleto = true;
+        ini = t; iniP = null;
+        if (r.primeira == null) r.primeira = t;
+        break;
+      case 'pausa_inicio':
+        if (ini == null) { r.incompleto = true; break; }
+        r.segmentos.push([ini, t]); ini = null; iniP = t;
+        break;
+      case 'pausa_fim':
+        if (iniP == null) { r.incompleto = true; } else r.pausa += t - iniP;
+        iniP = null; ini = t;
+        break;
+      case 'saida':
+        if (ini == null) { r.incompleto = true; break; }
+        r.segmentos.push([ini, t]); ini = null; r.ultima = t;
+        break;
+    }
+  }
+  if (ini != null || iniP != null) r.incompleto = true;
+  for (const [a, b] of r.segmentos) { r.trabalhado += b - a; r.noturno += noturno(a, b); }
+  return r;
+}
+
+function ocorrenciaNoDia(ocs, data) {
+  return ocs.find(o => data >= o.dataIni && data <= (o.dataFim || o.dataIni));
+}
+
+/**
+ * Apura um mês de um funcionário.
+ * registros: marcações válidas (não anuladas) com dataRef do mês e do mês anterior (p/ interjornada)
+ */
+function apurarMes({ func, mes, escalaMes = {}, registros = [], ocorrencias = [], feriados = {}, config = {}, saldoAnterior = 0, ate = null }) {
+  const C = { ...PADRAO, ...config };
+  const turno = turnoDoFunc(func);
+  const dias = U.diasDoMes(mes);
+  const porDia = {};
+  for (const r of [...registros].sort((a, b) => (a.data + a.hora).localeCompare(b.data + b.hora))) {
+    (porDia[r.dataRef] ||= []).push(r);
+  }
+  // última saída antes do mês (interjornada)
+  let ultimaSaidaAnterior = null;
+  for (const d of Object.keys(porDia).filter(d => d < dias[0]).sort()) {
+    const m = calcMarcacoes(porDia[d]);
+    if (m.ultima != null) ultimaSaidaAnterior = m.ultima;
+  }
+
+  const res = {
+    funcId: func.id, nome: func.nome, mes, turno: { previsto: turno.previsto },
+    dias: [], faltas: [], suspensoes: [], semanasComFalta: [], atrasos: 0, saidasAntecipadas: 0, ocorrenciasAtraso: 0,
+    minutosAtraso: 0, credito: 0, debito: 0, noturno: 0, intervaloSuprimido: 0,
+    trabFeriado: 0, trabFolga: 0, diasPrevistos: 0, diasTrabalhados: 0, atestados: 0,
+    alertas: [],
+  };
+
+  for (const data of dias) {
+    const esc = escalaMes[data];           // 'T' | 'F' | 'FE' | undefined
+    const fer = feriados[data];
+    const oc = ocorrenciaNoDia(ocorrencias, data);
+    const regs = porDia[data] || [];
+    const m = calcMarcacoes(regs);
+    const dia = {
+      data, semana: U.DIAS[U.diaSemana(data)], escala: esc || '', feriado: fer || '', ocorrencia: oc ? oc.tipo : '',
+      marcacoes: regs.map(r => ({ nsr: r.nsr, tipo: r.tipo, hora: r.hora.slice(0, 5), data: r.data, foto: r.foto, origem: r.origem })),
+      trabalhado: m.trabalhado, pausa: m.pausa, previsto: 0, saldo: 0, atraso: 0, saidaAntecipada: 0,
+      noturno: m.noturno, status: '', alertas: [],
+    };
+    const temMarc = regs.length > 0;
+    const previstoDia = (esc === 'T' || (esc === undefined && temMarc)) ? turno.previsto : 0;
+    const foraContrato = (func.admissao && data < func.admissao) || (func.desligamento && data > func.desligamento);
+    // hoje: só apura se já houve saída (o dia ainda está acontecendo)
+    const pendente = ate && (data > ate || (data === ate && !regs.some(r => r.tipo === 'saida')));
+
+    if (foraContrato && !temMarc) {
+      dia.status = '—';
+    } else if (pendente) {
+      dia.status = data > ate ? '' : 'Em andamento';
+    } else if (oc && oc.tipo === 'ferias') {
+      dia.status = 'Férias';
+    } else if (esc === 'FE') {
+      dia.status = 'Férias';
+    } else if (fer && previstoDia > 0 && !temMarc) {
+      dia.status = 'Feriado';
+    } else if (oc && oc.tipo === 'suspensao' && previstoDia > 0 && !temMarc) {
+      // Suspensão (art. 474): o dia não é pago e, como falta não justificada
+      // para a Lei 605/49, tira o DSR da semana e a assiduidade.
+      dia.status = 'Suspensão disciplinar';
+      dia.previsto = turno.previsto;
+      res.suspensoes.push(data);
+      res.diasPrevistos++;
+      const sem = U.segundaDaSemana(data);
+      if (!res.semanasComFalta.includes(sem)) res.semanasComFalta.push(sem);
+    } else if (oc && previstoDia > 0 && !temMarc) {
+      dia.status = OCORRENCIAS[oc.tipo] || oc.tipo;
+      res.diasPrevistos++;
+      if (oc.tipo === 'abono' || oc.tipo === 'falta_justificada') res.diasTrabalhados++;
+      if (oc.tipo === 'atestado') res.atestados++;
+      if (oc.tipo === 'folga_banco') { res.debito += turno.previsto; dia.saldo = -turno.previsto; }
+    } else if (fer && temMarc) {
+      dia.status = 'Trabalho em feriado';
+      res.trabFeriado += m.trabalhado;
+      if (C.feriadoVaiProBanco) { res.credito += m.trabalhado; dia.saldo = m.trabalhado; }
+      if (esc === 'T') { res.diasPrevistos++; res.diasTrabalhados++; }
+    } else if (esc === 'F' && temMarc) {
+      dia.status = 'Trabalho em folga';
+      res.trabFolga += m.trabalhado;
+      if (C.folgaTrabalhadaVaiProBanco) { res.credito += m.trabalhado; dia.saldo = m.trabalhado; }
+    } else if (esc === 'F') {
+      dia.status = 'Folga';
+    } else if (previstoDia > 0 && !temMarc) {
+      dia.status = 'FALTA';
+      dia.previsto = turno.previsto;
+      res.faltas.push(data);
+      res.diasPrevistos++;
+      const sem = U.segundaDaSemana(data);
+      if (!res.semanasComFalta.includes(sem)) res.semanasComFalta.push(sem);
+    } else if (previstoDia > 0) {
+      dia.previsto = turno.previsto;
+      res.diasPrevistos++;
+      if (m.trabalhado > 0) res.diasTrabalhados++;
+      dia.status = esc === undefined ? 'Trabalhado (sem escala)' : 'Normal';
+      const base = U.tsMin(data, '00:00');
+      const difEnt = m.primeira != null ? m.primeira - (base + turno.ent) : 0;  // + atrasado
+      const difSai = m.ultima != null ? m.ultima - (base + turno.sai) : 0;      // - saiu antes
+      const desvio = m.trabalhado - turno.previsto;
+      const dentroTol = Math.abs(difEnt) <= C.toleranciaMarcacao && Math.abs(difSai) <= C.toleranciaMarcacao
+        && Math.abs(difEnt) + Math.abs(difSai) <= C.toleranciaDia && Math.abs(desvio) <= C.toleranciaDia;
+      if (!dentroTol && !m.incompleto) {
+        dia.saldo = desvio;
+        if (difEnt > C.toleranciaMarcacao) { dia.atraso = difEnt; res.atrasos++; res.ocorrenciasAtraso++; res.minutosAtraso += difEnt; }
+        if (-difSai > C.toleranciaMarcacao) { dia.saidaAntecipada = -difSai; res.saidasAntecipadas++; res.ocorrenciasAtraso++; }
+        if (desvio > 0) res.credito += desvio;
+        else if (C.atrasoDebitaBanco) res.debito += -desvio;
+      }
+      if (oc && oc.tipo === 'suspensao') dia.alertas.push('Marcou ponto em dia de suspensão');
+      else if (oc && oc.tipo !== 'ferias') dia.alertas.push(`Tem ocorrência (${OCORRENCIAS[oc.tipo] || oc.tipo}) mas também marcações`);
+    } else {
+      dia.status = esc === undefined ? 'Sem escala' : '';
+    }
+
+    // ----- alertas legais -----
+    if (temMarc && !pendente) {
+      if (m.incompleto) dia.alertas.push('Marcação incompleta — fazer ajuste');
+      if (m.trabalhado > 360 && m.pausa < 60) {
+        dia.alertas.push(`Intervalo de ${m.pausa} min (mín. 1h — art. 71)`);
+        res.intervaloSuprimido += 60 - m.pausa;
+      } else if (m.trabalhado > 240 && m.trabalhado <= 360 && m.pausa < 15) {
+        dia.alertas.push(`Intervalo de ${m.pausa} min (mín. 15 min — art. 71 §1º)`);
+        res.intervaloSuprimido += 15 - m.pausa;
+      }
+      if (m.trabalhado > turno.previsto + 120 && turno.previsto > 0) dia.alertas.push('Mais de 2h extras no dia (art. 59)');
+      if (ultimaSaidaAnterior != null && m.primeira != null && m.primeira - ultimaSaidaAnterior < 660) {
+        dia.alertas.push(`Interjornada de ${U.min2hm(m.primeira - ultimaSaidaAnterior)} (mín. 11h — art. 66)`);
+      }
+      if (m.ultima != null) ultimaSaidaAnterior = m.ultima;
+      res.noturno += m.noturno;
+    }
+    for (const a of dia.alertas) res.alertas.push(`${data}: ${a}`);
+    res.dias.push(dia);
+  }
+
+  // ----- DSR -----
+  let feriadosPerdidos = 0;
+  if (C.perdeFeriadoDaSemana) {
+    for (const s of res.semanasComFalta) {
+      for (let i = 0; i < 7; i++) { const d = U.addDias(s, i); if (feriados[d] && d.startsWith(mes)) feriadosPerdidos++; }
+    }
+  }
+  res.dsrPerdidos = res.semanasComFalta.length * Number(C.dsrDiasPorSemanaComFalta) + feriadosPerdidos;
+  res.feriadosPerdidos = feriadosPerdidos;
+
+  // ----- valores -----
+  const salario = Number(func.salario) || 0;
+  const jornadaMensal = (Number(func.jornadaSemanal) || 44) * 5; // 44h => 220h | 40h => 200h
+  const vDia = salario / 30, vHora = jornadaMensal ? salario / jornadaMensal : 0;
+  const r2 = v => Math.round(v * 100) / 100;
+  const perdeAssid = res.faltas.length > 0 || res.suspensoes.length > 0 || res.ocorrenciasAtraso >= C.limiteAtrasosAssiduidade;
+  const motivosAssid = [];
+  if (res.faltas.length) motivosAssid.push(`${res.faltas.length} falta(s)`);
+  if (res.suspensoes.length) motivosAssid.push(`${res.suspensoes.length} dia(s) de suspensão`);
+  if (res.ocorrenciasAtraso >= C.limiteAtrasosAssiduidade) motivosAssid.push(`${res.ocorrenciasAtraso} atrasos/saídas antecipadas`);
+  const proporcao = res.diasPrevistos ? Math.min(1, res.diasTrabalhados / res.diasPrevistos) : 1;
+
+  const beneficios = (func.beneficios || []).map(b => {
+    const valor = Number(b.valor) || 0;
+    let pago = valor, obs = '';
+    if (b.regra === 'assiduidade') {
+      const perdeAt = (b.perdeComAtestado ?? C.atestadoTiraAssiduidade) && res.atestados > 0;
+      if (perdeAssid || perdeAt) { pago = 0; obs = 'Perdeu: ' + [...motivosAssid, ...(perdeAt ? [`${res.atestados} atestado(s)`] : [])].join(', '); }
+    } else if (b.regra === 'proporcional') {
+      pago = valor * proporcao;
+      if (proporcao < 1) obs = `${res.diasTrabalhados}/${res.diasPrevistos} dias`;
+    }
+    const descontoVT = b.descontoVT ? Math.min(salario * 0.06, pago) : 0;
+    return { nome: b.nome, regra: b.regra, valorCheio: r2(valor), pago: r2(pago), descontoVT: r2(descontoVT), obs };
+  });
+
+  const descontoAtrasoMin = C.atrasoDebitaBanco ? 0 : res.dias.reduce((s, d) => s + (d.saldo < 0 && d.status === 'Normal' ? -d.saldo : 0), 0);
+  res.valores = {
+    salario: r2(salario), valorDia: r2(vDia), valorHora: r2(vHora), jornadaMensal,
+    descontoFaltas: r2(res.faltas.length * vDia),
+    descontoSuspensao: r2(res.suspensoes.length * vDia),
+    descontoDSR: r2(res.dsrPerdidos * vDia),
+    descontoAtrasos: r2(descontoAtrasoMin / 60 * vHora),
+    adicionalNoturno: r2(res.noturno * (60 / 52.5) / 60 * vHora * (C.adicionalNoturnoPct / 100)),
+    indenizacaoIntervalo: r2(res.intervaloSuprimido / 60 * vHora * 1.5),
+    pagarFeriado100: C.feriadoVaiProBanco ? 0 : r2(res.trabFeriado / 60 * vHora * 2),
+    pagarFolga100: C.folgaTrabalhadaVaiProBanco ? 0 : r2(res.trabFolga / 60 * vHora * 2),
+  };
+  res.beneficios = beneficios;
+  res.perdeAssiduidade = perdeAssid;
+  res.motivosAssiduidade = motivosAssid;
+  res.proporcaoDias = Math.round(proporcao * 1000) / 1000;
+  res.banco = {
+    anterior: saldoAnterior,
+    credito: res.credito,
+    debito: res.debito,
+    saldoMes: res.credito - res.debito,
+    final: saldoAnterior + res.credito - res.debito,
+  };
+  return res;
+}
+
+module.exports = { apurarMes, calcMarcacoes, turnoDoFunc, PADRAO, OCORRENCIAS };

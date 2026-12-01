@@ -1,0 +1,75 @@
+"use strict";
+
+const crypto = require("crypto");
+const fuso = require("./fuso");
+
+/** Identificador curto, legível na etiqueta impressa, e sem colisão prática. */
+function uid() {
+  return crypto.randomBytes(5).toString("hex").toUpperCase();
+}
+
+/**
+ * O INSTANTE é sempre UTC, e continua sendo. Dois aparelhos só concordam sobre a
+ * ordem dos fatos se gravarem no mesmo relógio, e esse relógio é o de Greenwich.
+ */
+function agora() {
+  return new Date().toISOString();
+}
+
+/**
+ * O DIA DE HOJE é do fuso da casa, e isso é diferente do instante.
+ *
+ * Cortar os dez primeiros caracteres do ISO responde "que dia é em Greenwich".
+ * Em Bauru isso vira o dia seguinte a partir das 21h — e é hora de serviço num
+ * café. O efeito aparecia em três lugares ao mesmo tempo: a etiqueta impressa às
+ * 21h30 dizia ter sido manipulada amanhã, o recebimento da noite entrava na data
+ * errada, e o relatório do dia começava e terminava três horas fora do lugar.
+ *
+ * Ver src/fuso.js.
+ */
+function hojeISO() {
+  return fuso.hoje();
+}
+
+/** Número seguro: nunca retorna NaN. */
+function num(v, padrao = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : padrao;
+}
+
+/** Arredonda para 3 casas — evita 0.30000000000000004 no estoque. */
+function qtd(v) {
+  return Math.round(num(v) * 1000) / 1000;
+}
+
+/** Arredonda dinheiro para centavos. */
+function dinheiro(v) {
+  return Math.round(num(v) * 100) / 100;
+}
+
+/** Custo médio com mais precisão que centavos (o valor total é que precisa fechar). */
+function custo(v) {
+  return Math.round(num(v) * 1000000) / 1000000;
+}
+
+function texto(v, padrao = "") {
+  if (v === undefined || v === null) return padrao;
+  return String(v).trim();
+}
+
+/**
+ * Chave de comparação de nomes: minúsculas, sem acento e sem espaço sobrando.
+ *
+ * Serve para não cadastrar o mesmo item duas vezes. Na cozinha ninguém digita
+ * acento com consistência — "Laticínios", "laticinios" e "LATICÍNIOS" precisam
+ * ser reconhecidos como a mesma coisa, senão o relatório volta a somar errado.
+ */
+function chave(v) {
+  return texto(v)
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+module.exports = { uid, agora, hojeISO, num, qtd, dinheiro, custo, texto, chave };
