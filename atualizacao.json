@@ -1,15 +1,8 @@
 {
-    "versao": "6.2.0",
-    "data": "2026-12-01",
-    "notas": "ajuste",
-    "url": "https://github.com/farragonilucas-creator/conectfood-releases/releases/download/v6.2.0/ConectFOOD-Servidor-6.2.0.msi",
-    "sha256": "b8b88ff0f01218d254e232d06468921eddb451b3bc42b6411d03bf97d64db854",
-    "tamanho": 43138659,
-    "leve": {
-        "indice": "https://raw.githubusercontent.com/farragonilucas-creator/conectfood-releases/main/leve/indice-6.2.0.json",
-        "objetos": "https://raw.githubusercontent.com/farragonilucas-creator/conectfood-releases/main/objetos",
-        "sha256": "ad1c3ea610faa0c43315af324a337d324a92a8cc7efd226baf0d8b6ed10dd73f",
-        "base": "785de0657e3fb6ae2f7300a91c5306b89461dd86d7403504a80fbc632e4b633c",
-        "lock": "3627c353c8eb986377070b890044992da8f17e3dde28cbad4e2ec92c1b4d47ee"
-    }
+    "versao":  "6.3.0",
+    "data":  "2026-12-01",
+    "notas":  "2",
+    "url":  "https://github.com/farragonilucas-creator/conectfood-releases/releases/download/v6.3.0/ConectFOOD-Servidor-6.3.0.msi",
+    "sha256":  "f9add0709dbdd5f6497063dd7c167d7e0203409fe3c4fe2d9d996ef8c1481333",
+    "tamanho":  43163623
 }
