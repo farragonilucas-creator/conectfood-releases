@@ -1,0 +1,1071 @@
+/* Fin.go — a tela do financeiro (veio do RITO Financeiro; ver src/fin/motor.js).
+   Fica num arquivo próprio porque a política de segurança do ConectFOOD
+   (script-src 'self', src/app.js) não roda <script> escrito dentro do HTML. */
+'use strict';
+/* ================= estado ================= */
+let DB = null, NOTAS = [], NFEINFO = {}, BANCOS = { conectores: [] };
+const S = { view: 'painel', mes: L.hoje().slice(0, 7), filtro: { status: 'todos', busca: '', cat: '', centro: '', visao: 'vencimento' }, contaExtrato: '', contaConc: '', abaConc: 'pendente', abaRel: 'dre', regime: 'competencia', abaCad: 'pessoas', abaFluxo: 'diario', abaBol: 'todos', selNf: new Set(), nf: { busca: '', periodo: 'mes', situacao: 'todas' }, sel: new Set(), abertos: new Set() };
+/* O login é o do ConectFOOD: o token da sessão fica em sessionStorage (mesma
+   chave de public/js/api.js) e sobrevive à navegação da tela de módulos até
+   aqui. Sem ele, volta para a entrada — não existe mais PIN próprio. */
+const CHAVE_TOKEN = 'taggo.token';
+function cabecalhoSessao(h) { let t = null; try { t = sessionStorage.getItem(CHAVE_TOKEN); } catch (e) { } if (t) h.Authorization = 'Bearer ' + t; return h; }
+function irParaEntrada() { location.href = '/'; }
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const BRL = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+const R = v => BRL.format(Number(v) || 0);
+const RS = v => `<span class="${v < 0 ? 'neg' : v > 0 ? 'pos' : ''}">${R(v)}</span>`;
+const dBR = s => s ? s.split('-').reverse().join('/') : '—';
+const nomeMes = ym => { const t = new Date(ym + '-15T12:00:00').toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
+const mesCurto = ym => new Date(ym + '-15T12:00:00').toLocaleDateString('pt-BR', { month: 'short', year: '2-digit' }).replace('.', '');
+const val = id => { const e = document.getElementById(id); return e ? e.value : ''; };
+const chk = id => { const e = document.getElementById(id); return !!(e && e.checked); };
+const cat = id => DB.categorias.find(c => c.id === id);
+const nomeCat = id => (cat(id) || {}).nome || '—';
+const pessoa = id => DB.pessoas.find(p => p.id === id);
+const nomePessoa = id => (pessoa(id) || {}).nome || '';
+const conta = id => DB.contas.find(c => c.id === id);
+const toast = t => { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => e.hidden = true, 3200); };
+
+/* ================= servidor ================= */
+async function api(rota, opcoes = {}) {
+  const h = Object.assign({ 'Content-Type': 'application/json' }, opcoes.headers || {});
+  cabecalhoSessao(h);
+  const r = await fetch(rota, Object.assign({}, opcoes, { headers: h }));
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401) { irParaEntrada(); throw new Error('Sessão expirada'); }
+  if (!r.ok) { const e = new Error(j.erro || j.error || ('Erro ' + r.status)); e.status = r.status; throw e; }
+  return j;
+}
+let salvando = null, pendente = false;
+function salvar() {
+  pendente = true; $('#salvo') && ($('#salvo').textContent = 'Salvando…');
+  clearTimeout(salvar.t); salvar.t = setTimeout(gravar, 400);
+}
+async function gravar() {
+  if (salvando) { salvar(); return; }
+  pendente = false;
+  salvando = api('/api/fin/dados', { method: 'PUT', body: JSON.stringify(DB), headers: { 'x-rev': String(DB.rev || 0) } })
+    .then(r => { DB.rev = r.rev; $('#salvo') && ($('#salvo').textContent = 'Salvo ' + new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })); })
+    .catch(e => { if (e.status === 409) { toast(e.message); setTimeout(() => location.reload(), 1800); } else { $('#salvo') && ($('#salvo').textContent = 'Não salvou: ' + e.message); } })
+    .finally(() => { salvando = null; });
+}
+window.addEventListener('beforeunload', e => { if (pendente || salvando) { e.preventDefault(); e.returnValue = ''; } });
+
+/* ================= navegação ================= */
+const VIEWS = [
+  ['sec', 'Visão geral'], ['painel', 'Painel'],
+  ['sec', 'Financeiro'], ['receber', 'Contas a receber'], ['pagar', 'Contas a pagar'], ['extrato', 'Extrato e contas'], ['conciliacao', 'Conciliação bancária'], ['notas', 'Notas fiscais de entrada'], ['boletos', 'Boletos × notas fiscais'], ['fluxo', 'Fluxo de caixa'],
+  ['sec', 'Operação'], ['vendas', 'Vendas do dia'], ['relatorios', 'Relatórios'],
+  ['sec', 'Sistema'], ['integracoes', 'Integrações'], ['cadastros', 'Cadastros']
+];
+function renderNav() {
+  const alertas = contarAlertasBoletos();
+  const pend = DB.extratos.filter(x => x.status === 'pendente').length;
+  $('#nav').innerHTML = VIEWS.map(([id, nome]) => id === 'sec' ? `<div class="sec">${nome}</div>` :
+    `<button data-a="ir" data-v="${id}" aria-current="${S.view === id}">${nome}${id === 'boletos' && alertas ? `<span class="badge" title="Boletos sem nota fiscal">${alertas}</span>` : ''}${id === 'conciliacao' && pend ? `<span class="badge" style="background:var(--warn)">${pend}</span>` : ''}</button>`).join('');
+}
+function ir(v) { S.view = v; S.sel.clear(); if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v); render(); window.scrollTo(0, 0); }
+window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (VIEWS.some(x => x[0] === v) && v !== S.view) ir(v); });
+
+function topo(titulo, extra = '', comMes = true) {
+  return `<div class="topo"><div class="linha"><h1>${titulo}</h1>${comMes ? `<div class="mesnav"><button data-a="mes" data-d="-1" aria-label="Mês anterior">‹</button><strong>${nomeMes(S.mes)}</strong><button data-a="mes" data-d="1" aria-label="Próximo mês">›</button></div>` : ''}</div><div class="linha"><span id="salvo" class="salvo"></span>${extra}</div></div>`;
+}
+function render() {
+  const foco = document.activeElement && document.activeElement.id, pos = document.activeElement && document.activeElement.selectionStart;
+  renderNav();
+  const f = { painel: vPainel, receber: () => vLista('receita'), pagar: () => vLista('despesa'), extrato: vExtrato, conciliacao: vConciliacao, notas: vNotas, boletos: vBoletos, fluxo: vFluxo, vendas: vVendas, relatorios: vRelatorios, integracoes: vIntegracoes, cadastros: vCadastros }[S.view] || vPainel;
+  $('#main').innerHTML = f();
+  if (foco) { const e = document.getElementById(foco); if (e && e.closest('#main')) { e.focus(); try { if (pos != null) e.setSelectionRange(pos, pos); } catch (x) { } } }
+}
+
+/* ================= painel ================= */
+function vPainel() {
+  const hoje = L.hoje(), ini = S.mes + '-01', fim = L.ultimoDia(S.mes);
+  const abertos = DB.lancamentos.filter(l => L.aberto(l) > 0);
+  const soma = (arr) => L.r2(arr.reduce((s, l) => s + L.aberto(l), 0));
+  const recAtras = abertos.filter(l => l.tipo === 'receita' && l.vencimento < hoje), pagAtras = abertos.filter(l => l.tipo === 'despesa' && l.vencimento < hoje);
+  const recHoje = abertos.filter(l => l.tipo === 'receita' && l.vencimento === hoje), pagHoje = abertos.filter(l => l.tipo === 'despesa' && l.vencimento === hoje);
+  const ap = L.apurar(DB, { de: ini, ate: fim, regime: 'competencia' }), ind = L.indicadores(ap);
+  const alertas = contarAlertasBoletos();
+  const prox = abertos.filter(l => l.vencimento >= hoje && l.vencimento <= L.addDias(hoje, 7)).sort((a, b) => a.vencimento.localeCompare(b.vencimento)).slice(0, 12);
+  const meta = DB.config.metas || {};
+  const vazio = !DB.lancamentos.length;
+  return topo('Painel', `<button class="btn rec" data-a="novo" data-t="receita">+ Receita</button><button class="btn des" data-a="novo" data-t="despesa">+ Despesa</button>`) +
+    (alertas ? `<div class="alerta"><b>${alertas} boleto(s) sem nota fiscal contra o CNPJ do RITO.</b> Confira antes de pagar. <button class="btn link" data-a="ir" data-v="boletos">Ver boletos</button></div>` : '') +
+    (vazio ? `<div class="aviso"><b>Comece por aqui.</b> Cadastre as contas bancárias em <a href="#cadastros">Cadastros</a>, importe o extrato em <a href="#conciliacao">Conciliação</a> e puxe folha, obra e insumos em <a href="#integracoes">Integrações</a>. Os números abaixo se preenchem sozinhos.</div>` : '') +
+    `<div class="cards">
+      <div class="card"><h3>Saldo em contas hoje</h3><div class="v">${RS(L.saldoTotal(DB, hoje))}</div><div class="s">${DB.contas.filter(c => c.ativa !== false).length} conta(s)</div></div>
+      <div class="card"><h3>A receber hoje</h3><div class="v pos">${R(soma(recHoje))}</div><div class="s ${recAtras.length ? 'neg' : ''}">${recAtras.length ? `${R(soma(recAtras))} atrasados` : 'Nada atrasado'}</div></div>
+      <div class="card"><h3>A pagar hoje</h3><div class="v neg">${R(soma(pagHoje))}</div><div class="s ${pagAtras.length ? 'neg' : ''}">${pagAtras.length ? `${R(soma(pagAtras))} atrasados` : 'Nada atrasado'}</div></div>
+      <div class="card"><h3>Resultado de ${mesCurto(S.mes)}</h3><div class="v">${RS(ap.totais.liquido)}</div><div class="s">Receita ${R(ap.totais.receita)}</div></div>
+    </div>
+    <div class="cards">
+      ${indCard('CMV', ind.cmv, meta.cmv, 'dos insumos sobre a receita')}
+      ${indCard('Pessoal', ind.pessoal, meta.pessoal, 'folha, encargos e PJ')}
+      ${indCard('Prime cost', ind.prime, (meta.cmv || 0) + (meta.pessoal || 0), 'CMV + pessoal')}
+      ${indCard('Margem de contribuição', ind.margem, null, 'depois de insumos e taxas')}
+    </div>
+    <div class="grid2">
+      <div class="painel"><h2>Saldo previsto nos próximos 30 dias</h2><div class="grafico">${graficoProjecao()}</div></div>
+      <div class="painel"><h2>Vencimentos dos próximos 7 dias</h2>${prox.length ? `<div class="tabela"><table style="min-width:0"><tbody>${prox.map(l => `<tr><td>${dBR(l.vencimento)}</td><td>${esc(l.descricao)}<div class="muted" style="font-size:12px">${esc(nomePessoa(l.pessoaId))}</div></td><td class="n ${l.tipo === 'receita' ? 'pos' : 'neg'}">${R(L.aberto(l))}</td><td><button class="btn mini" data-a="baixar" data-id="${l.id}">${l.tipo === 'receita' ? 'Receber' : 'Pagar'}</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="vazio">Nenhum vencimento na próxima semana.</div>'}</div>
+    </div>`;
+}
+function indCard(nome, v, meta, sub) {
+  const cls = v == null ? '' : meta && v > meta ? 'neg' : 'pos';
+  return `<div class="card"><h3>${nome}</h3><div class="v ${cls}">${v == null ? '—' : v.toFixed(1).replace('.', ',') + '%'}</div><div class="s">${meta ? `meta até ${meta}% · ` : ''}${sub}</div></div>`;
+}
+function graficoProjecao() {
+  const hoje = L.hoje(); let saldo = L.saldoTotal(DB, hoje);
+  const abertos = DB.lancamentos.filter(l => L.aberto(l) > 0);
+  const pts = [];
+  for (let i = 0; i <= 30; i++) {
+    const d = L.addDias(hoje, i);
+    for (const l of abertos) if ((i === 0 && l.vencimento <= d) || (i > 0 && l.vencimento === d)) saldo += (l.tipo === 'receita' ? 1 : -1) * L.aberto(l);
+    pts.push({ d, v: L.r2(saldo) });
+  }
+  const W = 600, H = 200, p = { l: 84, r: 14, t: 12, b: 26 };
+  const min = Math.min(0, ...pts.map(x => x.v)), max = Math.max(1, ...pts.map(x => x.v));
+  const x = i => p.l + i * (W - p.l - p.r) / 30, y = v => p.t + (max - v) * (H - p.t - p.b) / ((max - min) || 1);
+  const linha = pts.map((q, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(q.v).toFixed(1)}`).join('');
+  const ticks = [min, (min + max) / 2, max];
+  const ult = pts[pts.length - 1];
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Saldo previsto: ${R(ult.v)} em ${dBR(ult.d)}">
+    ${ticks.map(t => `<line x1="${p.l}" x2="${W - p.r}" y1="${y(t)}" y2="${y(t)}" stroke="var(--line)"/><text x="${p.l - 6}" y="${y(t) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${R(t).replace(',00', '')}</text>`).join('')}
+    ${min < 0 ? `<line x1="${p.l}" x2="${W - p.r}" y1="${y(0)}" y2="${y(0)}" stroke="var(--neg)" stroke-dasharray="4 3"/>` : ''}
+    <path d="${linha}L${x(30)},${y(min)}L${x(0)},${y(min)}Z" fill="var(--accent-soft)"/>
+    <path d="${linha}" fill="none" stroke="var(--accent)" stroke-width="2"/>
+    <circle cx="${x(30)}" cy="${y(ult.v)}" r="4" fill="var(--accent)"/>
+    ${[0, 10, 20, 30].map(i => `<text x="${x(i)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="var(--muted)">${dBR(pts[i].d).slice(0, 5)}</text>`).join('')}
+  </svg><div class="muted" style="font-size:12px">Em ${dBR(ult.d)}: <b>${R(ult.v)}</b>, contando tudo o que está em aberto e o que já venceu.</div>`;
+}
+
+/* ================= contas a receber / pagar ================= */
+function filtrarLista(tipo) {
+  const f = S.filtro, hoje = L.hoje(), q = L.normalizar(f.busca);
+  return DB.lancamentos.filter(l => {
+    if (l.tipo !== tipo) return false;
+    const st = L.status(l, hoje);
+    if (f.status === 'atrasado') { if (st !== 'atrasado') return false; }
+    else {
+      const d = f.visao === 'competencia' ? (l.competencia || l.vencimento) : l.vencimento;
+      if (L.mes(d) !== S.mes) return false;
+      if (f.status === 'aberto' && st === 'quitado') return false;
+      if (f.status === 'quitado' && st !== 'quitado') return false;
+    }
+    if (f.cat && l.categoriaId !== f.cat && (cat(l.categoriaId) || {}).pai !== f.cat) return false;
+    if (f.centro && (l.centroId || '') !== f.centro) return false;
+    if (q && !L.normalizar(l.descricao + ' ' + nomePessoa(l.pessoaId) + ' ' + nomeCat(l.categoriaId)).includes(q)) return false;
+    return true;
+  }).sort((a, b) => a.vencimento.localeCompare(b.vencimento));
+}
+function vLista(tipo) {
+  const rec = tipo === 'receita', lista = filtrarLista(tipo), hoje = L.hoje(), f = S.filtro;
+  const tot = { atrasado: 0, hoje: 0, avencer: 0, quitado: 0, total: 0 };
+  for (const l of lista) { const st = L.status(l, hoje), ab = L.aberto(l); tot.total += l.valor; tot.quitado += L.pago(l); if (st === 'atrasado') tot.atrasado += ab; else if (st === 'hoje') tot.hoje += ab; else tot.avencer += ab; }
+  const selecionados = lista.filter(l => S.sel.has(l.id) && L.aberto(l) > 0);
+  return topo(rec ? 'Contas a receber' : 'Contas a pagar', `${selecionados.length ? `<button class="btn" data-a="baixarLote">${rec ? 'Receber' : 'Pagar'} ${selecionados.length} selecionado(s)</button>` : ''}<button class="btn ${rec ? 'rec' : 'des'}" data-a="novo" data-t="${tipo}">+ Nova ${rec ? 'receita' : 'despesa'}</button>`) +
+    `<div class="cards">
+      <div class="card"><h3>Vencidos</h3><div class="v neg">${R(tot.atrasado)}</div></div>
+      <div class="card"><h3>Vencem hoje</h3><div class="v warn">${R(tot.hoje)}</div></div>
+      <div class="card"><h3>A vencer</h3><div class="v">${R(tot.avencer)}</div></div>
+      <div class="card"><h3>${rec ? 'Recebidos' : 'Pagos'}</h3><div class="v pos">${R(tot.quitado)}</div></div>
+      <div class="card"><h3>Total do período</h3><div class="v">${R(tot.total)}</div></div>
+    </div>
+    <div class="filtros">
+      <div class="chips">${[['todos', 'Todos'], ['aberto', 'Em aberto'], ['atrasado', 'Atrasados (todos os meses)'], ['quitado', rec ? 'Recebidos' : 'Pagos']].map(([k, n]) => `<button class="chip" data-a="filtro" data-k="status" data-val="${k}" aria-pressed="${f.status === k}">${n}</button>`).join('')}</div>
+      <div class="seg" title="Visão de competência mostra pela data do fato, e não do vencimento">${[['vencimento', 'Por vencimento'], ['competencia', 'Por competência']].map(([k, n]) => `<button data-a="filtro" data-k="visao" data-val="${k}" aria-pressed="${f.visao === k}">${n}</button>`).join('')}</div>
+      <input id="busca" type="search" placeholder="Buscar descrição, cliente, fornecedor…" value="${esc(f.busca)}" data-i="busca" style="flex:1 1 220px">
+      <select id="fcat" data-i="fcat"><option value="">Todas as categorias</option>${opcoesCategorias(tipo, f.cat, true)}</select>
+      <select id="fcentro" data-i="fcentro"><option value="">Todos os centros</option>${DB.centros.map(c => `<option value="${c.id}" ${f.centro === c.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('')}</select>
+    </div>
+    ${lista.length ? `<div class="tabela"><table><thead><tr><th style="width:28px"><input type="checkbox" data-a="selTodos" aria-label="Selecionar todos"></th><th>Vencimento</th><th>Descrição</th><th>Categoria</th><th class="n">Valor</th><th class="n">Em aberto</th><th>Situação</th><th></th></tr></thead><tbody>
+      ${lista.map(l => { const st = L.status(l, hoje); return `<tr><td><input type="checkbox" data-a="sel" data-id="${l.id}" ${S.sel.has(l.id) ? 'checked' : ''} ${st === 'quitado' ? 'disabled' : ''} aria-label="Selecionar"></td><td>${dBR(l.vencimento)}${f.visao === 'competencia' ? `<div class="muted" style="font-size:12px">comp. ${dBR(l.competencia)}</div>` : ''}</td><td><button class="btn link" style="text-align:left" data-a="editar" data-id="${l.id}">${esc(l.descricao)}</button><div class="muted" style="font-size:12px">${esc(nomePessoa(l.pessoaId))}${l.origem ? ` · via ${esc(l.origem.sistema)}` : ''}</div></td><td>${esc(nomeCat(l.categoriaId))}${l.centroId ? `<div class="muted" style="font-size:12px">${esc((DB.centros.find(c => c.id === l.centroId) || {}).nome || '')}</div>` : ''}</td><td class="n">${R(l.valor)}</td><td class="n">${R(L.aberto(l))}</td><td><span class="pill p-${st}">${L.STATUS[st]}</span></td><td>${st !== 'quitado' ? `<button class="btn mini" data-a="baixar" data-id="${l.id}">${rec ? 'Receber' : 'Pagar'}</button>` : ''}</td></tr>`; }).join('')}
+    </tbody></table></div>` : `<div class="painel vazio">Nada encontrado com esses filtros em ${nomeMes(S.mes)}. <button class="btn link" data-a="novo" data-t="${tipo}">Lançar ${rec ? 'uma receita' : 'uma despesa'}</button></div>`}`;
+}
+function opcoesCategorias(tipo, sel, comPais) {
+  return DB.categorias.filter(c => !c.pai && c.tipo === tipo && c.ativa !== false).map(p => {
+    const filhos = DB.categorias.filter(c => c.pai === p.id && c.ativa !== false);
+    return comPais ? `<option value="${p.id}" ${sel === p.id ? 'selected' : ''}>${esc(p.codigo + ' ' + p.nome)}</option>` + filhos.map(c => `<option value="${c.id}" ${sel === c.id ? 'selected' : ''}>&nbsp;&nbsp;&nbsp;${esc(c.nome)}</option>`).join('')
+      : `<optgroup label="${esc(p.codigo + ' ' + p.nome)}">${filhos.map(c => `<option value="${c.id}" ${sel === c.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('')}</optgroup>`;
+  }).join('');
+}
+const opcoesContas = sel => DB.contas.filter(c => c.ativa !== false).map(c => `<option value="${c.id}" ${sel === c.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('');
+const opcoesCentros = sel => `<option value="">Sem centro de custo</option>` + DB.centros.filter(c => c.ativo !== false).map(c => `<option value="${c.id}" ${sel === c.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('');
+const opcoesFormas = sel => `<option value="">—</option>` + DB.config.formas.map(f => `<option value="${f.id}" ${sel === f.id ? 'selected' : ''}>${esc(f.nome)}</option>`).join('');
+const datalistPessoas = () => `<datalist id="dl-pessoas">${DB.pessoas.map(p => `<option value="${esc(p.nome)}">`).join('')}</datalist>`;
+
+/* ----- modal de lançamento ----- */
+let EDIT = null;
+function modalLancamento(tipo, id, pre = {}) {
+  const l = id ? DB.lancamentos.find(x => x.id === id) : Object.assign({ tipo, descricao: '', valor: '', vencimento: L.hoje(), competencia: L.hoje(), categoriaId: '', centroId: '', contaId: 'banco', forma: '', pessoaId: '', obs: '', baixas: [] }, pre);
+  EDIT = l; const rec = l.tipo === 'receita';
+  abrirModal(`<h2>${id ? 'Editar' : 'Nova'} ${rec ? 'receita' : 'despesa'}</h2>
+  <div class="form">
+    <label class="full">Descrição<input id="m-desc" type="text" value="${esc(l.descricao)}" required></label>
+    <label>${rec ? 'Cliente' : 'Fornecedor'}<input id="m-pessoa" type="text" list="dl-pessoas" value="${esc(nomePessoa(l.pessoaId))}" placeholder="Digite ou escolha" data-i="mPessoa">${datalistPessoas()}</label>
+    <label>Valor (R$)<input id="m-valor" type="number" step="0.01" min="0" value="${l.valor}"></label>
+    <label>Data de competência<input id="m-comp" type="date" value="${l.competencia || l.vencimento}"></label>
+    <label>Vencimento<input id="m-venc" type="date" value="${l.vencimento}"></label>
+    <label>Categoria<select id="m-cat"><option value="">Escolha…</option>${opcoesCategorias(l.tipo, l.categoriaId)}</select></label>
+    <label>Centro de custo<select id="m-centro">${opcoesCentros(l.centroId)}</select></label>
+    <label>Conta prevista<select id="m-conta">${opcoesContas(l.contaId)}</select></label>
+    <label>Forma de pagamento<select id="m-forma">${opcoesFormas(l.forma)}</select></label>
+    ${id ? '' : `<label>Repetição<select id="m-rep"><option value="unica">Lançamento único</option><option value="parcelada">Parcelado (divide o valor)</option><option value="recorrente">Recorrente mensal (repete o valor)</option></select></label><label>Quantidade de vezes<input id="m-n" type="number" min="1" max="120" value="1"></label>
+    <label class="full" style="flex-direction:row;align-items:center;gap:8px"><input id="m-pago" type="checkbox"> Já foi ${rec ? 'recebido' : 'pago'} (dá baixa na data de vencimento)</label>`}
+    <label class="full" style="flex-direction:row;align-items:center;gap:8px" title="Use para aporte de sócio, sangria, troco e transferências internas: o valor mexe no caixa, mas não é receita nem despesa do negócio."><input id="m-foradre" type="checkbox" ${l.foraDre ? 'checked' : ''}> Fora da DRE (movimenta o caixa, mas não entra no resultado)</label>
+    <label class="full">Observações<textarea id="m-obs">${esc(l.obs || '')}</textarea></label>
+  </div>
+  ${id && l.serie ? `<p class="muted">Parte de uma série: ${l.serie.n} de ${l.serie.total}.</p>` : ''}
+  ${id && (l.baixas || []).length ? `<h3 style="font-size:14px;margin:16px 0 6px">${rec ? 'Recebimentos' : 'Pagamentos'}</h3><div class="tabela"><table style="min-width:0"><tbody>${l.baixas.map(b => `<tr><td>${dBR(b.data)}</td><td>${esc((conta(b.contaId) || {}).nome || '')}</td><td class="n">${R(L.totalBaixa(b))}${b.tarifa ? `<div class="muted" style="font-size:12px">tarifa ${R(b.tarifa)}</div>` : ''}</td><td><button class="btn mini" data-a="estornar" data-id="${l.id}" data-b="${b.id}">Estornar</button></td></tr>`).join('')}</tbody></table></div>` : ''}
+  <div class="acoes"><div class="linha">${id ? `<button class="btn" data-a="excluirLanc" data-id="${l.id}">Excluir</button>${l.serie ? `<button class="btn" data-a="excluirSerie" data-id="${l.id}">Excluir este e os próximos</button>` : ''}` : ''}</div>
+  <div class="linha"><button class="btn" data-a="fechar">Cancelar</button>${id && L.aberto(l) > 0 ? `<button class="btn" data-a="salvarEBaixar">Salvar e ${rec ? 'receber' : 'pagar'}</button>` : ''}<button class="btn pri" data-a="salvarLanc">Salvar</button></div></div>`);
+  setTimeout(() => $('#m-desc') && $('#m-desc').focus(), 30);
+}
+function pessoaPorNome(nome, papel) {
+  nome = String(nome || '').trim(); if (!nome) return '';
+  let p = DB.pessoas.find(x => L.normalizar(x.nome) === L.normalizar(nome));
+  if (!p) { p = { id: L.uid(), nome, papeis: [papel], doc: '', telefone: '', email: '', obs: '' }; DB.pessoas.push(p); }
+  else if (!(p.papeis || []).includes(papel)) p.papeis = [...(p.papeis || []), papel];
+  return p.id;
+}
+function lerFormLanc() {
+  const l = EDIT, rec = l.tipo === 'receita';
+  const d = { descricao: val('m-desc').trim(), valor: L.r2(val('m-valor')), competencia: val('m-comp'), vencimento: val('m-venc'), categoriaId: val('m-cat'), centroId: val('m-centro'), contaId: val('m-conta'), forma: val('m-forma'), obs: val('m-obs'), foraDre: chk('m-foradre'), pessoaId: pessoaPorNome(val('m-pessoa'), rec ? 'cliente' : 'fornecedor') };
+  if (!d.descricao) throw new Error('Escreva uma descrição.');
+  if (!(d.valor > 0)) throw new Error('Informe um valor maior que zero.');
+  if (!d.vencimento) throw new Error('Informe o vencimento.');
+  if (!d.categoriaId) throw new Error('Escolha uma categoria. Ela é o que monta a DRE.');
+  return d;
+}
+function salvarLanc(eBaixar) {
+  let d; try { d = lerFormLanc(); } catch (e) { return toast(e.message); }
+  const pe = pessoa(d.pessoaId);
+  if (pe) { pe.categorias = Object.assign({}, pe.categorias); if (!pe.categorias[EDIT.tipo]) pe.categorias[EDIT.tipo] = d.categoriaId; }
+  let alvo;
+  if (DB.lancamentos.includes(EDIT)) { Object.assign(EDIT, d); alvo = EDIT; }
+  else {
+    const novos = L.criarLancamentos(Object.assign({ tipo: EDIT.tipo, origem: EDIT.origem || null }, d), { modo: val('m-rep') || 'unica', n: val('m-n') });
+    if (chk('m-pago')) for (const n of novos) if (n.vencimento <= L.hoje() || novos.length === 1) n.baixas.push({ id: L.uid(), data: n.vencimento, valor: n.valor, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId: n.contaId });
+    DB.lancamentos.push(...novos); alvo = novos[0];
+    if (EDIT._aposCriar) EDIT._aposCriar(novos);
+    toast(novos.length > 1 ? `${novos.length} lançamentos criados` : 'Lançamento criado');
+  }
+  salvar(); fecharModal(); render();
+  if (eBaixar) modalBaixa([alvo.id]);
+}
+
+/* ----- baixa (receber/pagar) ----- */
+function modalBaixa(ids, pre = {}) {
+  const ls = ids.map(i => DB.lancamentos.find(l => l.id === i)).filter(l => l && L.aberto(l) > 0);
+  if (!ls.length) return;
+  const um = ls.length === 1, l = ls[0], rec = l.tipo === 'receita';
+  abrirModal(`<h2>${rec ? 'Receber' : 'Pagar'}${um ? ': ' + esc(l.descricao) : ` ${ls.length} lançamentos`}</h2>
+  ${um ? '' : `<p class="muted">Total em aberto: <b>${R(ls.reduce((s, x) => s + L.aberto(x), 0))}</b>. Cada lançamento recebe a baixa do valor em aberto.</p>`}
+  <div class="form">
+    <label>Data<input id="b-data" type="date" value="${pre.data || L.hoje()}"></label>
+    <label>Conta<select id="b-conta">${opcoesContas(pre.contaId || l.contaId)}</select></label>
+    ${um ? `<label>Valor ${rec ? 'recebido' : 'pago'} (sem juros)<input id="b-valor" type="number" step="0.01" value="${pre.valor ?? L.aberto(l)}" data-i="bcalc"></label>
+    <label>Juros<input id="b-juros" type="number" step="0.01" value="0" data-i="bcalc"></label>
+    <label>Multa<input id="b-multa" type="number" step="0.01" value="0" data-i="bcalc"></label>
+    <label>Desconto<input id="b-desc" type="number" step="0.01" value="0" data-i="bcalc"></label>` : ''}
+    <label>Tarifa bancária<input id="b-tarifa" type="number" step="0.01" value="0" data-i="bcalc"></label>
+  </div>
+  ${um ? `<p>Total ${rec ? 'recebido' : 'pago'}: <b id="b-total"></b>. Se o valor for menor que o aberto, fica uma baixa parcial.</p>` : ''}
+  <div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="confirmarBaixa" data-ids="${ls.map(x => x.id).join(',')}">Confirmar</button></div></div>`);
+  calcBaixa();
+}
+function calcBaixa() { const t = $('#b-total'); if (!t) return; const b = { valor: val('b-valor'), juros: val('b-juros'), multa: val('b-multa'), desconto: val('b-desc') }; const tar = Number(val('b-tarifa')) || 0; t.textContent = R(L.totalBaixa(b)) + (tar ? ` + tarifa de ${R(tar)} debitada da conta` : ''); }
+function confirmarBaixa(ids, extra) {
+  const ls = ids.split(',').map(i => DB.lancamentos.find(l => l.id === i)).filter(Boolean);
+  const data = val('b-data'), contaId = val('b-conta'), tarifa = L.r2(val('b-tarifa'));
+  if (!data) return toast('Informe a data.');
+  const criadas = [];
+  ls.forEach((l, i) => {
+    const b = { id: L.uid(), data, contaId, valor: ls.length === 1 ? L.r2(val('b-valor')) : L.aberto(l), juros: ls.length === 1 ? L.r2(val('b-juros')) : 0, multa: ls.length === 1 ? L.r2(val('b-multa')) : 0, desconto: ls.length === 1 ? L.r2(val('b-desc')) : 0, tarifa: i === 0 ? tarifa : 0 };
+    if (!(b.valor > 0)) return;
+    if (b.valor > L.aberto(l) + 0.005) b.valor = L.aberto(l);
+    if (extra) Object.assign(b, extra);
+    l.baixas = l.baixas || []; l.baixas.push(b); criadas.push({ l, b });
+  });
+  S.sel.clear(); salvar(); fecharModal(); render(); toast(criadas.length === 1 ? 'Baixa registrada' : `${criadas.length} baixas registradas`);
+  return criadas;
+}
+
+/* ================= extrato e contas ================= */
+function vExtrato() {
+  const cid = S.contaExtrato || (DB.contas[0] || {}).id, ini = S.mes + '-01', fim = L.ultimoDia(S.mes);
+  const c = conta(cid);
+  const saldoAnt = c ? L.saldoConta(DB, cid, L.addDias(ini, -1)) : 0;
+  const movs = c ? L.movimentos(DB, { contaId: cid, de: ini, ate: fim }) : [];
+  let s = saldoAnt;
+  return topo('Extrato e contas', `<button class="btn" data-a="transferir">Transferir entre contas</button><button class="btn" data-a="novaConta">+ Conta</button>`) +
+    `<div class="cards">${DB.contas.filter(x => x.ativa !== false).map(x => `<button class="card" style="text-align:left;cursor:pointer;${x.id === cid ? 'outline:2px solid var(--accent)' : ''}" data-a="contaExtrato" data-id="${x.id}"><h3>${esc(x.nome)}</h3><div class="v">${RS(L.saldoConta(DB, x.id, L.hoje()))}</div><div class="s">${esc({ corrente: 'Conta corrente', caixa: 'Caixa', cartao: 'Cartão de crédito', aplicacao: 'Aplicação', recebiveis: 'Recebíveis' }[x.tipo] || x.tipo)}${x.banco ? ' · ' + esc(x.banco) : ''}</div></button>`).join('')}</div>
+    ${c ? `<div class="tabela"><table><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th class="n">Valor</th><th class="n">Saldo</th></tr></thead><tbody>
+    <tr><td>${dBR(L.addDias(ini, -1))}</td><td class="muted" colspan="3">Saldo anterior</td><td class="n">${R(saldoAnt)}</td></tr>
+    ${movs.map(m => { s = L.r2(s + m.valor); return `<tr><td>${dBR(m.data)}</td><td>${m.lancId ? `<button class="btn link" style="text-align:left" data-a="editar" data-id="${m.lancId}">${esc(m.descricao)}</button>` : esc(m.descricao)}<div class="muted" style="font-size:12px">${esc(nomePessoa(m.pessoaId))}</div></td><td>${m.categoriaId ? esc(nomeCat(m.categoriaId)) : '<span class="muted">Transferência</span>'}</td><td class="n">${RS(m.valor)}</td><td class="n">${R(s)}</td></tr>`; }).join('')}
+    </tbody><tfoot><tr><td colspan="4">Saldo em ${dBR(fim)}</td><td class="n">${R(s)}</td></tr></tfoot></table></div>` : '<div class="vazio">Cadastre uma conta.</div>'}`;
+}
+function modalConta(id) {
+  const c = id ? conta(id) : { nome: '', tipo: 'corrente', banco: '', agencia: '', numero: '', saldoInicial: 0, dataSaldo: L.hoje(), ativa: true, conector: '', pluggyAccountId: '' };
+  abrirModal(`<h2>${id ? 'Editar conta' : 'Nova conta financeira'}</h2><div class="form">
+    <label class="full">Nome<input id="c-nome" type="text" value="${esc(c.nome)}" placeholder="Ex.: Itaú PJ, Caixa da loja"></label>
+    <label>Tipo<select id="c-tipo">${[['corrente', 'Conta corrente'], ['caixa', 'Caixa'], ['cartao', 'Cartão de crédito'], ['aplicacao', 'Aplicação'], ['recebiveis', 'Recebíveis (maquininha/iFood)']].map(([k, n]) => `<option value="${k}" ${c.tipo === k ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label>Banco<input id="c-banco" type="text" value="${esc(c.banco)}" placeholder="Itaú, Bradesco, Inter…"></label>
+    <label>Agência<input id="c-ag" type="text" value="${esc(c.agencia || '')}"></label>
+    <label>Conta<input id="c-num" type="text" value="${esc(c.numero || '')}"></label>
+    <label>Saldo inicial (R$)<input id="c-saldo" type="number" step="0.01" value="${c.saldoInicial}"></label>
+    <label>Data do saldo inicial<input id="c-data" type="date" value="${c.dataSaldo || L.hoje()}"></label>
+    <label>Conector de API do banco<select id="c-conector"><option value="">Nenhum (importar OFX)</option>${BANCOS.conectores.filter(b => !['bradesco-boletos', 'clara'].includes(b.banco)).map(b => `<option value="${b.id}" ${c.conector === b.id ? 'selected' : ''}>${esc(b.nome)}${b.implementado ? '' : ' (a implementar)'}</option>`).join('')}${BANCOS.pluggy ? `<option value="pluggy" ${c.conector === 'pluggy' ? 'selected' : ''}>Pluggy (Open Finance)</option>` : ''}</select></label>
+    <label>ID da conta no Pluggy<input id="c-pluggy" type="text" value="${esc(c.pluggyAccountId || '')}" placeholder="só se usar Pluggy"></label>
+    <label class="full" style="flex-direction:row;align-items:center;gap:8px"><input id="c-ativa" type="checkbox" ${c.ativa !== false ? 'checked' : ''}> Conta ativa</label>
+  </div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarConta" data-id="${id || ''}">Salvar</button></div></div>`);
+}
+async function modalBanco(id) {
+  let lista; try { lista = (await api('/api/fin/bancos/config')).conectores; } catch (e) { return toast(e.message); }
+  const b = lista.find(x => x.id === id); if (!b) return toast('Conector não encontrado.');
+  if (b.banco === 'clara') return modalClara(b);
+  const ok = t => `<span class="pos estado">${t}</span>`, falta = t => `<span class="warn estado">${t}</span>`;
+  abrirModal(`<h2>Conectar ${esc(b.nome)}</h2><p class="muted">Dados do portal de desenvolvedor do banco. Ficam guardados só no servidor do ConectFOOD e passam a valer na hora, sem reiniciar nada. O Client Secret nunca volta para a tela: deixe em branco para manter o que já está salvo.</p><div class="form">
+    <label>Agência (sem dígito)<input id="bk-ag" type="text" inputmode="numeric" value="${esc(b.agencia)}" placeholder="Ex.: 1234"></label>
+    <label>Conta (sem dígito)<input id="bk-cc" type="text" inputmode="numeric" value="${esc(b.conta)}" placeholder="Ex.: 1234567"></label>
+    <label class="full">Client ID ${b.temClientId ? ok('salvo') : falta('falta')}<input id="bk-id" type="text" autocomplete="off" placeholder="${b.temClientId ? 'deixe em branco para manter' : 'cole o Client ID'}"></label>
+    <label class="full">Client Secret ${b.temClientSecret ? ok('salvo') : falta('falta')}<input id="bk-sec" type="password" autocomplete="new-password" placeholder="${b.temClientSecret ? 'deixe em branco para manter' : 'cole o Client Secret'}"></label>
+    <label>Ambiente<select id="bk-amb"><option value="producao" ${b.ambiente === 'producao' ? 'selected' : ''}>Produção</option><option value="sandbox" ${b.ambiente === 'sandbox' ? 'selected' : ''}>Sandbox (testes)</option></select></label>
+  </div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarBanco" data-id="${esc(b.id)}">Salvar e testar</button></div></div>`);
+}
+/* A Clara entrega três arquivos ao criar o projeto da API (só dá para baixar uma vez).
+   Eles são lidos aqui no navegador e vão direto para o servidor — ver motor.salvarClara. */
+function modalClara(b) {
+  const ok = b.temClientId && b.temClientSecret;
+  abrirModal(`<h2>Conectar Clara (DDA)</h2><p class="muted">Na Clara: <b>Configurações → Integrações → Clara API → Criar projeto</b>. Marque só permissões de <b>leitura</b> (o fin.go não paga nada pela Clara) e escolha a validade (até 360 dias). A Clara baixa três arquivos, uma única vez: envie os três aqui. Eles ficam só no servidor do ConectFOOD.</p>
+  <p>${ok ? '<span class="pos estado">Clara já conectada</span> — envie de novo só se gerou um projeto novo.' : '<span class="warn estado">Ainda não conectada</span>'}</p>
+  <div class="form">
+    <label class="full">Chave pública / certificado (.pem, .crt)<input id="cl-cert" type="file" accept=".pem,.crt,.cer,.txt"></label>
+    <label class="full">Chave privada (.pem, .key)<input id="cl-key" type="file" accept=".pem,.key,.txt"></label>
+    <label class="full">Credenciais (.json, com Client ID e Secret)<input id="cl-cred" type="file" accept=".json,.txt"></label>
+  </div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarClara">Enviar e testar</button></div></div>`);
+}
+const lerTexto = id => new Promise((ok, falha) => { const f = document.getElementById(id) && document.getElementById(id).files[0]; if (!f) return falha(new Error('Escolha os três arquivos.')); const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => falha(new Error('Não consegui ler ' + f.name)); r.readAsText(f); });
+function modalCertA1() {
+  abrirModal(`<h2>Certificado digital A1 da empresa</h2><p class="muted">O arquivo <b>.pfx</b> (ou .p12) que a certificadora entregou, e a senha dele. Fica guardado só no servidor do ConectFOOD, na pasta do Fin.go, e vai junto no backup. É com ele que o Fin.go busca as notas fiscais na SEFAZ.</p>
+  ${SIT.certificado ? `<p><span class="pos estado">Já tem certificado</span> ${esc(SIT.certificadoTitular || '')}${SIT.certificadoValidade ? ' · válido até ' + new Date(SIT.certificadoValidade).toLocaleDateString('pt-BR') : ''} — envie de novo só para trocar (renovação).</p>` : ''}
+  <div class="form">
+    <label class="full">Certificado A1 (.pfx ou .p12)<input id="ca-pfx" type="file" accept=".pfx,.p12"></label>
+    <label class="full">Senha do certificado<input id="ca-senha" type="password" autocomplete="off"></label>
+    <label class="full">Chave privada em .pem <span class="muted">(opcional — só para a Ciência da Operação)</span><input id="ca-key" type="file" accept=".pem,.key,.txt"></label>
+  </div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarCertA1">Enviar e conferir</button></div></div>`);
+}
+const lerBase64 = id => new Promise((ok, falha) => { const f = document.getElementById(id) && document.getElementById(id).files[0]; if (!f) return falha(new Error('Escolha o arquivo do certificado (.pfx).')); const r = new FileReader(); r.onload = () => ok(String(r.result).replace(/^data:[^,]*,/, '')); r.onerror = () => falha(new Error('Não consegui ler ' + f.name)); r.readAsDataURL(f); });
+function claraConectada() { return (BANCOS.conectores || []).some(c => c.banco === 'clara' && c.configurado); }
+/* Traz o DDA da Clara para a lista de boletos. Não duplica: o mesmo boleto
+   (pelo id da Clara, pela linha digitável ou por vencimento+valor+emissor) entra uma vez só. */
+async function buscarDdaClara(silencioso) {
+  let lista; try { lista = (await api('/api/fin/dda/clara')).boletos; } catch (e) { if (!silencioso) toast(e.message); return; }
+  let n = 0;
+  for (const d of lista) {
+    const dig = L.soDigitos(d.linha);
+    const ja = DB.boletos.find(b => (d.uuid && b.claraId === d.uuid) || (dig && L.soDigitos(b.linha) === dig) || (b.vencimento === d.vencimento && Math.abs((Number(b.valor) || 0) - d.valor) <= 0.01 && L.semelhanca(b.beneficiario || '', d.beneficiario) >= 0.6));
+    if (ja) {
+      // completa o que faltava (os primeiros boletos da Clara entraram sem emissor nem linha)
+      if (!ja.claraId && d.uuid) ja.claraId = d.uuid;
+      if (!ja.linha && d.linha) { ja.linha = d.linha; const inf = L.lerLinhaDigitavel(d.linha); if (inf) ja.tipo = inf.tipo; delete ja.banco; }
+      if (!ja.beneficiario && d.beneficiario) ja.beneficiario = d.beneficiario;
+      if (!ja.fantasia && d.fantasia) ja.fantasia = d.fantasia;
+      if (!ja.cnpj && d.cnpj) ja.cnpj = d.cnpj;
+      if (d.bruto) ja.claraBruto = d.bruto;
+      continue;
+    }
+    const info = d.linha ? L.lerLinhaDigitavel(d.linha) : null;
+    DB.boletos.push({ id: L.uid(), claraId: d.uuid, linha: d.linha, tipo: info ? info.tipo : 'bancario', beneficiario: d.beneficiario, fantasia: d.fantasia || '', cnpj: d.cnpj, valor: d.valor, vencimento: d.vencimento, origem: 'DDA (Clara)', claraBruto: d.bruto, criadoEm: new Date().toISOString() }); n++;
+  }
+  DB.importacoes.push({ id: L.uid(), em: new Date().toISOString(), tipo: 'dda', novos: n, lidos: lista.length });
+  salvar(); render();
+  if (!silencioso || n) toast(`DDA da Clara: ${lista.length} boleto(s) no CNPJ, ${n} novo(s).` + (n && contarAlertasBoletos() ? ' Confira os alertas em Boletos.' : ''));
+}
+function modalTransferencia() {
+  abrirModal(`<h2>Transferência entre contas</h2><div class="form">
+    <label>Data<input id="t-data" type="date" value="${L.hoje()}"></label>
+    <label>Valor<input id="t-valor" type="number" step="0.01" min="0"></label>
+    <label>De<select id="t-de">${opcoesContas('banco')}</select></label>
+    <label>Para<select id="t-para">${opcoesContas('caixa')}</select></label>
+    <label class="full">Descrição<input id="t-desc" type="text" placeholder="Ex.: troco do caixa, sangria"></label>
+  </div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarTransf">Transferir</button></div></div>`);
+}
+
+/* ================= conciliação ================= */
+function vConciliacao() {
+  const cid = S.contaConc || (DB.contas.find(c => c.tipo === 'corrente') || DB.contas[0] || {}).id;
+  const c = conta(cid);
+  const itens = DB.extratos.filter(x => x.contaId === cid && x.status === S.abaConc).sort((a, b) => a.data.localeCompare(b.data));
+  const conectado = c && c.conector;
+  const lotes = L.lotesRecebiveis(DB);
+  const pend = DB.extratos.filter(x => x.contaId === cid && x.status === 'pendente').length;
+  return topo('Conciliação bancária', `<select id="concConta" data-i="concConta">${opcoesContas(cid)}</select>${conectado ? `<button class="btn" data-a="testarBanco">Testar conexão</button><button class="btn pri" data-a="buscarBanco">Buscar extrato do banco</button>` : ''}<label class="btn" style="flex-direction:row;color:var(--fg);font-size:14px">Importar OFX<input type="file" accept=".ofx,.OFX" data-i="ofx" hidden></label>${pend ? `<button class="btn" data-a="reavaliar">Reavaliar pendentes</button>` : ''}`, false) +
+    `<div class="aviso">Importe o extrato (OFX)${conectado ? ' ou busque direto pela API do banco' : ''}. O sistema dá baixa sozinho quando só um lançamento em aberto bate em valor, direção e data (até 5 dias), usando o CNPJ de quem pagou ou recebeu para desempatar. Depósitos de maquininha e iFood são casados com as vendas do fechamento menos a taxa. O banco nunca cria lançamento: o que não bate fica aqui para você decidir. Depois de cadastrar o que faltava, use <b>Reavaliar pendentes</b>.</div>
+    <div class="chips" style="margin-bottom:12px">${[['pendente', 'A conciliar'], ['conciliado', 'Conciliados'], ['ignorado', 'Ignorados']].map(([k, n]) => `<button class="chip" data-a="abaConc" data-val="${k}" aria-pressed="${S.abaConc === k}">${n} (${DB.extratos.filter(x => x.contaId === cid && x.status === k).length})</button>`).join('')}</div>
+    ${itens.length ? `<div class="tabela"><table><thead><tr><th>Data</th><th>No extrato</th><th class="n">Valor</th><th>No sistema</th><th></th></tr></thead><tbody>${itens.map(x => {
+      const contra = x.contraparteNome || x.contraparteDoc ? `<div class="muted" style="font-size:12px">${esc(x.contraparteNome || '')} ${esc(x.contraparteDoc || '')}</div>` : '';
+      if (x.status !== 'pendente') {
+        const ids = x.lancIds || (x.lancId ? [x.lancId] : []); const ls = ids.map(i => DB.lancamentos.find(z => z.id === i)).filter(Boolean);
+        return `<tr><td>${dBR(x.data)}</td><td>${esc(x.descricao)}${contra}</td><td class="n">${RS(x.valor)}</td><td>${ls.length ? ls.map(l => `<div>${esc(l.descricao)}${l.difTaxa ? ` <span class="pill p-verificar">taxa ${l.difTaxa > 0 ? '+' : ''}${R(l.difTaxa)}</span>` : ''}</div>`).join('') : '<span class="muted">—</span>'}${x.auto ? `<div class="muted" style="font-size:12px">automático: ${esc(x.auto)}</div>` : ''}</td><td><button class="btn mini" data-a="desfazerConc" data-id="${x.id}">Desfazer</button></td></tr>`;
+      }
+      const amb = (x.ambiguo || []).map(i => DB.lancamentos.find(l => l.id === i)).filter(l => l && L.aberto(l) > 0);
+      const sug = amb.length ? amb : L.sugestoes(DB, x, cid);
+      const lote = x.valor > 0 ? L.sugerirLote(DB, x, lotes) : null;
+      const fn = lote ? ((DB.config.formas.find(f => f.id === lote.x.forma) || {}).nome || lote.x.forma) : '';
+      const htmlLote = lote ? `<div class="linha" style="margin-bottom:4px"><span>Lote ${esc(fn)} previsto ${dBR(lote.x.vencimento)}: ${lote.x.receitas.length} venda(s), bruto ${R(lote.x.bruto)} − taxa ${R(lote.x.taxa)} = <b>${R(lote.x.liquido)}</b>${lote.exato ? '' : ` <span class="pill p-verificar">taxa ${lote.dif < 0 ? 'maior' : 'menor'} em ${R(Math.abs(lote.dif))}</span>`}</span><button class="btn mini pri" data-a="conciliarLote" data-id="${x.id}">${lote.exato ? 'Conciliar lote' : 'Conciliar e ajustar taxa'}</button></div>` : '';
+      return `<tr><td>${dBR(x.data)}</td><td>${esc(x.descricao)}${contra}</td><td class="n">${RS(x.valor)}</td><td>${amb.length ? '<div class="warn" style="font-size:12px;font-weight:600">Mais de um lançamento bate. Escolha:</div>' : ''}${htmlLote}${sug.map(l => `<div class="linha" style="margin-bottom:4px"><span>${esc(l.descricao)} <span class="muted">· ${esc(nomePessoa(l.pessoaId))} · venc. ${dBR(l.vencimento)} · ${R(L.aberto(l))}</span></span><button class="btn mini pri" data-a="conciliar" data-id="${x.id}" data-l="${l.id}">Conciliar</button></div>`).join('')}${!sug.length && !lote ? '<span class="muted">Nenhum lançamento em aberto com esse valor</span>' : ''}</td><td><div class="linha"><button class="btn mini" data-a="criarDoExtrato" data-id="${x.id}">Criar lançamento</button><button class="btn mini" data-a="ignorar" data-id="${x.id}">Ignorar</button></div></td></tr>`;
+    }).join('')}</tbody></table></div>` : `<div class="painel vazio">${S.abaConc === 'pendente' ? 'Nada a conciliar nesta conta. Importe um OFX ou busque o extrato do banco.' : 'Nada aqui ainda.'}</div>`}`;
+}
+function rodarConciliacao(cid, prefixo) {
+  const r = L.conciliarAutomatico(DB, cid, DB.empresa.cnpj);
+  const partes = [`${r.baixados + r.lotes} conciliado(s) automaticamente`];
+  if (r.lotes) partes.push(`${r.lotes} lote(s) de maquininha/iFood`);
+  if (r.ambiguos) partes.push(`${r.ambiguos} com mais de um candidato`);
+  if (r.semLancamento) partes.push(`${r.semLancamento} sem lançamento`);
+  salvar(); render(); toast((prefixo ? prefixo + ' · ' : '') + partes.join(' · '));
+}
+function adicionarExtrato(cid, itens, origem) {
+  const vistos = new Set(DB.extratos.filter(x => x.contaId === cid).map(x => x.fitid));
+  let n = 0;
+  for (const it of itens) { if (vistos.has(it.fitid)) continue; vistos.add(it.fitid); DB.extratos.push({ id: L.uid(), contaId: cid, data: it.data, valor: it.valor, descricao: it.descricao, fitid: it.fitid, contraparteNome: it.contraparteNome || '', contraparteDoc: it.contraparteDoc || '', status: 'pendente', origem }); n++; }
+  DB.importacoes.push({ id: L.uid(), em: new Date().toISOString(), tipo: 'extrato', origem, contaId: cid, novos: n, lidos: itens.length });
+  rodarConciliacao(cid, `${n} novo(s) de ${itens.length} lidos`);
+}
+function desfazerConciliacao(x) {
+  for (const l of DB.lancamentos) {
+    if (!(l.baixas || []).some(b => b.extratoId === x.id || b.id === x.baixaId)) continue;
+    l.baixas = l.baixas.filter(b => b.extratoId !== x.id && b.id !== x.baixaId);
+    if (l.ajustes && l.ajustes[x.id]) { l.valor = L.r2(l.valor - l.ajustes[x.id]); l.difTaxa = L.r2((l.difTaxa || 0) - l.ajustes[x.id]); delete l.ajustes[x.id]; }
+  }
+  DB.lancamentos = DB.lancamentos.filter(l => !(l.origem && l.origem.sistema === 'conciliacao' && l.origem.ref === x.id) && !(x.criouLanc && l.id === x.lancId && !l.baixas.length));
+  x.status = 'pendente'; for (const k of ['lancId', 'lancIds', 'baixaId', 'criouLanc', 'auto', 'ambiguo']) delete x[k];
+}
+
+/* ================= boletos × notas ================= */
+/* ---- Bradesco: conferência de boleto (só leitura; ver src/fin/motor.js, BRADESCO_SO_LEITURA) ---- */
+function bancoBoletos() { return (BANCOS.conectores || []).find(c => c.banco === 'bradesco-boletos'); }
+function linhaBanco(b) {
+  if (!b.banco) return '';
+  if (b.banco.erro) return `<div class="warn" style="font-size:12px">Banco não conferiu: ${esc(b.banco.erro)}</div>`;
+  const k = b.banco;
+  return `<div style="font-size:12px">No banco: <b>${esc(k.beneficiario || '—')}</b>${k.cnpjBeneficiario ? ' · ' + esc(k.cnpjBeneficiario) : ''} · ${R(k.valor)}${k.vencimento ? ' · vence ' + dBR(k.vencimento) : ''}${k.dda ? ' · no DDA' : ''}</div>`;
+}
+async function conferirNoBanco(b) {
+  if (!b.linha || b.tipo === 'arrecadacao') return false;
+  try { const r = await api('/api/fin/boletos/consultar', { method: 'POST', body: JSON.stringify({ linha: b.linha }) }); b.banco = r.titulo; }
+  catch (e) { if (e.status === 403) throw e; b.banco = { erro: e.message, consultadoEm: new Date().toISOString() }; }
+  return true;
+}
+function contarAlertasBoletos() {
+  if (!DB) return 0;
+  return DB.boletos.filter(b => !b.pago && ['divergente', 'sem-nf', 'nf-cancelada', 'fraude'].includes(L.verificarBoleto(DB, b, NOTAS).situacao)).length;
+}
+function vBoletos() {
+  const lista = DB.boletos.map(b => ({ b, v: L.verificarBoleto(DB, b, NOTAS) }))
+    .filter(x => S.abaBol === 'todos' || (S.abaBol === 'alerta' ? ['divergente', 'sem-nf', 'nf-cancelada', 'fraude', 'verificar'].includes(x.v.situacao) : S.abaBol === 'ok' ? ['nf-ok', 'confirmado', 'dispensado'].includes(x.v.situacao) : true))
+    .sort((a, b) => (a.b.vencimento || '').localeCompare(b.b.vencimento || ''));
+  const n = DB.boletos.length, alertas = contarAlertasBoletos();
+  return topo('Boletos × notas fiscais', `<button class="btn" data-a="sincNfe">Buscar notas na SEFAZ</button><label class="btn" style="flex-direction:row;color:var(--fg);font-size:14px">Importar DDA (CSV)<input type="file" accept=".csv,.txt" data-i="csvDda" hidden></label>${claraConectada() ? `<button class="btn pri" data-a="ddaClara">Buscar DDA (Clara)</button>` : ''}${bancoBoletos() ? `<button class="btn" data-a="conferirBoletos">Conferir no Bradesco</button><button class="btn" data-a="pagosBanco">Ver pagos no banco</button>` : ''}<button class="btn pri" data-a="novoBoleto">+ Boleto</button>`, false) +
+    `<div class="aviso"><b>Como funciona:</b> cada boleto a pagar é cruzado com as notas fiscais emitidas contra o CNPJ do RITO (${esc(DB.empresa.cnpj)}). Boleto sem nota do mesmo fornecedor e valor é marcado como <b>possível fraude</b>. Contas de consumo e tributos (código começando com 8) ficam de fora. Fornecedores que legitimamente não emitem NF-e (aluguel, condomínio, serviços com nota municipal) podem ser marcados como "sem NF-e" no cadastro.<br><span class="muted">Notas carregadas: ${NOTAS.length}${NFEINFO.ultimaConsulta ? ` · última consulta na SEFAZ ${new Date(NFEINFO.ultimaConsulta).toLocaleString('pt-BR')}` : ''}${NFEINFO.sefazConfigurada ? '' : ' · SEFAZ ainda sem certificado configurado (veja Integrações)'}.</span></div>
+    ${alertas ? `<div class="alerta"><b>${alertas} boleto(s) em alerta.</b> Não pague antes de confirmar com o fornecedor por um telefone que você já conhece, não pelo que vem no boleto.</div>` : ''}
+    <div class="chips" style="margin-bottom:12px">${[['todos', `Todos (${n})`], ['alerta', 'Em alerta'], ['ok', 'Com nota ou dispensados']].map(([k, t]) => `<button class="chip" data-a="abaBol" data-val="${k}" aria-pressed="${S.abaBol === k}">${t}</button>`).join('')}</div>
+    ${lista.length ? `<div class="tabela"><table><thead><tr><th>Vencimento</th><th>Beneficiário</th><th class="n">Valor</th><th>Situação</th><th>Por quê</th><th></th></tr></thead><tbody>${lista.map(({ b, v }) => `<tr><td>${dBR(b.vencimento)}</td><td>${esc(b.beneficiario || '—')}${b.fantasia && b.fantasia !== b.beneficiario ? `<div class="muted" style="font-size:12px">${esc(b.fantasia)}</div>` : ''}${linhaBanco(b)}<div class="muted" style="font-size:12px">${esc(b.cnpj || 'CNPJ não informado')}${b.origem ? ' · ' + esc(b.origem) : ''}</div></td><td class="n">${R(b.valor)}</td><td><span class="pill p-${v.situacao}">${L.SITUACAO_BOLETO[v.situacao]}</span>${b.pago ? '<div class="muted" style="font-size:12px">já lançado</div>' : ''}${b.pagoBanco ? `<div class="pos" style="font-size:12px">pago no banco em ${dBR(b.pagoBanco.data)}</div>` : ''}</td><td style="max-width:280px">${esc(v.motivo)}${v.nota ? `<div class="muted" style="font-size:12px">NF de ${dBR(v.nota.emissao)} · ${R(v.nota.valor)}</div>` : ''}</td><td><div class="linha">${!b.lancId ? `<button class="btn mini" data-a="lancarBoleto" data-id="${b.id}">Lançar a pagar</button>` : ''}<button class="btn mini" data-a="decidirBoleto" data-id="${b.id}">Decidir</button></div></td></tr>`).join('')}</tbody></table></div>` : '<div class="painel vazio">Nenhum boleto. Importe a lista do DDA do banco (CSV) ou cole a linha digitável em "+ Boleto".</div>'}
+    <p class="muted" style="margin-top:12px">As notas fiscais recebidas, com itens e espelho, ficam em <a href="#notas">Notas fiscais de entrada</a> (${NOTAS.length}).</p>`;}
+function modalBoleto(id) {
+  const b = id ? DB.boletos.find(x => x.id === id) : { linha: '', beneficiario: '', cnpj: '', valor: '', vencimento: '' };
+  abrirModal(`<h2>${id ? 'Boleto' : 'Novo boleto'}</h2><div class="form">
+  <label class="full">Linha digitável ou código de barras<input id="bo-linha" type="text" value="${esc(b.linha)}" data-i="linhaDig" placeholder="Cole aqui: preenche valor e vencimento"></label>
+  <label>Beneficiário<input id="bo-benef" type="text" value="${esc(b.beneficiario)}" list="dl-pessoas">${datalistPessoas()}</label>
+  <label>CNPJ do beneficiário<input id="bo-cnpj" type="text" value="${esc(b.cnpj)}"></label>
+  <label>Valor<input id="bo-valor" type="number" step="0.01" value="${b.valor}"></label>
+  <label>Vencimento<input id="bo-venc" type="date" value="${b.vencimento}"></label>
+  </div><p class="muted" style="font-size:12px">O CNPJ do beneficiário aparece no boleto e no DDA. Sem ele, o cruzamento usa o nome, que é menos seguro.</p>
+  <div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarBoleto" data-id="${id || ''}">Salvar e verificar</button></div></div>`);
+}
+function modalDecidirBoleto(id) {
+  const b = DB.boletos.find(x => x.id === id), v = L.verificarBoleto(DB, b, NOTAS);
+  abrirModal(`<h2>${esc(b.beneficiario || 'Boleto')} · ${R(b.valor)}</h2><p><span class="pill p-${v.situacao}">${L.SITUACAO_BOLETO[v.situacao]}</span> ${esc(v.motivo)}</p>
+  <div class="form"><label class="full">Nota fiscal de serviço (NFS-e) ou outra referência, se houver<input id="bo-nfm" type="text" value="${esc(b.nfManual || '')}" placeholder="Ex.: NFS-e 1234 de 05/11"></label>
+  <label class="full">Observação<textarea id="bo-obs">${esc(b.obs || '')}</textarea></label></div>
+  <div class="acoes"><button class="btn" data-a="excluirBoleto" data-id="${id}">Excluir boleto</button><div class="linha"><button class="btn des" data-a="marcarBoleto" data-id="${id}" data-d="fraude">É fraude</button><button class="btn" data-a="marcarBoleto" data-id="${id}" data-d="">Salvar</button><button class="btn rec" data-a="marcarBoleto" data-id="${id}" data-d="legitimo">Confirmei com o fornecedor</button></div></div>`);
+}
+
+/* ================= fluxo de caixa ================= */
+function vFluxo() {
+  const hoje = L.hoje();
+  const head = topo('Fluxo de caixa', `<div class="seg">${[['diario', 'Diário'], ['mensal', 'Mensal (12 meses)']].map(([k, n]) => `<button data-a="abaFluxo" data-val="${k}" aria-pressed="${S.abaFluxo === k}">${n}</button>`).join('')}</div>`);
+  const abertos = DB.lancamentos.filter(l => L.aberto(l) > 0);
+  if (S.abaFluxo === 'diario') {
+    const ini = S.mes + '-01', fim = L.ultimoDia(S.mes); let saldo = L.saldoTotal(DB, L.addDias(ini, -1));
+    const movs = L.movimentos(DB, { de: ini, ate: fim }).filter(m => m.tipo !== 'transferencia');
+    const linhas = []; let d = ini;
+    while (d <= fim) {
+      const ent = L.r2(movs.filter(m => m.data === d && m.valor > 0).reduce((s, m) => s + m.valor, 0));
+      const sai = L.r2(movs.filter(m => m.data === d && m.valor < 0).reduce((s, m) => s - m.valor, 0));
+      const pe = d >= hoje ? L.r2(abertos.filter(l => l.tipo === 'receita' && (l.vencimento === d || (d === hoje && l.vencimento < hoje))).reduce((s, l) => s + L.aberto(l), 0)) : 0;
+      const ps = d >= hoje ? L.r2(abertos.filter(l => l.tipo === 'despesa' && (l.vencimento === d || (d === hoje && l.vencimento < hoje))).reduce((s, l) => s + L.aberto(l), 0)) : 0;
+      saldo = L.r2(saldo + ent - sai + pe - ps);
+      if (ent || sai || pe || ps || d === ini || d === fim) linhas.push(`<tr><td>${dBR(d)}${d === hoje ? ' <span class="pill p-hoje">hoje</span>' : ''}</td><td class="n pos">${ent ? R(ent) : ''}</td><td class="n neg">${sai ? R(sai) : ''}</td><td class="n pos muted">${pe ? R(pe) : ''}</td><td class="n neg muted">${ps ? R(ps) : ''}</td><td class="n">${RS(saldo)}</td></tr>`);
+      d = L.addDias(d, 1);
+    }
+    return head + `<div class="tabela"><table><thead><tr><th>Dia</th><th class="n">Entradas realizadas</th><th class="n">Saídas realizadas</th><th class="n">A receber previsto</th><th class="n">A pagar previsto</th><th class="n">Saldo</th></tr></thead><tbody>${linhas.join('')}</tbody></table></div><p class="muted" style="font-size:12px">Dias sem movimento ficam ocultos. Atrasados entram na previsão de hoje.</p>`;
+  }
+  const ano = S.mes.slice(0, 4); let saldo = L.saldoTotal(DB, ano + '-01-01' > hoje ? hoje : L.addDias(ano + '-01-01', -1));
+  const rows = [];
+  for (let m = 1; m <= 12; m++) {
+    const ym = `${ano}-${String(m).padStart(2, '0')}`, ini = ym + '-01', fim = L.ultimoDia(ym);
+    const movs = L.movimentos(DB, { de: ini, ate: fim }).filter(x => x.tipo !== 'transferencia');
+    const ent = L.r2(movs.filter(x => x.valor > 0).reduce((s, x) => s + x.valor, 0)), sai = L.r2(movs.filter(x => x.valor < 0).reduce((s, x) => s - x.valor, 0));
+    const pe = L.r2(abertos.filter(l => l.tipo === 'receita' && L.mes(l.vencimento < hoje ? hoje : l.vencimento) === ym).reduce((s, l) => s + L.aberto(l), 0));
+    const ps = L.r2(abertos.filter(l => l.tipo === 'despesa' && L.mes(l.vencimento < hoje ? hoje : l.vencimento) === ym).reduce((s, l) => s + L.aberto(l), 0));
+    saldo = L.r2(saldo + ent - sai + pe - ps);
+    rows.push({ ym, ent, sai, pe, ps, saldo });
+  }
+  const max = Math.max(1, ...rows.map(r => Math.max(r.ent + r.pe, r.sai + r.ps)));
+  const W = 720, H = 220, bw = (W - 40) / 12;
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Entradas e saídas por mês de ${ano}">${rows.map((r, i) => { const x = 30 + i * bw, h1 = (r.ent + r.pe) / max * (H - 40), h2 = (r.sai + r.ps) / max * (H - 40); return `<rect x="${x + 4}" y="${H - 22 - h1}" width="${bw / 2 - 6}" height="${h1}" fill="var(--pos)" opacity="${r.ym < hoje.slice(0, 7) ? 1 : .55}"/><rect x="${x + bw / 2}" y="${H - 22 - h2}" width="${bw / 2 - 6}" height="${h2}" fill="var(--neg)" opacity="${r.ym < hoje.slice(0, 7) ? 1 : .55}"/><text x="${x + bw / 2}" y="${H - 6}" font-size="11" text-anchor="middle" fill="var(--muted)">${mesCurto(r.ym).split(' ')[0]}</text>`; }).join('')}<line x1="26" x2="${W - 8}" y1="${H - 22}" y2="${H - 22}" stroke="var(--line)"/></svg>`;
+  return head + `<div class="painel grafico">${svg}<div class="muted" style="font-size:12px">Verde: entradas. Vermelho: saídas. Barras claras incluem previsão.</div></div><div class="tabela"><table><thead><tr><th>Mês</th><th class="n">Entradas</th><th class="n">Saídas</th><th class="n">A receber previsto</th><th class="n">A pagar previsto</th><th class="n">Saldo final</th></tr></thead><tbody>${rows.map(r => `<tr><td>${nomeMes(r.ym)}</td><td class="n pos">${R(r.ent)}</td><td class="n neg">${R(r.sai)}</td><td class="n muted">${R(r.pe)}</td><td class="n muted">${R(r.ps)}</td><td class="n">${RS(r.saldo)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+/* ================= vendas do dia ================= */
+function vVendas() {
+  const fs = DB.fechamentos.slice().sort((a, b) => b.data.localeCompare(a.data)).slice(0, 60);
+  return topo('Vendas do dia', `<label class="btn" style="flex-direction:row;color:var(--fg);font-size:14px">Importar CSV (PDV, maquininha, iFood)<input type="file" accept=".csv,.txt" data-i="csvVendas" hidden></label><button class="btn pri" data-a="fechamento">Fechar o dia</button>`, false) +
+    `<div class="aviso">No fechamento você informa o total vendido por forma de pagamento (do relatório do PDV). O sistema cria as receitas com a data em que cada valor cai na conta e lança a taxa da maquininha ou do iFood como despesa, conforme as taxas e prazos em Cadastros → Formas de recebimento.</div>
+    ${(() => { const d = DB.lancamentos.filter(l => l.difTaxa && Math.abs(l.difTaxa) > 0.005).sort((x, y) => y.vencimento.localeCompare(x.vencimento)); if (!d.length) return ''; const tot = L.r2(d.reduce((s, l) => s + l.difTaxa, 0)); return `<div class="painel"><h2>Taxas cobradas diferentes do contrato</h2><p class="muted">Diferença entre a taxa prevista em Cadastros → Formas de recebimento e a que o depósito mostrou. Total: <b class="${tot > 0 ? 'neg' : 'pos'}">${tot > 0 ? '+' : ''}${R(tot)}</b>${tot > 0 ? ' a mais do que o contratado. Vale cobrar a adquirente ou o iFood.' : ''}</p><div class="tabela"><table style="min-width:0"><tbody>${d.map(l => `<tr><td>${dBR(l.vencimento)}</td><td>${esc(l.descricao)}</td><td class="n">${R(l.valor)}</td><td class="n ${l.difTaxa > 0 ? 'neg' : 'pos'}">${l.difTaxa > 0 ? '+' : ''}${R(l.difTaxa)}</td></tr>`).join('')}</tbody></table></div></div>`; })()}
+    ${fs.length ? `<div class="tabela"><table><thead><tr><th>Data</th><th>Classificação</th>${DB.config.formas.map(f => `<th class="n">${esc(f.nome)}</th>`).join('')}<th class="n">Bruto</th><th class="n">Taxas</th><th></th></tr></thead><tbody>${fs.map(f => `<tr><td>${dBR(f.data)}</td><td>${esc(nomeCat(f.categoriaId))}</td>${DB.config.formas.map(x => `<td class="n">${f.valores[x.id] ? R(f.valores[x.id]) : ''}</td>`).join('')}<td class="n">${R(f.total)}</td><td class="n neg">${R(f.taxas)}</td><td><button class="btn mini" data-a="excluirFechamento" data-id="${f.id}">Desfazer</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="painel vazio">Nenhum fechamento ainda. Clique em "Fechar o dia" ao final do expediente.</div>'}`;
+}
+function modalFechamento() {
+  abrirModal(`<h2>Fechamento do dia</h2><div class="form">
+  <label>Data<input id="f-data" type="date" value="${L.hoje()}"></label>
+  <label>Classificar vendas como<select id="f-cat">${['Vendas no salão', 'Vendas no balcão e para levar', 'Eventos e encomendas'].map(n => { const c = L.catPorNome(DB, n); return c ? `<option value="${c.id}">${n}</option>` : ''; }).join('')}</select></label>
+  <label>Centro de custo<select id="f-centro">${opcoesCentros('salao')}</select></label>
+  ${DB.config.formas.map(f => `<label>${esc(f.nome)} <span class="muted">(${String(f.taxa).replace('.', ',')}% · ${f.regra === 'semanal-quarta' ? 'quarta seguinte' : 'D+' + f.prazo})</span><input id="f-${f.id}" type="number" step="0.01" min="0" placeholder="0,00" data-i="fcalc"></label>`).join('')}
+  </div><p id="f-resumo" class="muted"></p>
+  <div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarFechamento">Lançar fechamento</button></div></div>`);
+  calcFechamento();
+}
+function calcFechamento() {
+  const e = $('#f-resumo'); if (!e) return;
+  let bruto = 0, taxa = 0; for (const f of DB.config.formas) { const v = Number(val('f-' + f.id)) || 0; bruto += v; taxa += v * f.taxa / 100; }
+  e.innerHTML = `Bruto <b>${R(bruto)}</b> · taxas <b class="neg">${R(taxa)}</b> · líquido <b>${R(bruto - taxa)}</b>`;
+}
+function salvarFechamento() {
+  const data = val('f-data'), catVenda = val('f-cat'), centro = val('f-centro');
+  if (!data) return toast('Informe a data.');
+  if (DB.fechamentos.some(f => f.data === data && f.categoriaId === catVenda) && !confirmarDuplo('fech-' + data)) return toast('Já existe fechamento dessa data. Clique de novo para lançar mesmo assim.');
+  const fid = L.uid(), valores = {}, ids = []; let total = 0, taxas = 0;
+  const catIfood = (L.catPorNome(DB, 'Vendas delivery (iFood)') || {}).id, catTaxa = (L.catPorNome(DB, 'Taxas de cartão e Pix') || {}).id, catCom = (L.catPorNome(DB, 'Comissão iFood') || {}).id;
+  for (const f of DB.config.formas) {
+    const v = L.r2(val('f-' + f.id)); if (!(v > 0)) continue;
+    valores[f.id] = v; total += v;
+    const venc = L.vencimentoRecebivel(f, data), contaId = f.conta || 'banco', quitado = !f.regra && !Number(f.prazo);
+    const r = { id: L.uid(), tipo: 'receita', descricao: `Vendas ${dBR(data).slice(0, 5)} · ${f.nome}`, valor: v, competencia: data, vencimento: venc, categoriaId: f.id === 'ifood' ? catIfood : catVenda, centroId: centro, contaId, forma: f.id, pessoaId: '', baixas: [], origem: { sistema: 'fechamento', ref: fid }, criadoEm: new Date().toISOString() };
+    if (quitado) r.baixas.push({ id: L.uid(), data, valor: v, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId });
+    DB.lancamentos.push(r); ids.push(r.id);
+    const t = L.r2(v * (Number(f.taxa) || 0) / 100);
+    if (t > 0) {
+      taxas += t;
+      const d = { id: L.uid(), tipo: 'despesa', descricao: `Taxa ${f.nome} · vendas ${dBR(data).slice(0, 5)}`, valor: t, competencia: data, vencimento: venc, categoriaId: f.id === 'ifood' ? catCom : catTaxa, centroId: centro, contaId, forma: f.id, pessoaId: '', baixas: [], origem: { sistema: 'fechamento', ref: fid }, criadoEm: new Date().toISOString() };
+      if (quitado) d.baixas.push({ id: L.uid(), data, valor: t, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId });
+      DB.lancamentos.push(d); ids.push(d.id);
+    }
+  }
+  if (!total) return toast('Informe ao menos um valor.');
+  DB.fechamentos.push({ id: fid, data, categoriaId: catVenda, centroId: centro, valores, total: L.r2(total), taxas: L.r2(taxas), lancIds: ids });
+  salvar(); fecharModal(); render(); toast('Fechamento lançado');
+}
+let duplo = {}; function confirmarDuplo(k) { if (duplo[k] && Date.now() - duplo[k] < 6000) { delete duplo[k]; return true; } duplo[k] = Date.now(); return false; }
+
+/* ----- importador CSV genérico (PDV, maquininha, iFood, DDA) ----- */
+let CSV = null;
+function modalCSV(texto, destino) {
+  const c = L.lerCSV(texto); CSV = { c, destino };
+  const cols = c.cabecalho.map((h, i) => `<option value="${i}">${esc(h || 'Coluna ' + (i + 1))}</option>`).join('');
+  const adiv = (rx) => { const i = c.cabecalho.findIndex(h => rx.test(L.normalizar(h))); return i; };
+  const sel = (id, rx, opc) => `<select id="${id}">${opc ? '<option value="-1">— não usar —</option>' : ''}${cols}</select>`;
+  const dda = destino === 'dda';
+  abrirModal(`<h2>${dda ? 'Importar boletos do DDA' : 'Importar vendas ou recebíveis'}</h2>
+  <p class="muted">${c.linhas.length} linha(s) lidas. Diga qual coluna é qual.</p>
+  <div class="form">
+    <label>Data${dda ? ' de vencimento' : ''}${sel('csv-data')}</label>
+    <label>Valor${sel('csv-valor')}</label>
+    <label>${dda ? 'Beneficiário' : 'Descrição'}${sel('csv-desc', null, true)}</label>
+    ${dda ? `<label>CNPJ do beneficiário${sel('csv-cnpj', null, true)}</label><label>Linha digitável${sel('csv-linha', null, true)}</label>` : `<label>Forma de pagamento${sel('csv-forma', null, true)}</label>
+    <label>Lançar como<select id="csv-tipo"><option value="receita">Receitas (vendas, recebíveis)</option><option value="despesa">Despesas (taxas, tarifas)</option></select></label>
+    <label>Categoria<select id="csv-cat">${opcoesCategorias('receita', (L.catPorNome(DB, 'Vendas no salão') || {}).id)}${opcoesCategorias('despesa')}</select></label>
+    <label>Conta<select id="csv-conta">${opcoesContas('banco')}</select></label>
+    <label style="flex-direction:row;align-items:center;gap:8px"><input id="csv-quit" type="checkbox"> Já caiu na conta (dar baixa)</label>`}
+  </div>
+  <div class="tabela" style="margin-top:12px;max-height:220px;overflow:auto"><table><thead><tr>${c.cabecalho.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${c.linhas.slice(0, 8).map(l => `<tr>${l.map(x => `<td>${esc(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+  <div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="importarCSV">Importar</button></div></div>`);
+  const pre = (id, rx) => { const i = adiv(rx); if (i >= 0 && $('#' + id)) $('#' + id).value = String(i); };
+  pre('csv-data', /data|venc|dt/); pre('csv-valor', /valor|total|liquido|bruto/); pre('csv-desc', /benefic|cedente|descri|historico|nome/); pre('csv-forma', /forma|bandeira|pagamento|modalidade/); pre('csv-cnpj', /cnpj|cpf|documento/); pre('csv-linha', /linha|codigo|barra/);
+}
+function importarCSV() {
+  const { c, destino } = CSV, ix = id => parseInt(val(id), 10);
+  const iD = ix('csv-data'), iV = ix('csv-valor'), iT = ix('csv-desc');
+  let n = 0;
+  if (destino === 'dda') {
+    const iC = ix('csv-cnpj'), iL = ix('csv-linha');
+    for (const l of c.linhas) {
+      const venc = L.dataBR(l[iD]), valor = Math.abs(L.r2(L.num(l[iV]))); if (!venc || !valor) continue;
+      const linha = iL >= 0 ? l[iL] : '', cnpj = iC >= 0 ? l[iC] : '';
+      if (DB.boletos.some(b => (linha && L.soDigitos(b.linha) === L.soDigitos(linha)) || (b.vencimento === venc && b.valor === valor && L.soDigitos(b.cnpj) === L.soDigitos(cnpj)))) continue;
+      const info = linha ? L.lerLinhaDigitavel(linha) : null;
+      DB.boletos.push({ id: L.uid(), linha, tipo: info ? info.tipo : 'bancario', beneficiario: iT >= 0 ? l[iT] : '', cnpj, valor, vencimento: venc, origem: 'DDA (CSV)', criadoEm: new Date().toISOString() }); n++;
+    }
+  } else {
+    const iF = ix('csv-forma'), tipo = val('csv-tipo'), catId = val('csv-cat'), contaId = val('csv-conta'), quit = chk('csv-quit'), lote = L.uid();
+    for (const l of c.linhas) {
+      const data = L.dataBR(l[iD]), v = Math.abs(L.r2(L.num(l[iV]))); if (!data || !v) continue;
+      const ref = `csv:${data}:${v}:${iT >= 0 ? l[iT] : ''}:${iF >= 0 ? l[iF] : ''}`;
+      if (DB.lancamentos.some(x => x.origem && x.origem.ref === ref)) continue;
+      const r = { id: L.uid(), tipo, descricao: (iT >= 0 && l[iT] ? l[iT] : 'Importado') + (iF >= 0 && l[iF] ? ' · ' + l[iF] : ''), valor: v, competencia: data, vencimento: data, categoriaId: catId, centroId: '', contaId, forma: '', pessoaId: '', baixas: [], origem: { sistema: 'CSV', ref, lote }, criadoEm: new Date().toISOString() };
+      if (quit) r.baixas.push({ id: L.uid(), data, valor: v, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId });
+      DB.lancamentos.push(r); n++;
+    }
+  }
+  DB.importacoes.push({ id: L.uid(), em: new Date().toISOString(), tipo: destino === 'dda' ? 'dda' : 'csv', novos: n, lidos: c.linhas.length });
+  salvar(); fecharModal(); render(); toast(`${n} registro(s) importado(s)`);
+}
+
+/* ================= relatórios ================= */
+function vRelatorios() {
+  const abas = [['dre', 'DRE gerencial'], ['centros', 'DRE por centro de custo'], ['categorias', 'Análise por categoria'], ['inadimplentes', 'Inadimplentes'], ['pessoas', 'Posição por cliente/fornecedor']];
+  const head = topo('Relatórios', `<div class="seg" title="Competência: pela data do fato. Caixa: pela data em que o dinheiro entrou ou saiu.">${[['competencia', 'Competência'], ['caixa', 'Caixa']].map(([k, n]) => `<button data-a="regime" data-val="${k}" aria-pressed="${S.regime === k}">${n}</button>`).join('')}</div>`) +
+    `<div class="chips" style="margin-bottom:14px">${abas.map(([k, n]) => `<button class="chip" data-a="abaRel" data-val="${k}" aria-pressed="${S.abaRel === k}">${n}</button>`).join('')}</div>`;
+  return head + ({ dre: relDRE, centros: relCentros, categorias: relCategorias, inadimplentes: relInadimplentes, pessoas: relPessoas }[S.abaRel] || relDRE)();
+}
+function relDRE() {
+  const meses = []; for (let i = 5; i >= 0; i--) meses.push(L.mesAdd(S.mes, -i));
+  const aps = meses.map(m => L.apurar(DB, { de: m + '-01', ate: L.ultimoDia(m), regime: S.regime }));
+  const atual = aps[5], ant = aps[4], rb = atual.totais.receita || 0;
+  const linhas = [];
+  for (const [k, id, s] of L.LINHAS_DRE) {
+    if (k === 't') { const v = atual.totais[id], va = ant.totais[id]; linhas.push(`<tr class="t"><td>= ${s}</td>${aps.map(a => `<td class="n">${RS(a.totais[id])}</td>`).join('')}<td class="n">${rb ? (v / rb * 100).toFixed(1).replace('.', ',') + '%' : '—'}</td><td class="n">${va ? ((v - va) / Math.abs(va) * 100).toFixed(1).replace('.', ',') + '%' : '—'}</td></tr>`); continue; }
+    const v = atual.porGrupo[id] || 0, va = ant.porGrupo[id] || 0;
+    if (!aps.some(a => a.porGrupo[id])) continue;
+    const aberto = S.abertos.has(id);
+    linhas.push(`<tr class="g"><td data-a="toggleGrupo" data-id="${id}">${aberto ? '▾' : '▸'} (${s}) ${L.GRUPOS[id]}</td>${aps.map(a => `<td class="n">${R(a.porGrupo[id] || 0)}</td>`).join('')}<td class="n">${rb ? (v / rb * 100).toFixed(1).replace('.', ',') + '%' : '—'}</td><td class="n">${va ? ((v - va) / Math.abs(va) * 100).toFixed(1).replace('.', ',') + '%' : '—'}</td></tr>`);
+    if (aberto) {
+      const cats = DB.categorias.filter(c => L.grupoDe(DB, c.id) === id && aps.some(a => a.porCat[c.id]));
+      for (const c of cats) linhas.push(`<tr class="c"><td>${esc(c.nome)}</td>${aps.map(a => `<td class="n">${a.porCat[c.id] ? R(a.porCat[c.id]) : ''}</td>`).join('')}<td class="n">${rb && atual.porCat[c.id] ? (atual.porCat[c.id] / rb * 100).toFixed(1).replace('.', ',') + '%' : ''}</td><td></td></tr>`);
+    }
+  }
+  return `<div class="tabela dre"><table><thead><tr><th>${S.regime === 'caixa' ? 'Visão de caixa' : 'DRE gerencial'}</th>${meses.map(m => `<th class="n">${mesCurto(m)}</th>`).join('')}<th class="n" title="Análise vertical: % da receita bruta do mês">AV ${mesCurto(S.mes)}</th><th class="n" title="Análise horizontal: variação sobre o mês anterior">AH</th></tr></thead><tbody>${linhas.join('')}</tbody></table></div><p class="muted" style="font-size:12px">Clique num grupo para abrir as categorias. AV = percentual da receita bruta. AH = variação sobre o mês anterior.</p>`;
+}
+function relCentros() {
+  const ini = S.mes + '-01', fim = L.ultimoDia(S.mes);
+  const cols = [...DB.centros.map(c => ({ id: c.id, nome: c.nome })), { id: '', nome: 'Sem centro' }];
+  const aps = cols.map(c => L.apurar(DB, { de: ini, ate: fim, regime: S.regime, centroId: c.id }));
+  const tot = L.apurar(DB, { de: ini, ate: fim, regime: S.regime });
+  const linhas = L.LINHAS_DRE.filter(([k, id]) => k === 't' || aps.some(a => a.porGrupo[id]) || tot.porGrupo[id]).map(([k, id, s]) => k === 't'
+    ? `<tr class="t"><td>= ${s}</td>${aps.map(a => `<td class="n">${RS(a.totais[id])}</td>`).join('')}<td class="n">${RS(tot.totais[id])}</td></tr>`
+    : `<tr><td>(${s}) ${L.GRUPOS[id]}</td>${aps.map(a => `<td class="n">${R(a.porGrupo[id] || 0)}</td>`).join('')}<td class="n">${R(tot.porGrupo[id] || 0)}</td></tr>`).join('');
+  return `<div class="tabela dre"><table><thead><tr><th>${nomeMes(S.mes)}</th>${cols.map(c => `<th class="n">${esc(c.nome)}</th>`).join('')}<th class="n">Total</th></tr></thead><tbody>${linhas}</tbody></table></div>`;
+}
+function relCategorias() {
+  const ini = S.mes + '-01', fim = L.ultimoDia(S.mes), hoje = L.hoje(), mapa = {};
+  for (const l of DB.lancamentos) {
+    if (L.mes(S.regime === 'competencia' ? (l.competencia || l.vencimento) : l.vencimento) !== S.mes) continue;
+    const m = mapa[l.categoriaId] = mapa[l.categoriaId] || { aberto: 0, vencido: 0, baixado: 0, tipo: l.tipo };
+    const ab = L.aberto(l); if (l.vencimento < hoje) m.vencido += ab; else m.aberto += ab; m.baixado += L.pago(l);
+  }
+  const ks = Object.keys(mapa).sort((a, b) => (cat(a) || {}).codigo > (cat(b) || {}).codigo ? 1 : -1);
+  if (!ks.length) return '<div class="painel vazio">Sem lançamentos neste mês.</div>';
+  return `<div class="tabela"><table><thead><tr><th>Categoria</th><th class="n">A vencer</th><th class="n">Vencido</th><th class="n">Baixado</th><th class="n">Total</th></tr></thead><tbody>${ks.map(k => { const m = mapa[k]; return `<tr><td>${esc((cat(k) || {}).codigo || '')} ${esc(nomeCat(k))}</td><td class="n">${R(m.aberto)}</td><td class="n ${m.vencido ? 'neg' : ''}">${R(m.vencido)}</td><td class="n">${R(m.baixado)}</td><td class="n ${m.tipo === 'receita' ? 'pos' : 'neg'}">${R(m.aberto + m.vencido + m.baixado)}</td></tr>`; }).join('')}</tbody></table></div>`;
+}
+function relInadimplentes() {
+  const hoje = L.hoje(), g = {};
+  for (const l of DB.lancamentos) if (l.tipo === 'receita' && L.aberto(l) > 0 && l.vencimento < hoje) { const k = l.pessoaId || '—'; (g[k] = g[k] || []).push(l); }
+  const ks = Object.keys(g); if (!ks.length) return '<div class="painel vazio">Nenhum cliente com valor atrasado.</div>';
+  return `<div class="tabela"><table><thead><tr><th>Cliente</th><th class="n">Títulos</th><th class="n">Em atraso</th><th class="n">Mais antigo</th></tr></thead><tbody>${ks.map(k => { const ls = g[k], v = ls.reduce((s, l) => s + L.aberto(l), 0), d = ls.map(l => l.vencimento).sort()[0]; return `<tr><td>${esc(nomePessoa(k) || 'Sem cliente')}</td><td class="n">${ls.length}</td><td class="n neg">${R(v)}</td><td class="n">${dBR(d)} <span class="muted">(${L.diasEntre(d, hoje)} dias)</span></td></tr>`; }).join('')}</tbody></table></div>`;
+}
+function relPessoas() {
+  const hoje = L.hoje(), g = {};
+  for (const l of DB.lancamentos) { if (!l.pessoaId) continue; const m = g[l.pessoaId] = g[l.pessoaId] || { rec: 0, pag: 0, abertoR: 0, abertoP: 0, vencido: 0 }; if (l.tipo === 'receita') { m.rec += L.pago(l); m.abertoR += L.aberto(l); } else { m.pag += L.pago(l); m.abertoP += L.aberto(l); } if (l.vencimento < hoje) m.vencido += L.aberto(l); }
+  const ks = Object.keys(g).sort((a, b) => nomePessoa(a).localeCompare(nomePessoa(b)));
+  if (!ks.length) return '<div class="painel vazio">Nenhum lançamento vinculado a cliente ou fornecedor.</div>';
+  return `<div class="tabela"><table><thead><tr><th>Cliente / fornecedor</th><th class="n">Recebido</th><th class="n">A receber</th><th class="n">Pago</th><th class="n">A pagar</th><th class="n">Vencido</th></tr></thead><tbody>${ks.map(k => { const m = g[k]; return `<tr><td>${esc(nomePessoa(k))}</td><td class="n pos">${R(m.rec)}</td><td class="n">${R(m.abertoR)}</td><td class="n neg">${R(m.pag)}</td><td class="n">${R(m.abertoP)}</td><td class="n ${m.vencido ? 'neg' : ''}">${R(m.vencido)}</td></tr>`; }).join('')}</tbody></table></div>`;
+}
+
+/* ================= integrações ================= */
+let INTEG = {}, SIT = {};
+function vIntegracoes() {
+  const ult = t => { const i = DB.importacoes.filter(x => x.tipo === t).pop(); return i ? `Última: ${new Date(i.em).toLocaleString('pt-BR')} · ${i.novos} novo(s)` : 'Ainda não usada'; };
+  const conect = BANCOS.conectores || [];
+  return topo('Integrações', '', false) + `<div class="integ">
+    <div class="card"><h3>Onde o Fin.go guarda</h3><p>Dados e configuração em <code>${esc(SIT.pasta || '…')}</code>, no servidor do ConectFOOD. Bancos e certificado: <code>config.json</code> dessa pasta.</p><div class="estado muted">${SIT.migradoEm ? 'Dados trazidos do RITO Financeiro em ' + new Date(SIT.migradoEm).toLocaleString('pt-BR') : 'Começou vazio neste servidor'}</div></div>
+    <div class="card"><h3>Bancos por API</h3><p>Extrato direto do banco, sem baixar arquivo. Hoje: ${conect.length ? conect.map(c => `${esc(c.nome)} ${c.implementado ? '<span class="pos estado">pronto</span>' : '<span class="warn estado">a implementar</span>'}`).join(', ') : '<b>nenhum banco configurado</b>'}${BANCOS.pluggy ? ' · Pluggy configurado' : ''}.</p><p class="muted" style="font-size:12px">Cole aqui as credenciais do portal de desenvolvedor do banco (o certificado A1 já está configurado). Depois vincule o conector à conta em Extrato e contas.</p><div class="linha" style="gap:8px;flex-wrap:wrap">${conect.map(c => `<button class="btn" data-a="configBanco" data-id="${esc(c.id)}">Conectar ${esc(c.nome)}</button>`).join('')}<button class="btn" data-a="ir" data-v="conciliacao">Abrir conciliação</button></div></div>
+    <div class="card"><h3>Extrato OFX</h3><p>Funciona com qualquer banco (Itaú, Bradesco, Inter, Sicoob…). Baixe o OFX no internet banking e importe na conciliação.</p><div class="estado muted">${ult('extrato')}</div><button class="btn" data-a="ir" data-v="conciliacao" style="margin-top:8px">Importar OFX</button></div>
+    <div class="card"><h3>Notas fiscais (SEFAZ)</h3><p>Busca as NF-e emitidas contra o CNPJ ${esc(DB.empresa.cnpj)} usando o certificado digital A1. Também lê XMLs da pasta <code>importacoes\\nfe</code>.</p><div class="estado ${SIT.certificado ? 'pos' : 'warn'}">${SIT.certificado ? 'Certificado A1' + (SIT.certificadoTitular ? ' de ' + esc(SIT.certificadoTitular) : '') + (SIT.certificadoValidade ? ', válido até ' + new Date(SIT.certificadoValidade).toLocaleDateString('pt-BR') : '') : 'Falta o certificado A1 neste servidor'} · ${NOTAS.length} nota(s)</div><div class="linha" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn${SIT.certificado ? '' : ' pri'}" data-a="certA1">${SIT.certificado ? 'Trocar certificado A1' : 'Enviar certificado A1'}</button><button class="btn" data-a="sincNfe">Buscar notas agora</button></div></div>
+    <div class="card"><h3>Boletos (DDA)</h3><p>Lista de boletos emitidos contra o CNPJ. Vem sozinha da Clara (conecte em "Bancos por API"; o DDA é buscado ao abrir o fin.go) ou pela importação do CSV do DDA do banco.</p><div class="estado muted">${ult('dda')}</div><button class="btn" data-a="ir" data-v="boletos" style="margin-top:8px">Abrir boletos</button></div>
+    <div class="card"><h3>PDV Soma, maquininha e iFood</h3><p>Importação por CSV com mapeamento de colunas, ou o fechamento do dia por forma de pagamento.</p><div class="estado muted">${ult('csv')}</div><button class="btn" data-a="ir" data-v="vendas" style="margin-top:8px">Abrir vendas do dia</button></div>
+    <div class="card"><h3>RITO Pessoas (folha)</h3><p>Gera salários, pagamentos PJ e FGTS do mês a partir dos funcionários cadastrados no @GENTE.</p><div class="estado muted">${INTEG.pessoas ? (INTEG.pessoas.ok ? INTEG.pessoas.funcionarios.length + ' funcionário(s) encontrados' : esc(INTEG.pessoas.erro)) : ''}</div><button class="btn" data-a="integPessoas" style="margin-top:8px">Gerar folha de ${mesCurto(S.mes)}</button></div>
+    <div class="card"><h3>Obra e aportes (pré-abertura)</h3><p>Traz os aportes dos sócios e os gastos da obra do sistema da obra (backups em rito-backups).</p><div class="estado muted">${INTEG.obra ? (INTEG.obra.ok ? `${INTEG.obra.aportes.length} aportes · ${INTEG.obra.lancamentos.length} gastos · ${esc(INTEG.obra.arquivo)}` : esc(INTEG.obra.erro)) : ''}</div><button class="btn" data-a="integObra" style="margin-top:8px">Importar da obra</button></div>
+    <div class="card"><h3>RITO Rastreia (insumos)</h3><p>Cada recebimento de insumo vira uma conta a pagar no CMV, com fornecedor e nota.</p><div class="estado muted">${INTEG.rastreia ? (INTEG.rastreia.ok ? `${INTEG.rastreia.recebimentos.length} recebimento(s) · ${esc(INTEG.rastreia.arquivo)}` : esc(INTEG.rastreia.erro)) : ''}</div><button class="btn" data-a="integRastreia" style="margin-top:8px">Importar recebimentos</button></div>
+  </div>
+  <div class="painel" style="margin-top:16px"><h2>Histórico de importações</h2>${DB.importacoes.length ? `<div class="tabela"><table><thead><tr><th>Quando</th><th>Tipo</th><th>Origem</th><th class="n">Lidos</th><th class="n">Novos</th></tr></thead><tbody>${DB.importacoes.slice().reverse().slice(0, 50).map(i => `<tr><td>${new Date(i.em).toLocaleString('pt-BR')}</td><td>${esc(i.tipo)}</td><td>${esc(i.origem || '')}</td><td class="n">${i.lidos ?? ''}</td><td class="n">${i.novos ?? ''}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nada importado ainda.</p>'}</div>`;
+}
+function criarSeNaoExiste(ref, base) {
+  if (DB.lancamentos.some(l => l.origem && l.origem.ref === ref)) return false;
+  DB.lancamentos.push(Object.assign({ id: L.uid(), centroId: '', contaId: 'banco', forma: '', baixas: [], criadoEm: new Date().toISOString() }, base));
+  return true;
+}
+async function integPessoas() {
+  try { INTEG.pessoas = await api('/api/fin/integracoes/pessoas'); } catch (e) { return toast(e.message); }
+  if (!INTEG.pessoas.ok) { render(); return toast(INTEG.pessoas.erro); }
+  const itens = L.folhaDoMes(INTEG.pessoas.funcionarios, S.mes);
+  if (!itens.length) { render(); return toast('Nenhum funcionário com salário cadastrado no RITO Pessoas para este mês.'); }
+  let n = 0;
+  for (const it of itens) if (criarSeNaoExiste(it.ref, { tipo: 'despesa', descricao: it.descricao, valor: it.valor, vencimento: it.vencimento, competencia: it.competencia, categoriaId: (L.catPorNome(DB, it.categoria) || {}).id, pessoaId: pessoaPorNome(it.pessoa, 'fornecedor'), centroId: 'adm', origem: { sistema: 'RITO Pessoas', ref: it.ref } })) n++;
+  DB.importacoes.push({ id: L.uid(), em: new Date().toISOString(), tipo: 'folha', origem: 'RITO Pessoas ' + S.mes, lidos: itens.length, novos: n });
+  salvar(); render(); toast(`${n} lançamento(s) de folha criados para ${mesCurto(S.mes)}`);
+}
+async function integObra() {
+  try { INTEG.obra = await api('/api/fin/integracoes/obra'); } catch (e) { return toast(e.message); }
+  render(); if (!INTEG.obra.ok) return toast(INTEG.obra.erro);
+  const o = INTEG.obra, cats = [...new Set(o.lancamentos.map(l => l.categoria))].sort();
+  const sugere = n => { const k = L.normalizar(n); const m = [['consult', 'Projetos e consultorias de implantação'], ['projet', 'Projetos e consultorias de implantação'], ['juridic', 'Honorários Advocatícios'], ['alugu', 'Aluguel'], ['equip', 'Máquinas, Equipamentos e Instalações Industriais'], ['movei', 'Móveis, Utensílios e Instalações Comerciais'], ['mobili', 'Móveis, Utensílios e Instalações Comerciais'], ['ar condic', 'Benfeitorias em Bens de Terceiros']].find(([r]) => k.includes(r)); return (L.catPorNome(DB, m ? m[1] : 'Benfeitorias em Bens de Terceiros') || {}).id; };
+  abrirModal(`<h2>Importar do sistema da obra</h2><p class="muted">${esc(o.arquivo)} · ${o.aportes.length} aportes de sócios (entram como Integralização de Capital Social, já recebidos) e ${o.lancamentos.length} gastos (entram como pagos). Escolha a categoria de cada grupo de gastos. Itens já importados não se repetem.</p>
+  <div class="form">${cats.map((c, i) => `<label>${esc(c)} <span class="muted">(${o.lancamentos.filter(l => l.categoria === c).length})</span><select id="ob-${i}"><option value="">Não importar</option>${opcoesCategorias('despesa', sugere(c))}</select></label>`).join('')}
+  <label>Conta de origem<select id="ob-conta">${opcoesContas('banco')}</select></label>
+  <label>Centro de custo<select id="ob-centro">${opcoesCentros('adm')}</select></label></div>
+  <div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="confirmarObra">Importar</button></div></div>`);
+}
+function confirmarObra() {
+  const o = INTEG.obra, cats = [...new Set(o.lancamentos.map(l => l.categoria))].sort(), contaId = val('ob-conta'), centroId = val('ob-centro');
+  const mapa = Object.fromEntries(cats.map((c, i) => [c, val('ob-' + i)]));
+  const catAporte = (L.catPorNome(DB, 'Integralização de Capital Social') || {}).id; let n = 0;
+  for (const a of o.aportes) if (a.valor > 0 && a.data && criarSeNaoExiste('obra:aporte:' + a.id, { tipo: 'receita', descricao: `${a.descricao || 'Aporte'} — ${a.socio}`, valor: L.r2(a.valor), vencimento: a.data, competencia: a.data, categoriaId: catAporte, pessoaId: pessoaPorNome(a.socio, 'socio'), contaId, centroId, origem: { sistema: 'Obra', ref: 'obra:aporte:' + a.id }, baixas: [{ id: L.uid(), data: a.data, valor: L.r2(a.valor), juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId }] })) n++;
+  for (const l of o.lancamentos) { const cid = mapa[l.categoria]; if (!cid || !(l.valor > 0) || !l.data) continue; if (criarSeNaoExiste('obra:lanc:' + l.id, { tipo: 'despesa', descricao: l.descricao || l.categoria, valor: L.r2(l.valor), vencimento: l.data, competencia: l.data, categoriaId: cid, contaId, centroId, origem: { sistema: 'Obra', ref: 'obra:lanc:' + l.id }, baixas: [{ id: L.uid(), data: l.data, valor: L.r2(l.valor), juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId }] })) n++; }
+  DB.importacoes.push({ id: L.uid(), em: new Date().toISOString(), tipo: 'obra', origem: o.arquivo, lidos: o.aportes.length + o.lancamentos.length, novos: n });
+  salvar(); fecharModal(); render(); toast(`${n} lançamento(s) importados da obra`);
+}
+async function integRastreia() {
+  try { INTEG.rastreia = await api('/api/fin/integracoes/rastreia'); } catch (e) { return toast(e.message); }
+  if (!INTEG.rastreia.ok) { render(); return toast(INTEG.rastreia.erro); }
+  const catIns = (L.catPorNome(DB, 'Insumos de cozinha') || {}).id; let n = 0;
+  for (const r of INTEG.rastreia.recebimentos) if (r.valor > 0 && criarSeNaoExiste('rastreia:' + r.id, { tipo: 'despesa', descricao: `${r.produto} (${r.quantidade} ${r.unidade})${r.nf ? ' · NF ' + r.nf : ''}`, valor: L.r2(r.valor), vencimento: L.addDias(r.data, 28), competencia: r.data, categoriaId: catIns, centroId: 'cozinha', pessoaId: pessoaPorNome(r.fornecedor, 'fornecedor'), origem: { sistema: 'RITO Rastreia', ref: 'rastreia:' + r.id }, obs: 'Vencimento estimado em 28 dias. Ajuste pelo boleto.' })) n++;
+  DB.importacoes.push({ id: L.uid(), em: new Date().toISOString(), tipo: 'rastreia', origem: INTEG.rastreia.arquivo, lidos: INTEG.rastreia.recebimentos.length, novos: n });
+  salvar(); render(); toast(`${n} conta(s) a pagar de insumos criadas`);
+}
+/* ================= notas fiscais de entrada ================= */
+const TPAG = { '01': 'Dinheiro', '02': 'Cheque', '03': 'Cartão de crédito', '04': 'Cartão de débito', '05': 'Crédito loja', '10': 'Vale alimentação', '11': 'Vale refeição', '15': 'Boleto', '16': 'Depósito', '17': 'Pix', '18': 'Transferência', '90': 'Sem pagamento', '99': 'Outros' };
+const MODFRETE = { '0': 'Por conta do emitente', '1': 'Por conta do destinatário (RITO)', '2': 'Por conta de terceiros', '9': 'Sem frete' };
+function filtrarNotas() {
+  const f = S.nf, q = L.normalizar(f.busca);
+  const ini = f.periodo === 'mes' ? S.mes + '-01' : f.periodo === '90' ? L.addDias(L.hoje(), -90) : '0000';
+  const fim = f.periodo === 'mes' ? L.ultimoDia(S.mes) : '9999';
+  return NOTAS.filter(n => (n.emissao || '') >= ini && (n.emissao || '') <= fim)
+    .filter(n => f.situacao === 'todas' || (f.situacao === 'resumo' ? !n.completa : f.situacao === 'cancelada' ? n.situacao === 'cancelada' : n.completa && n.situacao !== 'cancelada'))
+    .filter(n => !q || L.normalizar([n.emitenteNome, n.emitenteFantasia, n.numero, n.emitenteCnpj, n.chave].join(' ')).includes(q))
+    .sort((a, b) => (b.emissao || '').localeCompare(a.emissao || '') || String(b.numero).localeCompare(String(a.numero)));
+}
+function vNotas() {
+  const lista = filtrarNotas(), f = S.nf;
+  const semItens = NOTAS.filter(n => n.completa && !n.temXml).length, resumos = NOTAS.filter(n => !n.completa && n.situacao !== 'cancelada');
+  const sel = lista.filter(n => S.selNf.has(n.chave));
+  const total = L.r2(lista.filter(n => n.situacao !== 'cancelada').reduce((s, n) => s + (n.valor || 0), 0));
+  const bloq = NFEINFO.bloqueadoAte && new Date(NFEINFO.bloqueadoAte) > new Date() ? new Date(NFEINFO.bloqueadoAte).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '';
+  return topo('Notas fiscais de entrada', `<button class="btn" data-a="sincNfe" ${bloq ? `title="A SEFAZ pede 1 hora entre consultas sem notas novas. Libera às ${bloq}."` : ''}>Buscar notas na SEFAZ${bloq ? ` (libera ${bloq})` : ''}</button>`, f.periodo === 'mes') +
+    (semItens ? `<div class="aviso"><b>${semItens} nota(s) ainda sem os itens.</b> ${NFEINFO.buscando ? 'O sistema está baixando de novo da SEFAZ agora; esta página se atualiza sozinha.' : `O sistema baixa de novo da SEFAZ sozinho${bloq ? ` a partir das ${bloq}` : ' em instantes'}. Se quiser forçar: <button class="btn mini pri" data-a="rebaixarNfe">Baixar de novo com itens</button>`}</div>` : '') +
+    (resumos.length ? `<div class="aviso"><b>${resumos.length} nota(s) chegaram só em resumo</b> (sem itens). Para a SEFAZ liberar o XML completo, o RITO precisa registrar a <b>Ciência da Operação</b>: um aviso oficial de que tomou conhecimento da nota. Não é aceite nem recusa, e não impede contestar depois. Depois disso, a nota completa chega na próxima busca. <button class="btn mini pri" data-a="cienciaNfe" data-todas="1">Registrar ciência das ${resumos.length}</button></div>` : '') +
+    `<div class="cards"><div class="card"><h3>Notas no período</h3><div class="v">${lista.length}</div><div class="s">${NOTAS.length} no total</div></div><div class="card"><h3>Valor no período</h3><div class="v">${R(total)}</div><div class="s">sem as canceladas</div></div><div class="card"><h3>Com itens</h3><div class="v">${lista.filter(n => n.temXml).length}</div><div class="s">${lista.filter(n => !n.completa).length} em resumo</div></div><div class="card"><h3>Última consulta</h3><div class="v" style="font-size:16px">${NFEINFO.ultimaConsulta ? new Date(NFEINFO.ultimaConsulta).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : '—'}</div><div class="s">${NFEINFO.buscando ? 'Buscando agora…' : NFEINFO.automatica && NFEINFO.automatica.erro ? '<span class="neg">' + esc(NFEINFO.automatica.erro).slice(0, 90) + '</span>' : NFEINFO.sefazConfigurada ? 'Busca automática a cada hora' : 'Falta o certificado'}</div></div></div>
+    <div class="filtros">
+      <div class="chips">${[['mes', 'Mês'], ['90', 'Últimos 90 dias'], ['tudo', 'Tudo']].map(([k, t]) => `<button class="chip" data-a="nfFiltro" data-k="periodo" data-val="${k}" aria-pressed="${f.periodo === k}">${t}</button>`).join('')}</div>
+      <div class="chips">${[['todas', 'Todas'], ['completa', 'Com itens'], ['resumo', 'Só resumo'], ['cancelada', 'Canceladas']].map(([k, t]) => `<button class="chip" data-a="nfFiltro" data-k="situacao" data-val="${k}" aria-pressed="${f.situacao === k}">${t}</button>`).join('')}</div>
+      <input id="nfBusca" type="search" placeholder="Fornecedor, número, CNPJ ou chave" value="${esc(f.busca)}" data-i="nfBusca" style="flex:1 1 220px">
+    </div>
+    ${sel.length ? `<div class="aviso linha" style="justify-content:space-between"><span><b>${sel.length}</b> nota(s) marcada(s) · ${R(sel.reduce((s, n) => s + (n.valor || 0), 0))}</span><span class="linha"><button class="btn" data-a="nfZip">Baixar XML (.zip)</button><button class="btn" data-a="nfImprimir">Imprimir / salvar PDF</button>${sel.some(n => !n.completa) ? `<button class="btn" data-a="cienciaNfe">Registrar ciência das marcadas em resumo</button>` : ''}<button class="btn link" data-a="nfLimpar">Desmarcar</button></span></div>` : ''}
+    ${lista.length ? `<div class="tabela"><table><thead><tr><th style="width:28px"><input type="checkbox" data-a="nfSelTodas" aria-label="Marcar todas da lista" ${lista.length && lista.every(n => S.selNf.has(n.chave)) ? 'checked' : ''}></th><th>Emissão</th><th>Fornecedor</th><th>Número</th><th class="n">Itens</th><th class="n">Valor</th><th>Situação</th><th></th></tr></thead><tbody>${lista.map(n => `<tr><td><input type="checkbox" data-a="nfSel" data-ch="${n.chave}" ${S.selNf.has(n.chave) ? 'checked' : ''} aria-label="Marcar nota ${esc(n.numero || '')}"></td><td>${dBR(n.emissao)}</td><td>${esc(n.emitenteFantasia || n.emitenteNome || '—')}<div class="muted" style="font-size:12px">${esc(n.emitenteCnpj || '')}</div></td><td>${esc(n.numero || n.chave.slice(25, 34).replace(/^0+/, ''))}${n.serie ? `<span class="muted"> · série ${esc(n.serie)}</span>` : ''}</td><td class="n">${n.temXml ? n.quantidadeItens || '—' : '<span class="muted">—</span>'}</td><td class="n">${R(n.valor)}</td><td>${n.situacao === 'cancelada' ? '<span class="pill p-sem-nf">Cancelada</span>' : n.completa ? (n.temXml ? '<span class="pill p-nf-ok">Completa</span>' : '<span class="pill p-verificar">Sem itens</span>') : `<span class="pill p-aberto">Resumo</span>${n.ciencia ? `<div class="muted" style="font-size:12px">ciência ${esc(n.ciencia)}</div>` : ''}`}</td><td><button class="btn mini" data-a="verNota" data-ch="${n.chave}">Ver nota</button></td></tr>`).join('')}</tbody></table></div>` : `<div class="painel vazio">${NOTAS.length ? 'Nenhuma nota com esses filtros.' : 'Nenhuma nota ainda. Clique em Buscar notas na SEFAZ ou solte XMLs na pasta @FINANCEIRO\\importacoes\\nfe.'}</div>`}`;
+}
+function htmlEspelho(n) {
+  const it = n.itens || [], t = n.totais || {};
+  const cel = (rot, val) => val || val === 0 ? `<div><span>${rot}</span>${val}</div>` : '';
+  return `<div class="espelho">
+    <div class="cab"><div><h3>${esc(n.emitenteNome || '')}</h3><div>${esc(n.emitenteFantasia || '')}</div><div class="muted">${esc(n.emitenteEndereco || '')}${n.emitenteTelefone ? ' · tel. ' + esc(n.emitenteTelefone) : ''}</div><div class="muted">CNPJ ${esc(n.emitenteCnpj || '')}${n.emitenteIE ? ' · IE ' + esc(n.emitenteIE) : ''}</div></div>
+    <div style="text-align:right"><div style="font-size:12px" class="muted">NF-e ${n.completa ? '' : '(resumo)'}</div><div style="font-size:20px;font-weight:700">Nº ${esc(n.numero || '—')}</div><div>Série ${esc(n.serie || '—')}</div>${n.situacao === 'cancelada' ? '<span class="pill p-sem-nf">CANCELADA</span>' : ''}</div></div>
+    <div class="grade">${cel('Natureza da operação', esc(n.naturezaOperacao || ''))}${cel('Emissão', dBR(n.emissao))}${cel('Saída/entrada', n.saida ? dBR(n.saida) : '')}${cel('Destinatário', esc(n.destinatarioNome || 'RITO'))}${cel('Protocolo', esc(n.protocolo || ''))}${cel('Frete', MODFRETE[n.freteModalidade] || '')}${cel('Transportadora', esc(n.transportadora || ''))}<div style="grid-column:1/-1"><span>Chave de acesso</span><div class="chave">${(n.chave || '').replace(/(\d{4})/g, '$1 ').trim()}</div></div></div>
+    ${it.length ? `<div class="tabela" style="margin-bottom:10px"><table><thead><tr><th>#</th><th>Código</th><th>Produto</th><th>NCM</th><th>CFOP</th><th>Un.</th><th class="n">Qtd.</th><th class="n">Vlr. unit.</th><th class="n">Desc.</th><th class="n">Total</th><th class="n">ICMS</th></tr></thead><tbody>${it.map(i => `<tr><td>${i.n}</td><td>${esc(i.codigo)}</td><td>${esc(i.descricao)}${i.lote ? `<div class="muted" style="font-size:11px">Lote ${esc(i.lote)}${i.validade ? ' · val. ' + dBR(i.validade) : ''}</div>` : ''}${i.infAdicional ? `<div class="muted" style="font-size:11px">${esc(i.infAdicional)}</div>` : ''}</td><td>${esc(i.ncm)}</td><td>${esc(i.cfop)}</td><td>${esc(i.unidade)}</td><td class="n">${String(i.quantidade).replace('.', ',')}</td><td class="n">${R(i.valorUnitario)}</td><td class="n">${i.desconto ? R(i.desconto) : ''}</td><td class="n">${R(i.valorTotal)}</td><td class="n">${i.vICMS ? R(i.vICMS) : ''}</td></tr>`).join('')}</tbody></table></div>` : `<div class="aviso">${n.completa ? 'Esta nota foi baixada antes da atualização: use "Baixar de novo com itens".' : 'A SEFAZ entregou só o resumo. Registre a ciência da operação para receber os itens.'}</div>`}
+    ${n.completa ? `<div class="grade">${cel('Produtos', R(t.produtos))}${t.frete ? cel('Frete', R(t.frete)) : ''}${t.desconto ? cel('Desconto', '− ' + R(t.desconto)) : ''}${t.outros ? cel('Outras despesas', R(t.outros)) : ''}${t.ipi ? cel('IPI', R(t.ipi)) : ''}${t.icmsST ? cel('ICMS ST', R(t.icmsST)) : ''}${cel('<b>Total da nota</b>', '<b>' + R(n.valor) + '</b>')}${t.icms ? cel('ICMS destacado', R(t.icms)) : ''}${t.tributosAprox ? cel('Tributos aproximados', R(t.tributosAprox)) : ''}</div>` : `<div class="grade">${cel('Total da nota', R(n.valor))}</div>`}
+    ${(n.duplicatas || []).length ? `<div class="grade"><div style="grid-column:1/-1"><span>Parcelas (duplicatas)</span>${n.duplicatas.map(d => `${esc(d.numero)} · venc. ${dBR(d.vencimento)} · ${R(d.valor)}`).join(' &nbsp;|&nbsp; ')}</div></div>` : ''}
+    ${(n.pagamentos || []).length ? `<div class="grade"><div style="grid-column:1/-1"><span>Pagamento</span>${n.pagamentos.map(pg => `${TPAG[pg.forma] || pg.forma} ${R(pg.valor)}`).join(' · ')}</div></div>` : ''}
+    ${n.infComplementar ? `<div class="grade"><div style="grid-column:1/-1"><span>Informações complementares</span>${esc(n.infComplementar)}</div></div>` : ''}
+    ${(n.eventos || []).length ? `<div class="muted" style="font-size:12px">Eventos: ${n.eventos.map(e => esc((e.descricao || e.tpEvento) + ' em ' + dBR(e.data))).join(' · ')}</div>` : ''}
+  </div>`;
+}
+async function verNota(ch) {
+  let n; try { n = await api('/api/fin/nfe/' + ch); } catch (e) { n = NOTAS.find(x => x.chave === ch); if (!n) return toast(e.message); }
+  abrirModal(`<div style="max-height:75vh;overflow:auto">${htmlEspelho(n)}</div><div class="acoes"><span class="muted" style="font-size:12px">Espelho para conferência; o documento fiscal é o XML.</span><div class="linha"><button class="btn" data-a="nfXml" data-ch="${ch}">Baixar XML</button><button class="btn" data-a="nfImprimirUma" data-ch="${ch}">Imprimir / PDF</button>${!n.completa ? `<button class="btn" data-a="cienciaNfe" data-ch="${ch}">Registrar ciência</button>` : ''}<button class="btn pri" data-a="fechar">Fechar</button></div></div>`);
+  $('#modal .modal').style.maxWidth = '1000px';
+}
+async function imprimirNotas(chaves) {
+  toast('Preparando ' + chaves.length + ' nota(s)…');
+  const partes = [];
+  for (const ch of chaves) { try { partes.push(htmlEspelho(await api('/api/fin/nfe/' + ch))); } catch (e) { const n = NOTAS.find(x => x.chave === ch); if (n) partes.push(htmlEspelho(n)); } }
+  $('#impressao').innerHTML = partes.join('');
+  setTimeout(() => { window.print(); }, 150);
+}
+async function baixarZip(chaves) {
+  try {
+    const h = cabecalhoSessao({ 'Content-Type': 'application/json' });
+    const r = await fetch('/api/fin/nfe/zip', { method: 'POST', headers: h, body: JSON.stringify({ chaves }) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); return toast(j.erro || 'Não foi possível gerar o arquivo.'); }
+    const falt = Number(r.headers.get('X-Faltando') || 0);
+    const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = `notas-rito-${L.hoje()}.zip`; document.body.appendChild(a); a.click(); a.remove();
+    toast(falt ? `Baixado. ${falt} nota(s) ainda sem XML ficaram de fora.` : 'Arquivo .zip baixado');
+  } catch (e) { toast(e.message); }
+}
+setInterval(() => { if (DB && (S.view === 'notas' || S.view === 'boletos') && !$('#modal').innerHTML) carregarNotas(false); }, 120000);
+async function carregarNotas(sinc) {
+  try {
+    if (sinc) { const r = await api('/api/fin/nfe/sincronizar', { method: 'POST', body: '{}' }); toast(`SEFAZ: ${r.novas} nota(s) nova(s). ${r.mensagem || ''}`); }
+    const j = await api('/api/fin/nfe'); NOTAS = j.notas || []; NFEINFO = j;
+  } catch (e) { toast(e.message); }
+  render();
+}
+
+/* ================= cadastros ================= */
+function vCadastros() {
+  const abas = [['pessoas', 'Clientes e fornecedores'], ['contas', 'Contas financeiras'], ['categorias', 'Categorias financeiras'], ['centros', 'Centros de custo'], ['formas', 'Formas de recebimento'], ['empresa', 'Empresa e metas']];
+  const head = topo('Cadastros', '', false) + `<div class="chips" style="margin-bottom:14px">${abas.map(([k, n]) => `<button class="chip" data-a="abaCad" data-val="${k}" aria-pressed="${S.abaCad === k}">${n}</button>`).join('')}</div>`;
+  if (S.abaCad === 'pessoas') return head + `<div class="linha" style="margin-bottom:10px"><button class="btn pri" data-a="novaPessoa">+ Cliente ou fornecedor</button></div>${DB.pessoas.length ? `<div class="tabela"><table><thead><tr><th>Nome</th><th>Tipo</th><th>CPF/CNPJ</th><th>Contato</th><th>NF-e</th></tr></thead><tbody>${DB.pessoas.slice().sort((a, b) => a.nome.localeCompare(b.nome)).map(p => `<tr><td><button class="btn link" data-a="editarPessoa" data-id="${p.id}">${esc(p.nome)}</button></td><td>${esc((p.papeis || []).join(', '))}</td><td>${esc(p.doc)}</td><td>${esc([p.telefone, p.email].filter(Boolean).join(' · '))}</td><td>${p.semNf ? '<span class="pill p-dispensado">sem NF-e</span>' : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="painel vazio">Nenhum cadastro. Eles também são criados ao digitar o nome num lançamento.</div>'}`;
+  if (S.abaCad === 'contas') return head + `<div class="linha" style="margin-bottom:10px"><button class="btn pri" data-a="novaConta">+ Conta</button></div><div class="tabela"><table><thead><tr><th>Conta</th><th>Tipo</th><th>Banco</th><th>Conector</th><th class="n">Saldo hoje</th></tr></thead><tbody>${DB.contas.map(c => `<tr><td><button class="btn link" data-a="editarConta" data-id="${c.id}">${esc(c.nome)}</button>${c.ativa === false ? ' <span class="muted">(inativa)</span>' : ''}</td><td>${esc(c.tipo)}</td><td>${esc(c.banco)}</td><td>${esc(c.conector || 'OFX')}</td><td class="n">${RS(L.saldoConta(DB, c.id, L.hoje()))}</td></tr>`).join('')}</tbody></table></div>`;
+  if (S.abaCad === 'categorias') return head + `<p class="muted">Mesmo plano do Conta Azul, com as categorias de café acrescentadas. O grupo define a linha da DRE.</p>${['receita', 'despesa'].map(t => `<div class="tabela" style="margin-bottom:14px"><table><thead><tr><th>${t === 'receita' ? 'Receitas' : 'Despesas'}</th><th>Linha da DRE</th><th></th></tr></thead><tbody>${DB.categorias.filter(c => !c.pai && c.tipo === t).map(p => `<tr><td><b>${esc(p.codigo)} ${esc(p.nome)}</b></td><td>${esc(L.GRUPOS[p.grupo] || '')}</td><td><button class="btn mini" data-a="novaSubcat" data-id="${p.id}">+ Subcategoria</button></td></tr>` + DB.categorias.filter(c => c.pai === p.id).map(c => `<tr><td style="padding-left:28px">${esc(c.nome)}${c.ativa === false ? ' <span class="muted">(inativa)</span>' : ''}</td><td class="muted">${c.grupo !== p.grupo ? esc(L.GRUPOS[c.grupo]) : ''}</td><td><button class="btn mini" data-a="editarCat" data-id="${c.id}">Editar</button></td></tr>`).join('')).join('')}</tbody></table></div>`).join('')}`;
+  if (S.abaCad === 'centros') return head + `<div class="linha" style="margin-bottom:10px"><input id="novoCentro" type="text" placeholder="Nome do centro de custo"><button class="btn pri" data-a="addCentro">Adicionar</button></div><div class="tabela"><table><tbody>${DB.centros.map(c => `<tr><td>${esc(c.nome)}</td><td><button class="btn mini" data-a="renCentro" data-id="${c.id}">Renomear</button></td></tr>`).join('')}</tbody></table></div>`;
+  if (S.abaCad === 'formas') return head + `<p class="muted">Taxa e prazo de cada forma de recebimento, conforme o contrato da maquininha e do iFood. A taxa daqui é a <b>prevista</b>; quando o depósito chega, a conciliação compara com a cobrada e mostra a diferença.</p><div class="tabela"><table><thead><tr><th>Forma</th><th class="n">Taxa (%)</th><th>Quando recebe</th><th class="n">Dias</th><th>Cai na conta</th></tr></thead><tbody>${DB.config.formas.map((f, i) => `<tr><td><input id="fo-n-${i}" type="text" value="${esc(f.nome)}" data-i="forma" data-k="nome" data-ix="${i}"></td><td class="n"><input id="fo-t-${i}" type="number" step="0.01" value="${f.taxa}" style="width:90px" data-i="forma" data-k="taxa" data-ix="${i}"></td><td><select id="fo-r-${i}" data-i="forma" data-k="regra" data-ix="${i}"><option value="" ${!f.regra ? 'selected' : ''}>Dias corridos após a venda</option><option value="semanal-quarta" ${f.regra === 'semanal-quarta' ? 'selected' : ''}>Semanal: vendas de seg a dom, paga na quarta</option></select></td><td class="n"><input id="fo-p-${i}" type="number" value="${f.prazo}" style="width:80px" data-i="forma" data-k="prazo" data-ix="${i}" ${f.regra ? 'disabled' : ''}></td><td><select id="fo-c-${i}" data-i="forma" data-k="conta" data-ix="${i}">${opcoesContas(f.conta)}</select></td></tr>`).join('')}</tbody></table></div><button class="btn" data-a="novaForma" style="margin-top:10px">+ Forma de recebimento</button>`;
+  const e = DB.empresa, m = DB.config.metas;
+  return head + `<div class="painel"><div class="form">
+    <label>Nome fantasia<input id="e-fant" type="text" value="${esc(e.fantasia)}" data-i="empresa" data-k="fantasia"></label>
+    <label>Razão social<input id="e-razao" type="text" value="${esc(e.razao)}" data-i="empresa" data-k="razao"></label>
+    <label>CNPJ<input id="e-cnpj" type="text" value="${esc(e.cnpj)}" data-i="empresa" data-k="cnpj"></label>
+    <label>Meta de CMV (% da receita)<input id="e-mcmv" type="number" value="${m.cmv}" data-i="meta" data-k="cmv"></label>
+    <label>Meta de pessoal (% da receita)<input id="e-mpes" type="number" value="${m.pessoal}" data-i="meta" data-k="pessoal"></label>
+  </div></div>
+  <div class="painel"><h2>Cópia de segurança</h2><p class="muted">O servidor guarda uma cópia por dia na pasta backups. Você também pode baixar ou restaurar manualmente.</p><div class="linha"><button class="btn" data-a="exportar">Baixar cópia (.json)</button><label class="btn" style="flex-direction:row;color:var(--fg);font-size:14px">Restaurar cópia<input type="file" accept=".json" data-i="restaurar" hidden></label></div></div>`;
+}
+function modalPessoa(id) {
+  const p = id ? pessoa(id) : { nome: '', papeis: ['fornecedor'], doc: '', telefone: '', email: '', obs: '', semNf: false };
+  abrirModal(`<h2>${id ? 'Editar cadastro' : 'Novo cliente ou fornecedor'}</h2><div class="form">
+  <label class="full">Nome<input id="p-nome" type="text" value="${esc(p.nome)}"></label>
+  <label>CPF/CNPJ<input id="p-doc" type="text" value="${esc(p.doc)}"></label>
+  <label>Telefone<input id="p-tel" type="text" value="${esc(p.telefone)}"></label>
+  <label>E-mail<input id="p-email" type="text" value="${esc(p.email)}"></label>
+  <label style="flex-direction:row;align-items:center;gap:8px"><input id="p-cli" type="checkbox" ${(p.papeis || []).includes('cliente') ? 'checked' : ''}> Cliente</label>
+  <label style="flex-direction:row;align-items:center;gap:8px"><input id="p-for" type="checkbox" ${(p.papeis || []).includes('fornecedor') ? 'checked' : ''}> Fornecedor</label>
+  <label class="full" style="flex-direction:row;align-items:center;gap:8px"><input id="p-semnf" type="checkbox" ${p.semNf ? 'checked' : ''}> Não emite NF-e (aluguel, condomínio, serviço com nota municipal). Os boletos dele não geram alerta.</label>
+  <label>Categoria padrão de despesa<select id="p-catd"><option value="">Aprende no primeiro lançamento</option>${opcoesCategorias('despesa', (p.categorias || {}).despesa)}</select></label>
+  <label>Categoria padrão de receita<select id="p-catr"><option value="">Aprende no primeiro lançamento</option>${opcoesCategorias('receita', (p.categorias || {}).receita)}</select></label>
+  <label class="full">Motivo<input id="p-semnfm" type="text" value="${esc(p.semNfMotivo || '')}" placeholder="Ex.: aluguel do imóvel"></label>
+  <label class="full">Observações<textarea id="p-obs">${esc(p.obs)}</textarea></label></div>
+  <div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarPessoa" data-id="${id || ''}">Salvar</button></div></div>`);
+}
+
+/* ================= modal ================= */
+function abrirModal(html) { $('#modal').innerHTML = `<div class="modal-fundo" data-a="fundo"><div class="modal" role="dialog" aria-modal="true">${html}</div></div>`; }
+function fecharModal() { $('#modal').innerHTML = ''; EDIT = null; }
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#modal').innerHTML) fecharModal(); });
+
+/* ================= ações ================= */
+const A = {
+  salvarClara: async () => {
+    let cert, key, credenciais;
+    try { [cert, key, credenciais] = await Promise.all([lerTexto('cl-cert'), lerTexto('cl-key'), lerTexto('cl-cred')]); } catch (e) { return toast(e.message); }
+    try { await api('/api/fin/bancos/clara/arquivos', { method: 'PUT', body: JSON.stringify({ cert, key, credenciais }) }); }
+    catch (e) { return toast(e.status === 403 ? 'Só o administrador conecta banco.' : e.message); }
+    fecharModal(); toast('Arquivos guardados. Testando a Clara…');
+    try { BANCOS = await api('/api/fin/bancos'); const r = await api('/api/fin/bancos/testar', { method: 'POST', body: JSON.stringify({ conector: 'clara' }) }); toast(r.mensagem); await buscarDdaClara(true); }
+    catch (e) { toast('Guardado, mas o teste falhou: ' + e.message); }
+  },
+  ddaClara: () => buscarDdaClara(false),
+  conferirBoletos: async () => {
+    const fila = DB.boletos.filter(b => b.linha && b.tipo !== 'arrecadacao' && !b.pagoBanco && (!b.banco || b.banco.erro));
+    if (!fila.length) return toast('Nenhum boleto com linha digitável esperando conferência.');
+    toast(`Conferindo ${fila.length} boleto(s) no Bradesco…`); let n = 0;
+    try { for (const b of fila) if (await conferirNoBanco(b)) n++; } catch (e) { return toast(e.message); }
+    salvar(); render(); const div = DB.boletos.filter(b => L.verificarBoleto(DB, b, NOTAS).situacao === 'divergente').length;
+    toast(`${n} boleto(s) conferido(s).` + (div ? ` ${div} com divergência entre o boleto e o banco: não pague.` : ''));
+  },
+  pagosBanco: async () => {
+    const ate = L.hoje(), de = L.addDias(ate, -60); toast('Buscando pagamentos de boleto no Bradesco…');
+    let lista; try { lista = (await api('/api/fin/boletos/pagamentos', { method: 'POST', body: JSON.stringify({ de, ate }) })).pagamentos; } catch (e) { return toast(e.message); }
+    /* Só MARCA o boleto como pago no banco. A baixa do lançamento continua vindo
+       do extrato (conciliação): baixar aqui também contaria o mesmo pagamento duas vezes. */
+    let n = 0;
+    for (const p of lista) {
+      const cands = DB.boletos.filter(b => !b.pagoBanco && Math.abs((Number(b.valor) || 0) - p.valor) <= 0.01 && (!p.vencimento || !b.vencimento || b.vencimento === p.vencimento));
+      if (cands.length === 1) { cands[0].pagoBanco = { data: p.data, protocolo: p.protocolo }; n++; }
+    }
+    salvar(); render(); toast(`${lista.length} pagamento(s) de boleto nos últimos 60 dias; ${n} boleto(s) marcado(s) como pago(s).`);
+  },
+  configBanco: d => modalBanco(d.id),
+  certA1: () => modalCertA1(),
+  salvarCertA1: async () => {
+    let pfx, chavePem = '';
+    try { pfx = await lerBase64('ca-pfx'); } catch (e) { return toast(e.message); }
+    const k = document.getElementById('ca-key'); if (k && k.files[0]) { try { chavePem = await new Promise((ok, falha) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = falha; r.readAsText(k.files[0]); }); } catch (e) { } }
+    let r;
+    try { r = await api('/api/fin/certificado', { method: 'PUT', body: JSON.stringify({ pfx, senha: val('ca-senha'), chavePem }) }); }
+    catch (e) { return toast(e.status === 403 ? 'Só o administrador envia o certificado.' : e.message); }
+    fecharModal();
+    try { SIT = await api('/api/fin/situacao'); } catch (e) { }
+    render();
+    toast(`Certificado A1${r.titular ? ' de ' + r.titular : ''} guardado${r.validade ? ', válido até ' + new Date(r.validade).toLocaleDateString('pt-BR') : ''}.${r.aviso ? ' ' + r.aviso : ''} Buscando notas…`);
+    carregarNotas(true);
+  },
+  salvarBanco: async d => {
+    const corpo = { agencia: val('bk-ag'), conta: val('bk-cc'), clientId: val('bk-id'), clientSecret: val('bk-sec'), ambiente: val('bk-amb') };
+    try { await api('/api/fin/bancos/config/' + encodeURIComponent(d.id), { method: 'PUT', body: JSON.stringify(corpo) }); }
+    catch (e) { return toast(e.status === 403 ? 'Só o administrador conecta banco.' : e.message); }
+    fecharModal(); toast('Salvo. Testando a conexão…');
+    try { const r = await api('/api/fin/bancos/testar', { method: 'POST', body: JSON.stringify({ conector: d.id }) }); toast(r.mensagem); }
+    catch (e) { toast('Salvo, mas o teste falhou: ' + e.message); }
+  },
+  ir: d => ir(d.v),
+  mes: d => { S.mes = L.mesAdd(S.mes, Number(d.d)); S.sel.clear(); render(); },
+  novo: d => modalLancamento(d.t),
+  editar: d => modalLancamento(null, d.id),
+  fechar: () => fecharModal(),
+  fundo: (d, ev) => { if (ev.target.classList.contains('modal-fundo')) fecharModal(); },
+  salvarLanc: () => salvarLanc(false),
+  salvarEBaixar: () => salvarLanc(true),
+  baixar: d => modalBaixa([d.id]),
+  baixarLote: () => { const ids = [...S.sel].filter(i => { const l = DB.lancamentos.find(x => x.id === i); return l && L.aberto(l) > 0; }); if (ids.length) modalBaixa(ids); },
+  confirmarBaixa: d => confirmarBaixa(d.ids),
+  estornar: d => { const l = DB.lancamentos.find(x => x.id === d.id); l.baixas = l.baixas.filter(b => b.id !== d.b); DB.extratos.forEach(x => { if (x.baixaId === d.b) { x.status = 'pendente'; delete x.baixaId; delete x.lancId; } }); salvar(); modalLancamento(null, l.id); render(); toast('Baixa estornada'); },
+  excluirLanc: (d, ev) => { if (!confirmarDuplo('ex' + d.id)) { ev.target.textContent = 'Clique de novo para excluir'; return; } const l = DB.lancamentos.find(x => x.id === d.id); if ((l.baixas || []).length) return toast('Estorne as baixas antes de excluir.'); DB.lancamentos = DB.lancamentos.filter(x => x.id !== d.id); salvar(); fecharModal(); render(); toast('Excluído'); },
+  excluirSerie: (d, ev) => { if (!confirmarDuplo('exs' + d.id)) { ev.target.textContent = 'Clique de novo para confirmar'; return; } const l = DB.lancamentos.find(x => x.id === d.id); const alvo = DB.lancamentos.filter(x => x.serie && x.serie.id === l.serie.id && x.serie.n >= l.serie.n && !(x.baixas || []).length); DB.lancamentos = DB.lancamentos.filter(x => !alvo.includes(x)); salvar(); fecharModal(); render(); toast(`${alvo.length} excluído(s). Os já baixados foram mantidos.`); },
+  sel: (d, ev) => { ev.target.checked ? S.sel.add(d.id) : S.sel.delete(d.id); render(); },
+  selTodos: (d, ev) => { const tipo = S.view === 'receber' ? 'receita' : 'despesa'; filtrarLista(tipo).filter(l => L.aberto(l) > 0).forEach(l => ev.target.checked ? S.sel.add(l.id) : S.sel.delete(l.id)); render(); },
+  filtro: d => { S.filtro[d.k] = d.val; render(); },
+  contaExtrato: d => { S.contaExtrato = d.id; render(); },
+  transferir: () => modalTransferencia(),
+  salvarTransf: () => { const v = L.r2(val('t-valor')), de = val('t-de'), para = val('t-para'); if (!(v > 0) || de === para) return toast('Informe valor e duas contas diferentes.'); DB.transferencias.push({ id: L.uid(), data: val('t-data'), valor: v, origemId: de, destinoId: para, descricao: val('t-desc') }); salvar(); fecharModal(); render(); toast('Transferência registrada'); },
+  novaConta: () => modalConta(),
+  editarConta: d => modalConta(d.id),
+  salvarConta: d => { const dados = { nome: val('c-nome').trim(), tipo: val('c-tipo'), banco: val('c-banco'), agencia: val('c-ag'), numero: val('c-num'), saldoInicial: L.r2(val('c-saldo')), dataSaldo: val('c-data'), conector: val('c-conector'), pluggyAccountId: val('c-pluggy').trim(), ativa: chk('c-ativa') }; if (!dados.nome) return toast('Dê um nome à conta.'); if (d.id) Object.assign(conta(d.id), dados); else DB.contas.push(Object.assign({ id: L.uid() }, dados)); salvar(); fecharModal(); render(); },
+  abaConc: d => { S.abaConc = d.val; render(); },
+  conciliar: d => { const x = DB.extratos.find(e => e.id === d.id), l = DB.lancamentos.find(e => e.id === d.l); const b = { id: L.uid(), data: x.data, valor: Math.min(L.aberto(l), Math.abs(x.valor)), juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId: x.contaId, extratoId: x.id }; l.baixas.push(b); x.status = 'conciliado'; x.lancId = l.id; x.baixaId = b.id; salvar(); render(); toast('Conciliado'); },
+  conciliarLote: d => { const x = DB.extratos.find(e => e.id === d.id); const sug = L.sugerirLote(DB, x); if (!sug) return toast('O lote não está mais em aberto.'); const r = L.baixarLote(DB, sug.x, x, x.contaId, x.id); Object.assign(x, { status: 'conciliado', lancIds: r.ids }); salvar(); render(); toast(Math.abs(r.diferenca) > 0.005 ? `Conciliado. Taxa cobrada ${R(r.taxaReal)} (prevista ${R(r.taxaPrevista)})` : 'Lote conciliado'); },
+  reavaliar: () => rodarConciliacao(S.contaConc || (DB.contas.find(c => c.tipo === 'corrente') || DB.contas[0]).id, 'Reavaliado'),
+  testarBanco: async () => { const c = conta(S.contaConc || (DB.contas.find(c => c.tipo === 'corrente') || DB.contas[0]).id); toast('Testando…'); try { const r = await api('/api/fin/bancos/testar', { method: 'POST', body: JSON.stringify({ conector: c.conector }) }); toast(r.mensagem); } catch (e) { toast(e.message); } },
+  ignorar: d => { DB.extratos.find(e => e.id === d.id).status = 'ignorado'; salvar(); render(); },
+  desfazerConc: d => { desfazerConciliacao(DB.extratos.find(e => e.id === d.id)); salvar(); render(); toast('Conciliação desfeita'); },
+  criarDoExtrato: d => { const x = DB.extratos.find(e => e.id === d.id); const tipo = x.valor >= 0 ? 'receita' : 'despesa'; modalLancamento(tipo, null, { descricao: x.descricao, valor: Math.abs(x.valor), vencimento: x.data, competencia: x.data, contaId: x.contaId, origem: { sistema: 'extrato', ref: x.fitid }, _aposCriar: novos => { const l = novos[0]; const b = { id: L.uid(), data: x.data, valor: l.valor, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId: x.contaId, extratoId: x.id }; l.baixas = [b]; x.status = 'conciliado'; x.lancId = l.id; x.baixaId = b.id; x.criouLanc = true; } }); },
+  buscarBanco: async () => {
+    const c = conta(S.contaConc || (DB.contas.find(c => c.tipo === 'corrente') || DB.contas[0]).id); const de = L.addDias(L.hoje(), -30), ate = L.hoje();
+    toast('Buscando no banco…');
+    try { const r = c.conector === 'pluggy' ? await api('/api/fin/integracoes/pluggy/transacoes', { method: 'POST', body: JSON.stringify({ accountId: c.pluggyAccountId, de }) }) : await api('/api/fin/bancos/extrato', { method: 'POST', body: JSON.stringify({ conector: c.conector, de, ate }) }); adicionarExtrato(c.id, r.itens, 'API ' + c.conector); }
+    catch (e) { toast(e.message); }
+  },
+  abaBol: d => { S.abaBol = d.val; render(); },
+  novoBoleto: () => modalBoleto(),
+  salvarBoleto: d => { const linha = val('bo-linha').trim(), info = linha ? L.lerLinhaDigitavel(linha) : null; const b = { linha, tipo: info ? info.tipo : 'bancario', beneficiario: val('bo-benef').trim(), cnpj: val('bo-cnpj').trim(), valor: L.r2(val('bo-valor')), vencimento: val('bo-venc'), origem: 'manual' }; if (!(b.valor > 0)) return toast('Informe o valor.'); let alvo; if (d.id) { alvo = DB.boletos.find(x => x.id === d.id); if (alvo.linha !== b.linha) delete alvo.banco; Object.assign(alvo, b); } else { alvo = Object.assign({ id: L.uid(), criadoEm: new Date().toISOString() }, b); DB.boletos.push(alvo); } salvar(); fecharModal(); render(); const avisar = () => { const v = L.verificarBoleto(DB, alvo, NOTAS); toast(L.SITUACAO_BOLETO[v.situacao] + ': ' + v.motivo); }; if (bancoBoletos() && alvo.linha && !alvo.banco) { toast('Conferindo no Bradesco…'); conferirNoBanco(alvo).catch(() => { }).finally(() => { salvar(); render(); avisar(); }); } else avisar(); },
+  decidirBoleto: d => modalDecidirBoleto(d.id),
+  marcarBoleto: d => { const b = DB.boletos.find(x => x.id === d.id); b.nfManual = val('bo-nfm').trim(); b.obs = val('bo-obs'); if (d.d) { b.decisao = d.d; b.decisaoEm = new Date().toISOString(); } if (d.d === 'legitimo' && b.beneficiario) { const pid = pessoaPorNome(b.beneficiario, 'fornecedor'), pe = pessoa(pid); if (b.cnpj && !pe.doc) pe.doc = b.cnpj; } salvar(); fecharModal(); render(); },
+  excluirBoleto: (d, ev) => { if (!confirmarDuplo('exb' + d.id)) { ev.target.textContent = 'Clique de novo para excluir'; return; } DB.boletos = DB.boletos.filter(x => x.id !== d.id); salvar(); fecharModal(); render(); },
+  lancarBoleto: d => { const b = DB.boletos.find(x => x.id === d.id); const v = L.verificarBoleto(DB, b, NOTAS); if (['divergente', 'sem-nf', 'nf-cancelada', 'fraude'].includes(v.situacao) && !confirmarDuplo('lb' + d.id)) return toast('Este boleto está em alerta de fraude. Clique de novo só se já confirmou com o fornecedor.'); modalLancamento('despesa', null, { descricao: 'Boleto ' + (b.beneficiario || ''), valor: b.valor, vencimento: b.vencimento || L.hoje(), competencia: (v.nota && v.nota.emissao) || b.vencimento || L.hoje(), forma: 'boleto', obs: b.linha ? 'Linha digitável: ' + b.linha : '', _aposCriar: novos => { b.lancId = novos[0].id; b.pago = true; } }); setTimeout(() => { const i = $('#m-pessoa'); if (i) { i.value = b.beneficiario || ''; i.dispatchEvent(new Event('input', { bubbles: true })); } }, 10); },
+  sincNfe: () => carregarNotas(true),
+  verNota: d => verNota(d.ch),
+  nfSel: (d, ev) => { ev.target.checked ? S.selNf.add(d.ch) : S.selNf.delete(d.ch); render(); },
+  nfSelTodas: (d, ev) => { filtrarNotas().forEach(n => ev.target.checked ? S.selNf.add(n.chave) : S.selNf.delete(n.chave)); render(); },
+  nfLimpar: () => { S.selNf.clear(); render(); },
+  nfFiltro: d => { S.nf[d.k] = d.val; render(); },
+  nfZip: () => baixarZip([...S.selNf]),
+  nfXml: d => baixarZip([d.ch]),
+  nfImprimir: () => imprimirNotas(filtrarNotas().filter(n => S.selNf.has(n.chave)).map(n => n.chave)),
+  nfImprimirUma: d => imprimirNotas([d.ch]),
+  rebaixarNfe: async () => { try { const r = await api('/api/fin/nfe/rebaixar', { method: 'POST', body: '{}' }); if (r.bloqueadoAte && new Date(r.bloqueadoAte) > new Date()) { toast('Pronto. A SEFAZ libera a próxima busca às ' + new Date(r.bloqueadoAte).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) + '; clique em Buscar notas nesse horário.'); } else await carregarNotas(true); } catch (e) { toast(e.message); } },
+  cienciaNfe: async (d, ev) => {
+    const chaves = d.ch ? [d.ch] : d.todas ? NOTAS.filter(n => !n.completa && n.situacao !== 'cancelada').map(n => n.chave) : NOTAS.filter(n => S.selNf.has(n.chave) && !n.completa).map(n => n.chave);
+    if (!chaves.length) return toast('Nenhuma nota em resumo selecionada.');
+    if (!confirmarDuplo('ci' + chaves.join())) { ev.target.textContent = `Confirmar ciência de ${chaves.length} nota(s)`; return; }
+    toast('Enviando à SEFAZ…');
+    try { const r = await api('/api/fin/nfe/ciencia', { method: 'POST', body: JSON.stringify({ chaves }) }); const ok = r.resultado.filter(x => x.ok).length; fecharModal(); await carregarNotas(false); toast(`Ciência registrada em ${ok} de ${r.resultado.length}. As notas completas chegam na próxima busca.` + (ok < r.resultado.length ? ' Veja o motivo nas que falharam.' : '')); }
+    catch (e) { toast(e.message); }
+  },
+  abaFluxo: d => { S.abaFluxo = d.val; render(); },
+  fechamento: () => modalFechamento(),
+  salvarFechamento: () => salvarFechamento(),
+  excluirFechamento: (d, ev) => { if (!confirmarDuplo('ef' + d.id)) { ev.target.textContent = 'Clique de novo'; return; } const f = DB.fechamentos.find(x => x.id === d.id); DB.lancamentos = DB.lancamentos.filter(l => !f.lancIds.includes(l.id)); DB.fechamentos = DB.fechamentos.filter(x => x !== f); salvar(); render(); toast('Fechamento desfeito'); },
+  importarCSV: () => importarCSV(),
+  regime: d => { S.regime = d.val; render(); },
+  abaRel: d => { S.abaRel = d.val; render(); },
+  toggleGrupo: d => { S.abertos.has(d.id) ? S.abertos.delete(d.id) : S.abertos.add(d.id); render(); },
+  integPessoas: () => integPessoas(),
+  integObra: () => integObra(),
+  confirmarObra: () => confirmarObra(),
+  integRastreia: () => integRastreia(),
+  abaCad: d => { S.abaCad = d.val; render(); },
+  novaPessoa: () => modalPessoa(),
+  editarPessoa: d => modalPessoa(d.id),
+  salvarPessoa: d => { const papeis = [chk('p-cli') && 'cliente', chk('p-for') && 'fornecedor'].filter(Boolean); const p = { nome: val('p-nome').trim(), doc: val('p-doc').trim(), telefone: val('p-tel').trim(), email: val('p-email').trim(), obs: val('p-obs'), papeis, semNf: chk('p-semnf'), semNfMotivo: val('p-semnfm').trim(), categorias: { despesa: val('p-catd'), receita: val('p-catr') } }; if (!p.nome) return toast('Informe o nome.'); if (d.id) Object.assign(pessoa(d.id), p); else DB.pessoas.push(Object.assign({ id: L.uid() }, p)); salvar(); fecharModal(); render(); },
+  novaSubcat: d => { const p = cat(d.id); abrirModal(`<h2>Nova subcategoria em ${esc(p.nome)}</h2><label>Nome<input id="sc-nome" type="text"></label><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarSubcat" data-id="${p.id}">Criar</button></div></div>`); },
+  salvarSubcat: d => { const p = cat(d.id), nome = val('sc-nome').trim(); if (!nome) return; const irmas = DB.categorias.filter(c => c.pai === p.id); DB.categorias.push({ id: p.id + '-' + L.uid(), codigo: p.codigo + '.' + String(irmas.length + 1).padStart(2, '0'), nome, tipo: p.tipo, pai: p.id, grupo: p.grupo, ativa: true }); salvar(); fecharModal(); render(); },
+  editarCat: d => { const c = cat(d.id); abrirModal(`<h2>Editar categoria</h2><div class="form"><label class="full">Nome<input id="ec-nome" type="text" value="${esc(c.nome)}"></label><label>Linha da DRE<select id="ec-grupo">${Object.entries(L.GRUPOS).map(([k, n]) => `<option value="${k}" ${c.grupo === k ? 'selected' : ''}>${n}</option>`).join('')}</select></label><label style="flex-direction:row;align-items:center;gap:8px"><input id="ec-ativa" type="checkbox" ${c.ativa !== false ? 'checked' : ''}> Ativa</label></div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarCat" data-id="${c.id}">Salvar</button></div></div>`); },
+  salvarCat: d => { Object.assign(cat(d.id), { nome: val('ec-nome').trim() || cat(d.id).nome, grupo: val('ec-grupo'), ativa: chk('ec-ativa') }); salvar(); fecharModal(); render(); },
+  addCentro: () => { const n = val('novoCentro').trim(); if (!n) return; DB.centros.push({ id: L.uid(), nome: n, ativo: true }); salvar(); render(); },
+  renCentro: d => { const c = DB.centros.find(x => x.id === d.id); abrirModal(`<h2>Renomear centro de custo</h2><label>Nome<input id="rc-nome" type="text" value="${esc(c.nome)}"></label><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarCentro" data-id="${c.id}">Salvar</button></div></div>`); },
+  salvarCentro: d => { const n = val('rc-nome').trim(); if (n) DB.centros.find(x => x.id === d.id).nome = n; salvar(); fecharModal(); render(); },
+  novaForma: () => { DB.config.formas.push({ id: L.uid(), nome: 'Nova forma', taxa: 0, prazo: 0, conta: 'banco' }); salvar(); render(); },
+  exportar: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(DB, null, 1)], { type: 'application/json' })); a.download = `rito-financeiro-${L.hoje()}.json`; a.click(); },
+};
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('[data-a]'); if (!el) return;
+  const fn = A[el.dataset.a]; if (!fn) return;
+  if (el.dataset.a !== 'fundo' && el.tagName !== 'INPUT') ev.preventDefault();
+  fn(el.dataset, ev);
+});
+document.addEventListener('input', ev => {
+  const el = ev.target, k = el.dataset && el.dataset.i; if (!k) return;
+  if (k === 'busca') { S.filtro.busca = el.value; render(); }
+  else if (k === 'nfBusca') { S.nf.busca = el.value; render(); }
+  else if (k === 'mPessoa') { const pe = DB.pessoas.find(x => L.normalizar(x.nome) === L.normalizar(el.value)); const sel = $('#m-cat'); if (pe && sel && !sel.value && EDIT) { const c = (pe.categorias || {})[EDIT.tipo]; if (c) { sel.value = c; toast('Categoria preenchida pelo histórico de ' + pe.nome); } } }
+  else if (k === 'bcalc') calcBaixa();
+  else if (k === 'fcalc') calcFechamento();
+  else if (k === 'linhaDig') { const i = L.lerLinhaDigitavel(el.value); if (i) { if (i.valor) $('#bo-valor').value = i.valor; if (i.vencimento) $('#bo-venc').value = i.vencimento; } }
+  else if (k === 'empresa') { DB.empresa[el.dataset.k] = el.value; salvar(); }
+  else if (k === 'meta') { DB.config.metas[el.dataset.k] = Number(el.value) || 0; salvar(); }
+  else if (k === 'forma') { const f = DB.config.formas[el.dataset.ix]; f[el.dataset.k] = ['nome', 'conta', 'regra'].includes(el.dataset.k) ? el.value : Number(el.value) || 0; salvar(); }
+});
+document.addEventListener('change', async ev => {
+  const el = ev.target, k = el.dataset && el.dataset.i; if (!k) return;
+  if (k === 'fcat') { S.filtro.cat = el.value; render(); }
+  else if (k === 'fcentro') { S.filtro.centro = el.value; render(); }
+  else if (k === 'concConta') { S.contaConc = el.value; render(); }
+  else if (k === 'forma' && el.tagName === 'SELECT') { const f = DB.config.formas[el.dataset.ix]; f[el.dataset.k] = el.value; salvar(); if (el.dataset.k === 'regra') render(); }
+  else if (el.type === 'file' && el.files[0]) {
+    const texto = await lerArquivo(el.files[0]); el.value = '';
+    if (k === 'ofx') { const r = L.lerOFX(texto); if (!r.itens.length) return toast('Não achei movimentos nesse arquivo. Confira se é OFX.'); adicionarExtrato(S.contaConc || (DB.contas.find(c => c.tipo === 'corrente') || DB.contas[0]).id, r.itens, 'OFX'); }
+    else if (k === 'csvVendas') modalCSV(texto, 'vendas');
+    else if (k === 'csvDda') modalCSV(texto, 'dda');
+    else if (k === 'restaurar') { try { const d = JSON.parse(texto); if (!Array.isArray(d.lancamentos)) throw 0; d.rev = DB.rev; DB = d; salvar(); render(); toast('Cópia restaurada'); } catch (e) { toast('Arquivo inválido.'); } }
+  }
+});
+function lerArquivo(f) {
+  return new Promise(ok => { const r = new FileReader(); r.onload = () => { let t = r.result; if (/�/.test(t)) { const r2 = new FileReader(); r2.onload = () => ok(r2.result); r2.readAsText(f, 'windows-1252'); } else ok(t); }; r.readAsText(f, 'utf-8'); });
+}
+
+/* ================= início ================= */
+async function iniciar() {
+  try {
+    const d = await api('/api/fin/dados');
+    DB = d || L.dbVazio();
+    // garante campos de versões futuras
+    const base = L.dbVazio(); for (const k of Object.keys(base)) if (DB[k] === undefined) DB[k] = base[k];
+    const fi = (DB.config.formas || []).find(f => f.id === 'ifood'); if (fi && fi.regra === undefined && Number(fi.prazo) === 30) { fi.regra = 'semanal-quarta'; fi.prazo = 0; }
+    if (!d) salvar();
+  } catch (e) { if (e.message !== 'Sessão expirada') $('#main').innerHTML = e.status === 403 ? `<div class="alerta">${esc(e.message)} Peça ao administrador para liberar o financeiro no seu perfil (ConectFOOD → Perfis de acesso).</div>` : `<div class="alerta">Não consegui falar com o servidor do ConectFOOD: ${esc(e.message)}.</div>`; return; }
+  const v = location.hash.slice(1); if (VIEWS.some(x => x[0] === v)) S.view = v;
+  render();
+  api('/api/fin/bancos').then(b => { BANCOS = b; if (claraConectada()) buscarDdaClara(true); }).catch(() => { });
+  api('/api/fin/situacao').then(x => { SIT = x; }).catch(() => { });
+  carregarNotas(false);
+}
+iniciar();

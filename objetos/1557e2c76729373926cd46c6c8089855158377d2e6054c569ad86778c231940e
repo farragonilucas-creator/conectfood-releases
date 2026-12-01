@@ -1,0 +1,141 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  FIN.GO — as rotas do financeiro dentro do ConectFOOD
+ * ============================================================
+ *
+ * O motor (src/fin/motor.js) é o RITO Financeiro inteiro, e ele fala HTTP cru:
+ * recebe (req, res) e responde sozinho. Este roteador é a casca: põe o login e
+ * as permissões da plataforma na frente, e entrega o pedido ao motor com o
+ * caminho que ele conhece (`/api/dados`, `/api/nfe`...).
+ *
+ * DUAS PERMISSÕES, E A FRONTEIRA ENTRE ELAS É O MÉTODO.
+ *
+ *   fin.ver     ler: lançamentos, extrato, notas, espelho, XML, relatórios
+ *   fin.lancar  mudar: gravar o banco, buscar na SEFAZ, registrar ciência,
+ *               puxar extrato do banco
+ *
+ * Cortar pelo método (GET lê, o resto muda) em vez de listar rota por rota é
+ * o que impede o defeito clássico: rota nova no motor, ninguém lembra de
+ * travar, e ela nasce aberta. Aqui uma rota nova que muda dado já nasce
+ * exigindo fin.lancar. O único POST que só lê é o ZIP das notas (POST porque
+ * a lista de chaves não cabe numa URL) — e ele é a exceção escrita abaixo.
+ *
+ * Nenhum perfil ganha isso sozinho: o administrador da instalação tem tudo
+ * (src/auth.js), e para o resto é a tela de Perfis. O financeiro tem saldo de
+ * banco e folha de pagamento — não é coisa para nascer liberada na bancada.
+ */
+
+const path = require("path");
+const express = require("express");
+const auth = require("../auth");
+const config = require("../config");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const motor = require("../fin/motor");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/* O motor só é apontado para a pasta uma vez por processo. A suíte de testes
+   monta o app várias vezes; reconfigurar no meio trocaria a pasta debaixo de
+   um cenário que já está rodando. */
+let configurado = null;
+function garantirMotor() {
+  if (configurado) return configurado;
+  configurado = motor.configurar(path.join(config.dataDir, "fin"), {
+    // Em teste nunca se procura o financeiro antigo no disco: o cenário não
+    // pode depender do PC em que roda.
+    origens: config.ambiente === "test" ? [] : undefined,
+  });
+  if (config.ambiente !== "test") motor.iniciarAutomatico();
+  return configurado;
+}
+garantirMotor();
+
+/* POSTs que só leem: o ZIP das notas (a lista de chaves não cabe numa URL) e a
+   consulta de boleto no banco (ver motor.BRADESCO_SO_LEITURA — nenhum pagamento sai). */
+const SO_LEITURA = new Set(["/nfe/zip", "/boletos/consultar"]);
+
+router.use((req, res, next) => {
+  const le = req.method === "GET" || req.method === "HEAD" || SO_LEITURA.has(req.path);
+  return auth.exigir(le ? "fin.ver" : "fin.lancar")(req, res, next);
+});
+
+/**
+ * O TAG.GO AGORA É O MESMO SERVIDOR.
+ *
+ * No RITO Financeiro antigo, "integrar com o Rastreia" era ler o último backup
+ * que ele tinha largado numa pasta — o retrato de quando o backup rodou. Aqui o
+ * estoque mora no mesmo processo, então os recebimentos vêm do banco de
+ * verdade, na hora. O formato de saída é o mesmo de antes, para a tela não
+ * precisar saber de onde veio.
+ */
+router.get(
+  "/integracoes/rastreia",
+  rota(async (req, res) => {
+    const lista = await usar().recebimentos.listar({ limite: 5000 });
+    const itens = Array.isArray(lista) ? lista : (lista && lista.recebimentos) || [];
+    const limpo = (v) => (v && v !== "—" ? v : "");
+    res.json({
+      ok: true,
+      arquivo: "Tag.go (mesmo servidor)",
+      recebimentos: itens.map((r) => ({
+        id: String(r.id),
+        data: r.dataRecebimento || String(r.createdAt || "").slice(0, 10),
+        valor: Number(r.valorNF) || 0,
+        produto: r.productNome || "",
+        quantidade: r.quantidade,
+        unidade: r.unidade,
+        fornecedor: limpo(r.fornecedor),
+        nf: limpo(r.numeroNF),
+      })),
+    });
+  })
+);
+
+/**
+ * CONECTAR BANCO PELA TELA.
+ *
+ * Credencial de banco abre o extrato da empresa: só quem administra a
+ * instalação mexe (config.gerenciar), além do fin.lancar que o portão acima
+ * já exigiu para o PUT. O GET devolve a lista sem segredo nenhum (ver
+ * motor.bancosParaTela).
+ */
+router.get("/bancos/config", auth.exigir("config.gerenciar"), (req, res) => res.json({ conectores: motor.bancosParaTela() }));
+/* Os três arquivos do projeto da Clara, lidos no navegador e enviados como texto. */
+router.put("/bancos/clara/arquivos", auth.exigir("config.gerenciar"), (req, res) => {
+  try {
+    res.json({ ok: true, conector: motor.salvarClara(req.body || {}) });
+  } catch (e) {
+    res.status(e.codigo || 400).json({ erro: e.message });
+  }
+});
+router.put("/bancos/config/:id", auth.exigir("config.gerenciar"), (req, res) => {
+  try {
+    res.json({ ok: true, conector: motor.salvarBanco(req.params.id, req.body || {}) });
+  } catch (e) {
+    res.status(e.codigo || 400).json({ erro: e.message });
+  }
+});
+
+/** Onde estão os dados e de onde vieram — para a tela de integrações dizer. */
+router.get("/situacao", (req, res) => res.json(motor.situacao()));
+
+/* O certificado A1 da empresa, enviado pela tela (o .pfx em base64 + senha). Só o administrador. */
+router.put("/certificado", auth.exigir("config.gerenciar"), async (req, res) => {
+  try {
+    res.json({ ok: true, ...(await motor.salvarCertificado(req.body || {})) });
+  } catch (e) {
+    res.status(e.codigo || 400).json({ erro: e.message });
+  }
+});
+
+router.use((req, res, next) => {
+  garantirMotor();
+  req.url = "/api" + req.url;
+  Promise.resolve(motor.atender(req, res)).catch(next);
+});
+
+module.exports = router;
