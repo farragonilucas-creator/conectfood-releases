@@ -1,8 +1,8 @@
 {
-    "versao":  "6.1.2",
+    "versao":  "6.1.3",
     "data":  "2026-12-01",
-    "notas":  "BENEFICIARIIO PELO NOME",
-    "url":  "https://github.com/farragonilucas-creator/conectfood-releases/releases/download/v6.1.2/ConectFOOD-Servidor-6.1.2.msi",
-    "sha256":  "c6a29aa3a09f286b3371de9abd578d279e1b40b3c3b6670f3b2c56c99b1bd64b",
-    "tamanho":  43146581
+    "notas":  "NOMES",
+    "url":  "https://github.com/farragonilucas-creator/conectfood-releases/releases/download/v6.1.3/ConectFOOD-Servidor-6.1.3.msi",
+    "sha256":  "bca2746f658fdc713f95dc14378b2c828a1473b3a47479546d957b47bc16633e",
+    "tamanho":  43138389
 }
