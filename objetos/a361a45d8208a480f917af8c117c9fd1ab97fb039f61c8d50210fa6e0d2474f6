@@ -1,0 +1,397 @@
+"use strict";
+
+/**
+ * Impressão de etiquetas pelo servidor.
+ *
+ * O celular pede, o computador imprime. Ver src/impressora.js para o porquê.
+ */
+
+const crypto = require("crypto");
+const express = require("express");
+const auth = require("../auth");
+const impressora = require("../impressora");
+const pareamento = require("../pareamento");
+const pdf = require("../pdf");
+const { usar } = require("../dados");
+const { imprimirOuEnfileirar, impressoraNesteComputador } = require("../imprimir-ou-enfileirar");
+const { rota } = require("../rota");
+const { num, texto } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/**
+ * A versão do sistema publicado. É contra ela que a versão do agente é
+ * comparada — se o agente estiver noutra, ele ficou para trás.
+ */
+const VERSAO_DO_SISTEMA = (() => {
+  try {
+    return require("../../package.json").version || "?";
+  } catch {
+    return "?";
+  }
+})();
+
+/**
+ * Quem pediu está no PRÓPRIO computador do servidor, ou é um celular na rede?
+ *
+ * A resposta muda o caminho certo de impressão. No computador, a caixa de diálogo
+ * do navegador enxerga a etiquetadora e funciona. No celular NÃO enxerga: Android e
+ * iPhone não veem impressora USB de um PC. Do celular, o único caminho que imprime
+ * de verdade é pedir para o computador imprimir.
+ *
+ * Por isso a tela não pode ter um padrão fixo: ela precisa saber de onde veio.
+ */
+function veioDoProprioComputador(req) {
+  const ip = String(req.ip || "").replace("::ffff:", "");
+  return ip === "127.0.0.1" || ip === "::1" || ip === "localhost";
+}
+
+/** Tamanhos disponíveis e a impressora configurada. Aberto a quem pode etiquetar. */
+router.get(
+  "/",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const noServidor = veioDoProprioComputador(req);
+    res.json({
+      rolos: impressora.ROLOS,
+      tamanhos: impressora.ROLOS,
+      impressora: cfg.impressora || "",
+      rolo: cfg.rolo || impressora.ROLO_PADRAO,
+      etiquetaTamanho: cfg.rolo || impressora.ROLO_PADRAO,
+      /** driver (Brother e qualquer outra) ou tspl (Tomate). Vem do rolo. */
+      modo: impressora.acharRolo(cfg.rolo).modo,
+      papel: cfg.papel || null,
+      margemMm: cfg.margemMm || 0,
+      /** A medida com que a etiqueta é desenhada de fato, já com papel e folga. */
+      medida: impressora.medidaDeImpressao(cfg),
+      configurada: Boolean(cfg.impressora),
+      /** true = esta tela está aberta no computador que tem a impressora */
+      noServidor,
+      /**
+       * O caminho recomendado para ESTE aparelho. Do celular é sempre a impressora
+       * da cozinha, quando há uma configurada.
+       */
+      destinoRecomendado: !noServidor && cfg.impressora ? "cozinha" : "navegador",
+      servidorImprime: process.platform === "win32",
+    });
+  })
+);
+
+/**
+ * Como abrir o sistema no celular e imprimir na impressora do computador.
+ *
+ * Junta as três coisas que precisam estar certas — endereço, firewall e impressora
+ * escolhida — em uma resposta só, para a tela poder dizer qual delas está faltando
+ * em vez de deixar a pessoa adivinhando.
+ */
+router.get(
+  "/rede",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const porta = Number(process.env.PORT || 3000);
+    const [firewall] = await Promise.all([impressora.firewallLiberado(porta)]);
+    res.json({
+      porta,
+      enderecos: impressora.enderecosDaRede(porta),
+      firewall,
+      impressora: cfg.impressora || "",
+      configurada: Boolean(cfg.impressora),
+      servidorImprime: process.platform === "win32",
+      noServidor: veioDoProprioComputador(req),
+    });
+  })
+);
+
+/** Impressoras instaladas no computador, para a tela oferecer uma lista. */
+router.get(
+  "/disponiveis",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const nome = texto(req.query.impressora) || cfg.impressora;
+    const [lista, fila, papeis] = await Promise.all([
+      impressora.listar(),
+      impressora.filaDaImpressora(nome),
+      // Os papéis do driver: escolher pelo NOME é o que evita o corte
+      impressora.listarPapeis(nome),
+    ]);
+    res.json({ ...lista, fila, papeis: papeis.papeis || [], erroPapeis: papeis.erro || null });
+  })
+);
+
+/**
+ * Destrava a fila.
+ *
+ * Trabalho que falha no Windows não sai da fila sozinho: fica em erro e segura os
+ * seguintes. Depois de trocar de impressora, isso deixou o sistema "sem imprimir de
+ * jeito nenhum" mesmo com tudo mais correto — daí existir um botão para limpar.
+ */
+router.post(
+  "/fila/limpar",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const nome = texto((req.body || {}).impressora) || cfg.impressora;
+    try {
+      res.json(await impressora.limparFila(nome));
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  })
+);
+
+/**
+ * O agente de impressão: estado e chave.
+ *
+ * Só o administrador vê a chave, porque com ela qualquer máquina lê a fila. O
+ * "visto há" é o que responde a pergunta que importa na prática: a cozinha está
+ * ouvindo? Sem isso, "mandei imprimir e não saiu" não tem como ser diagnosticado.
+ */
+router.get(
+  "/agente",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const pendentes = await usar().etiquetas.pendentesDeImpressao({ limite: 200 });
+    const visto = cfg.agenteVistoEm ? new Date(cfg.agenteVistoEm).getTime() : null;
+    const minutos = visto ? Math.round((Date.now() - visto) / 60000) : null;
+    res.json({
+      habilitado: Boolean(cfg.agenteChave),
+      chave: cfg.agenteChave || "",
+      vistoEm: cfg.agenteVistoEm || null,
+      minutosDesdeQueApareceu: minutos,
+      ouvindo: minutos !== null && minutos <= 2,
+      naFila: pendentes.length,
+      /** Na cozinha o servidor imprime sozinho e o agente é dispensável. */
+      servidorImprimeSozinho: process.platform === "win32",
+      /**
+       * O código de pareamento vivo, se houver.
+       *
+       * A tela mostra o código em letra grande e o tempo que resta — é o número
+       * que o administrador vai DITAR POR TELEFONE para quem está instalando. Vai
+       * junto do estado do agente porque as duas informações são olhadas no mesmo
+       * momento: "gerei o código, ele já apareceu?".
+       */
+      pareamento: pareamento.estaVivo(cfg.pareamento)
+        ? {
+            codigo: cfg.pareamento.codigo,
+            minutosRestantes: pareamento.minutosRestantes(cfg.pareamento),
+            errosRestantes:
+              pareamento.ERROS_ATE_MORRER - Number(cfg.pareamento.erros || 0),
+          }
+        : null,
+      /** Quando o último pareamento foi consumido — a prova de que a instalação passou. */
+      pareadoEm: (cfg.pareamento && cfg.pareamento.usadoEm) || null,
+      pareadoPor: (cfg.pareamento && cfg.pareamento.usadoPor) || null,
+
+      /**
+       * A VERSÃO INSTALADA NA COZINHA, e se ela ficou para trás.
+       *
+       * Quase toda mudança do sistema chega ao cliente sozinha: tela e servidor
+       * rodam na nuvem, e publicar já atualiza todo mundo. O AGENTE é a exceção —
+       * ele roda no computador de lá e só muda quando alguém reinstala.
+       *
+       * Sem este número, saber quem já pegou o desenho novo da etiqueta exigiria
+       * ligar para cada cliente. Com ele, a própria tela avisa.
+       */
+      versaoAgente: cfg.agenteVersao || null,
+      maquinaAgente: cfg.agenteMaquina || null,
+      versaoServidor: VERSAO_DO_SISTEMA,
+      agenteDesatualizado: Boolean(
+        cfg.agenteVersao && cfg.agenteVersao !== "?" && cfg.agenteVersao !== VERSAO_DO_SISTEMA
+      ),
+    });
+  })
+);
+
+/**
+ * Gera o código de seis dígitos que o instalador pede.
+ *
+ * A chave do agente é criada junto, se ainda não existir: quem está instalando
+ * não deveria precisar lembrar de "ligar o agente" antes de "parear". Um passo a
+ * menos no telefone é um passo a menos para dar errado.
+ */
+router.post(
+  "/agente/parear",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const cfg = await dados.config.ler();
+
+    const chave = cfg.agenteChave || crypto.randomBytes(32).toString("base64url");
+    const novo = pareamento.novoPareamento();
+
+    await dados.config.salvar({ agenteChave: chave, pareamento: novo });
+
+    res.json({
+      ok: true,
+      codigo: novo.codigo,
+      expiraEm: novo.expiraEm,
+      minutos: pareamento.VALIDADE_MINUTOS,
+    });
+  })
+);
+
+/** Gera (ou troca) a chave do agente. Trocar invalida o agente antigo na hora. */
+router.post(
+  "/agente/chave",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    // 32 bytes em base64url: longo o suficiente para não valer a pena tentar adivinhar
+    const chave = crypto.randomBytes(32).toString("base64url");
+    const atualizado = await usar().config.salvar({ agenteChave: chave, agenteVistoEm: null });
+    res.json({ ok: true, chave: atualizado.agenteChave });
+  })
+);
+
+/** Desliga o agente. A fila continua, mas ninguém vem buscar. */
+router.delete(
+  "/agente/chave",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    await usar().config.salvar({ agenteChave: "", agenteVistoEm: null });
+    res.json({ ok: true });
+  })
+);
+
+/**
+ * Manda etiquetas já existentes para a fila do agente — é o "imprimir nas 32 de uma
+ * vez" para quem está no celular, ou para reimprimir um lote inteiro.
+ */
+router.post(
+  "/fila",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const cfg = await dados.config.ler();
+    const brutos = Array.isArray((req.body || {}).ids) ? req.body.ids : [];
+    const ids = [...new Set(brutos.map((i) => texto(i)).filter(Boolean))].slice(0, 200);
+    if (ids.length === 0) return res.status(400).json({ error: "Nenhuma etiqueta informada." });
+
+    const etiquetas = [];
+    for (const id of ids) {
+      const etiqueta = await dados.etiquetas.achar(id);
+      if (etiqueta) etiquetas.push(etiqueta);
+    }
+    if (etiquetas.length === 0) {
+      return res.status(404).json({ error: "Nenhuma dessas etiquetas existe." });
+    }
+
+    const r = await imprimirOuEnfileirar({ etiquetas, cfg });
+    if (r && r.ok === false) return res.status(400).json(r);
+    res.json({ ok: true, ...r });
+  })
+);
+
+/**
+ * As etiquetas em PDF, no tamanho exato do rolo.
+ *
+ * É o caminho de impressão manual. O HTML saía pequeno porque `@page size` é
+ * sugestão: quando o papel do driver é outro, o navegador encaixa a página inteira
+ * na área imprimível — e encaixar é reduzir. No PDF o tamanho da página está dentro
+ * do arquivo, então o leitor imprime em tamanho real e o driver recebe 60 × 60 mm.
+ */
+router.post(
+  "/pdf",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const cfg = await dados.config.ler();
+    const brutos = Array.isArray((req.body || {}).ids) ? req.body.ids : [];
+    const ids = [...new Set(brutos.map((i) => texto(i)).filter(Boolean))].slice(0, 200);
+    if (ids.length === 0) return res.status(400).json({ error: "Nenhuma etiqueta informada." });
+
+    const etiquetas = [];
+    for (const id of ids) {
+      const etiqueta = await dados.etiquetas.achar(id);
+      if (etiqueta) etiquetas.push(etiqueta);
+    }
+    if (etiquetas.length === 0) {
+      return res.status(404).json({ error: "Nenhuma dessas etiquetas existe." });
+    }
+
+    // O PDF sai na medida do rolo configurado: Brother de 62 mm e Tomate de 60 mm
+    // não têm a mesma área útil, e imprimir um no outro sai fora de esquadro.
+    const arquivo = pdf.folhaDeEtiquetas(etiquetas, impressora.medidaDeImpressao(cfg));
+
+    res.setHeader("Content-Type", "application/pdf");
+    // inline: abre no leitor de PDF em vez de baixar — dali a pessoa imprime
+    res.setHeader("Content-Disposition", `inline; filename="etiquetas-taggo.pdf"`);
+    res.setHeader("Content-Length", arquivo.length);
+    res.end(arquivo);
+  })
+);
+
+/**
+ * Reimprime UMA etiqueta já criada.
+ *
+ * Passa pelo mesmo caminho do lote (`imprimirOuEnfileirar`) para que reimprimir
+ * funcione igual na cozinha e na nuvem — antes esta rota falava direto com a
+ * impressora, e na versão publicada ela simplesmente dava erro.
+ */
+router.post(
+  "/etiqueta/:id",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const [etiqueta, cfg] = await Promise.all([
+      dados.etiquetas.achar(req.params.id),
+      dados.config.ler(),
+    ]);
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+
+    const quantidade = Math.max(1, Math.min(200, num((req.body || {}).quantidade, 1)));
+    // Repetir a mesma etiqueta N vezes = N páginas do mesmo trabalho
+    const lista = Array.from({ length: quantidade }, () => etiqueta);
+
+    const r = await imprimirOuEnfileirar({ etiquetas: lista, cfg });
+    if (r && r.ok === false) return res.status(500).json(r);
+    res.json({ ok: true, ...r, quantidade });
+  })
+);
+
+/**
+ * Etiqueta de teste. Existe porque a Tomate MDK-007 é OEM e nenhuma ficha diz
+ * qual linguagem ela fala: em vez de eu adivinhar, a impressora demonstra.
+ */
+router.post(
+  "/teste",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const nome = texto((req.body || {}).impressora) || cfg.impressora;
+    const corpo = req.body || {};
+    const rolo = texto(corpo.rolo) || cfg.rolo;
+    /**
+     * O teste usa o que está na TELA, não o que está salvo. É o que permite ajustar
+     * a folga, testar, ajustar de novo — sem gravar uma medida errada no caminho.
+     */
+    const medida = impressora.medidaDeImpressao({
+      rolo,
+      papel: corpo.papel !== undefined ? corpo.papel : cfg.papel,
+      margemMm: corpo.margemMm !== undefined ? corpo.margemMm : cfg.margemMm,
+    });
+    // Impressora noutro computador (agente): o teste daqui nao a alcanca.
+    const agenteAtivo = Boolean(cfg.agenteChave && cfg.agenteVistoEm &&
+      Date.now() - new Date(cfg.agenteVistoEm).getTime() < 10 * 60000);
+    if (cfg.agenteChave && (agenteAtivo || !(await impressoraNesteComputador(nome)))) {
+      return res.status(409).json({
+        error: `A impressora "${nome}" está no computador do agente de impressão, não neste servidor. ` +
+          "O teste é a etiqueta que saiu na instalação do agente; para conferir de novo, imprima uma etiqueta pelo recebimento ou pela aba Etiquetas.",
+        impressora: nome,
+        noAgente: true,
+      });
+    }
+    try {
+      const r = await impressora.imprimirTeste({ rolo, medida, impressora: nome });
+      res.json({ ok: true, ...r, impressora: nome, medida });
+    } catch (err) {
+      res.status(500).json({ error: err.message, impressora: nome });
+    }
+  })
+);
+
+module.exports = router;
