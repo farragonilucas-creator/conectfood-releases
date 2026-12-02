@@ -1,0 +1,967 @@
+import { api } from "../api.js";
+import { nomeParaEtiqueta } from "../folha.js";
+import { estado } from "../state.js";
+import { recarregar } from "../bus.js";
+import { abrir as abrirCamera, suporte as suporteCamera } from "../camera.js";
+import * as leitor from "../leitor.js";
+import { el, esc, brl, qtdBR, dataHoraBR, formatBR, toast , simbolo} from "../util.js";
+
+/* ------------------- O LEITOR DE MÃO NA CONTAGEM -------------------
+ *
+ * POR QUE O LEITOR VIROU O CAMINHO PRINCIPAL, E A CÂMERA O SECUNDÁRIO.
+ *
+ * A câmera não abre no tablet da cozinha, e não é defeito do sistema: o
+ * navegador só entrega a câmera em conexão segura (https) ou em localhost.
+ * Pelo endereço da rede local — http://192.168.0.x:3000 — ele bloqueia, e não
+ * há nada no código que contorne isso: é uma regra do navegador, não uma
+ * configuração nossa.
+ *
+ * O leitor USB ou Bluetooth não tem esse problema porque não é câmera: ele é
+ * TECLADO. Funciona em http, em qualquer navegador, sem permissão nenhuma — e
+ * numa contagem de prateleira é mais rápido que mirar a câmera em cada QR.
+ *
+ * As regras de leitura são as mesmas do posto de saída, e vêm do mesmo módulo
+ * (`public/js/leitor.js`) de propósito: duas cópias divergiriam, e a segunda
+ * receberia os consertos que a primeira não recebe.
+ * ------------------------------------------------------------------- */
+
+/** A escuta ativa, enquanto esta tela está na frente. */
+let escuta = null;
+
+/**
+ * O leitor está escrevendo em outro lugar?
+ *
+ * Um leitor USB é um teclado, e teclado escreve onde o SISTEMA OPERACIONAL
+ * está apontando, não onde a pessoa está olhando. Se o navegador perder o foco
+ * — outra janela, a tela bloqueada, alguém encostou na tela do tablet — a
+ * leitura some: o leitor pisca verde e apita normalmente, porque para ele deu
+ * certo. A contagem não registra nada, e ninguém tem como descobrir o motivo.
+ */
+let semFoco = false;
+
+let categoria = "todos";
+/**
+ * QUAL SALA ESTÁ SENDO CONTADA. Vazio = a casa inteira.
+ *
+ * É o recorte mais importante desta tela. Contar estoque é uma pessoa numa sala
+ * andando pela prateleira; com a lista da casa inteira ela procura cada item por
+ * todo lado e acaba marcando como faltante o que estava na sala do lado — e o
+ * sistema dá baixa em mercadoria que está bem ali.
+ *
+ * O mesmo valor vai para o servidor ao fechar, e é ele que limita o que pode
+ * sair do estoque. Ver src/routes/contagens.js.
+ */
+let localEscolhido = "";
+/** productId -> valor digitado */
+const contado = {};
+let observacao = "";
+
+/* ----------------------------- Contagem por câmera -----------------------------
+
+   Bipar a etiqueta é diferente de digitar a quantidade, e a diferença importa:
+   digitando, a pessoa informa um TOTAL — e um total errado passa sem ninguém
+   notar. Bipando, cada unidade física é identificada, então o sistema consegue
+   dizer QUAL etiqueta não apareceu na contagem, e quanto ela valia.
+
+   `porScan` guarda o total montado a partir das leituras. Enquanto um produto
+   está sendo bipado, o valor contado dele é a soma das etiquetas lidas, e não o
+   que o sistema achava que tinha. */
+
+/** id da etiqueta -> etiqueta lida nesta contagem. */
+const lidas = {};
+/** productId -> quantidade somada pelas leituras. */
+const porScan = {};
+let camera = null;
+let erroCamera = null;
+let abrindoCamera = false;
+/**
+ * O <video> é criado UMA vez e reaproveitado.
+ *
+ * Cada leitura redesenha a tela, e a tela é redesenhada por innerHTML. Se o vídeo
+ * fizesse parte desse HTML, ele seria destruído e recriado a cada bipada — a
+ * câmera reiniciaria, com meio segundo de tela preta, a cada etiqueta. Mantendo o
+ * elemento e só o remontando no lugar, o fluxo nunca é interrompido.
+ */
+let videoEl = null;
+
+function videoDaCamera() {
+  if (videoEl) return videoEl;
+  videoEl = document.createElement("video");
+  videoEl.id = "c_video";
+  videoEl.className = "cam-video";
+  videoEl.muted = true;
+  videoEl.setAttribute("playsinline", "true");
+  videoEl.setAttribute("muted", "true");
+  return videoEl;
+}
+
+/** A contagem é filtrada pelo cadastro de categorias, não por texto do produto. */
+function listaAtual() {
+  return estado.produtos.filter((p) => (categoria === "todos" ? true : p.categoriaId === categoria));
+}
+
+function nomeCategoria(id) {
+  if (id === "todos") return "Todos";
+  const c = estado.categorias.find((x) => x.id === id);
+  return c ? c.nome : "Todos";
+}
+
+function valorContado(p) {
+  const bruto = contado[p.id];
+  if (bruto === undefined || bruto === "") return Number(p.estoqueAtual || 0);
+  const n = Number(bruto);
+  return Number.isFinite(n) ? n : Number(p.estoqueAtual || 0);
+}
+
+/**
+ * FALTA não é PERDA.
+ *
+ * Item que não apareceu na contagem sumiu do estoque — mas o sistema não tem como
+ * saber se foi consumido sem baixa, se estragou, ou se alguém errou o lançamento. As
+ * três coisas produzem a mesma falta e significam coisas opostas para o negócio.
+ *
+ * Chamar isso de "quebra" (ou de perda) era afirmar prejuízo sem prova, e inflava o
+ * número que a gerência usa para decidir. O termo certo é FALTA: o que o sistema
+ * sabe é que faltou. Quanto disso foi perda de verdade, só o motivo da baixa diz —
+ * e é por isso que a baixa passou a exigir motivo (ver src/motivos.js).
+ */
+function calcular() {
+  let falta = 0;
+  let sobra = 0;
+  let comDiferenca = 0;
+  for (const p of listaAtual()) {
+    const dif = valorContado(p) - Number(p.estoqueAtual || 0);
+    if (Math.abs(dif) < 0.0005) continue;
+    comDiferenca += 1;
+    const valor = dif * Number(p.custoMedio || 0);
+    if (valor < 0) falta += valor;
+    else sobra += valor;
+  }
+  return { falta, sobra, liquido: falta + sobra, comDiferenca };
+}
+
+/**
+ * Etiquetas que o sistema considera em circulação para um produto e que NÃO foram
+ * bipadas. É o coração do aviso "tiraram 10 mas faltam 12": o sistema aponta as
+ * duas unidades que ninguém encontrou, com nome, validade e valor.
+ */
+function naoEncontradas(productId) {
+  return estado.etiquetas.filter(
+    (l) => l.productId === productId && !l.baixaEm && !lidas[l.id]
+  );
+}
+
+/** Produtos que foram bipados nesta contagem. */
+function produtosBipados() {
+  return [...new Set(Object.values(lidas).map((l) => l.productId))];
+}
+
+function valorDaEtiqueta(etiqueta) {
+  if (Number(etiqueta.valorEtiqueta) > 0) return Number(etiqueta.valorEtiqueta);
+  const produto = estado.produtos.find((p) => p.id === etiqueta.productId);
+  const custo = Number(etiqueta.custoUnitario || (produto ? produto.custoMedio : 0) || 0);
+  return Number(etiqueta.pesoQuantidade || 0) * custo;
+}
+
+/** Registra uma leitura. Devolve texto para o retorno na tela. */
+async function registrarLeitura(codigo) {
+  let etiqueta = null;
+  try {
+    const r = await api.post("/api/labels/ler", { codigo });
+    etiqueta = r.etiqueta;
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  }
+
+  if (lidas[etiqueta.id]) {
+    toast(`${nomeParaEtiqueta(etiqueta)} já foi contada nesta leitura.`, "warn");
+    return;
+  }
+
+  // Item que saiu (posto, tela ou contagem) e está aqui: pergunta quanto sobrou antes de contar.
+  if (etiqueta.baixaEm) {
+    perguntarRetorno(etiqueta);
+    return;
+  }
+
+  lidas[etiqueta.id] = etiqueta;
+
+  // Primeira leitura do produto: o contado passa a ser construído pelas etiquetas,
+  // e não mais herdado do que o sistema achava que tinha.
+  if (porScan[etiqueta.productId] === undefined) porScan[etiqueta.productId] = 0;
+  porScan[etiqueta.productId] += Number(etiqueta.pesoQuantidade || 0);
+  contado[etiqueta.productId] = porScan[etiqueta.productId];
+
+  toast(`✓ ${nomeParaEtiqueta(etiqueta)} · ${qtdBR(etiqueta.pesoQuantidade || 0)}`);
+  render();
+}
+
+/**
+ * Pergunta quanto sobrou de um item que já tinha saído. A porcentagem é sobre a
+ * quantidade PADRÃO da etiqueta (a garrafa cheia), não sobre o que estava nela antes.
+ * Escolher uma porcentagem devolve o item ao estoque e ele passa a contar.
+ */
+function perguntarRetorno(etiqueta) {
+  const padrao = Number(etiqueta.pesoPadrao) || Number(etiqueta.pesoQuantidade) || 0;
+  const saiu = [etiqueta.baixaMotivoNome, etiqueta.baixaPor ? `por ${etiqueta.baixaPor}` : ""]
+    .filter(Boolean)
+    .join(" ");
+
+  const caixa = document.createElement("div");
+  caixa.style.cssText =
+    "position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:999;";
+  caixa.innerHTML = `
+    <div class="card" style="max-width:440px;width:92%;">
+      <div class="font-display" style="margin-bottom:6px;">${esc(nomeParaEtiqueta(etiqueta))}</div>
+      <div class="subtle" style="margin-bottom:14px;">
+        Este item saiu do estoque${saiu ? ` (${esc(saiu)})` : ""}. Está aqui? Quanto sobrou?
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${[20, 40, 60, 80, 100].map((p) => `<button type="button" class="btn btn-outline" data-pct="${p}">${p}%</button>`).join("")}
+      </div>
+      <div class="subtle" style="margin-top:10px;">Quantidade padrão: ${qtdBR(padrao)}</div>
+      <button type="button" class="btn btn-ghost" data-cancelar style="margin-top:14px;">Não está aqui: deixar fora</button>
+    </div>`;
+  document.body.appendChild(caixa);
+
+  const fechar = () => caixa.remove();
+  caixa.querySelector("[data-cancelar]").addEventListener("click", fechar);
+  caixa.querySelectorAll("[data-pct]").forEach((botao) =>
+    botao.addEventListener("click", async () => {
+      botao.disabled = true;
+      try {
+        const r = await api.post(`/api/labels/${etiqueta.id}/retornar`, { percentual: Number(botao.dataset.pct) });
+        fechar();
+        contarRetorno(r.etiqueta);
+      } catch (err) {
+        toast(err.message, "error");
+        botao.disabled = false;
+      }
+    })
+  );
+}
+
+/** Conta o item depois que ele voltou ao estoque, com a quantidade que sobrou. */
+function contarRetorno(atualizada) {
+  const i = estado.etiquetas.findIndex((e) => e.id === atualizada.id);
+  if (i >= 0) estado.etiquetas[i] = atualizada;
+  lidas[atualizada.id] = atualizada;
+  if (porScan[atualizada.productId] === undefined) porScan[atualizada.productId] = 0;
+  porScan[atualizada.productId] += Number(atualizada.pesoQuantidade || 0);
+  contado[atualizada.productId] = porScan[atualizada.productId];
+  toast(`✓ ${nomeParaEtiqueta(atualizada)} voltou ao estoque · ${qtdBR(atualizada.pesoQuantidade || 0)}`);
+  render();
+}
+
+function pararCamera() {
+  if (camera) {
+    camera.parar();
+    camera = null;
+  }
+}
+
+async function ligarCamera() {
+  if (camera || abrindoCamera) return;
+  abrindoCamera = true;
+  erroCamera = null;
+  try {
+    camera = await abrirCamera({
+      video: videoDaCamera(),
+      aoLer: (codigo) => registrarLeitura(codigo),
+      aoErro: (e) => {
+        erroCamera = e.texto;
+        camera = null;
+      },
+    });
+  } finally {
+    abrindoCamera = false;
+  }
+  render();
+}
+
+/** Bloco da leitura por câmera, com o retorno do que foi bipado. */
+/* --------------------- A escuta do leitor --------------------- */
+
+function focarLeitor({ respeitarQuemDigita = false } = {}) {
+  const campo = el("c_codigo");
+  if (!campo) return;
+
+  if (respeitarQuemDigita) {
+    const agora = document.activeElement;
+    const escrevendo =
+      agora &&
+      agora !== campo &&
+      (agora.tagName === "INPUT" || agora.tagName === "TEXTAREA" || agora.isContentEditable);
+    if (escrevendo) return;
+  }
+
+  try {
+    campo.focus({ preventScroll: true });
+  } catch {
+    campo.focus();
+  }
+}
+
+/**
+ * Liga a escuta uma vez só.
+ *
+ * `render()` roda a cada leitura, e ligar de novo a cada desenho acumularia
+ * ouvintes: a segunda etiqueta seria registrada duas vezes, a terceira três. A
+ * guarda abaixo é o que impede isso — e é um erro que não aparece em teste
+ * manual rápido, porque a trava de duplicata esconde o sintoma até alguém
+ * limpar as leituras.
+ */
+function ligarLeitor() {
+  if (escuta) return;
+
+  escuta = leitor.ligar({
+    campoDoLeitor: "c_codigo",
+
+    /**
+     * Só ouve enquanto a aba da contagem está na frente. Sem isso, bipar numa
+     * etiqueta durante o porcionamento entraria numa contagem que a pessoa
+     * abriu e deixou para trás.
+     */
+    ativo: () => {
+      const secao = el("tab-contagem");
+      return Boolean(secao && !secao.hidden);
+    },
+
+    aoLer(codigo) {
+      limparCampo();
+      registrarLeitura(codigo);
+    },
+
+    /**
+     * Enter com algo que não tem cara de etiqueta nossa. Vai para o servidor do
+     * mesmo jeito: ele recusa com uma explicação de verdade — etiqueta de outra
+     * casa, código que não existe, etiqueta já excluída —, muito melhor que um
+     * "código inválido" decidido aqui sem saber de nada.
+     */
+    aoTexto(cru) {
+      limparCampo();
+      registrarLeitura(cru);
+    },
+  });
+
+  /**
+   * O aviso de foco perdido. Ver `semFoco` lá em cima para o porquê: sem ele, a
+   * leitura some em silêncio e o leitor pisca verde.
+   */
+  window.addEventListener("blur", () => {
+    semFoco = true;
+    pintarAvisoDeFoco();
+  });
+  window.addEventListener("focus", () => {
+    semFoco = false;
+    pintarAvisoDeFoco();
+    focarLeitor({ respeitarQuemDigita: true });
+  });
+}
+
+/**
+ * Mexe só no aviso, sem redesenhar a tela inteira.
+ *
+ * `render()` aqui seria tentador e errado: perder e recuperar o foco acontece a
+ * cada toque no tablet, e redesenhar a contagem a cada toque apagaria o que a
+ * pessoa está digitando num campo de quantidade.
+ */
+function pintarAvisoDeFoco() {
+  const secao = el("tab-contagem");
+  if (!secao || secao.hidden) return;
+  const existente = el("c_focar");
+  if (semFoco === Boolean(existente)) return;
+  render();
+}
+
+function limparCampo() {
+  const campo = el("c_codigo");
+  if (campo) campo.value = "";
+}
+
+function painelHTML() {
+  const s = suporteCamera();
+  const bipados = produtosBipados();
+  const total = Object.keys(lidas).length;
+
+  const faltantes = bipados
+    .map((id) => ({ produto: estado.produtos.find((p) => p.id === id), faltando: naoEncontradas(id) }))
+    .filter((x) => x.produto && x.faltando.length > 0);
+
+  const valorFaltante = faltantes.reduce(
+    (s2, f) => s2 + f.faltando.reduce((s3, l) => s3 + valorDaEtiqueta(l), 0),
+    0
+  );
+
+  return `
+    <div class="card" style="margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <div class="font-display" style="font-size:13px;">🔫 Contar bipando a etiqueta</div>
+        <div style="display:flex;gap:8px;">
+          ${total > 0 ? `<button type="button" class="btn btn-outline btn-sm" id="c_limparScan">limpar leituras</button>` : ""}
+        </div>
+      </div>
+
+      ${semFoco ? `
+        <div class="msg error c-semfoco" id="c_focar" style="margin-top:10px;cursor:pointer;">
+          <strong>Clique aqui antes de bipar.</strong> Esta janela não está em primeiro plano,
+          e o leitor escreve fora dela — a leitura se perde sem aviso nenhum.
+        </div>` : ""}
+
+      <!--
+        O CAMPO DO LEITOR FICA EM PRIMEIRO LUGAR E COM FOCO AUTOMÁTICO.
+
+        Ele não é "onde digitar": é onde o leitor escreve. A contagem é cheia de
+        campos de quantidade, e sem um alvo declarado a escuta teria que ser
+        global — aceitando como leitura os dígitos de "12,5 kg" que a pessoa
+        está digitando, e pior, consumindo teclas que deveriam chegar ao campo.
+        Ver o comentario de "ligar" em js/leitor.js.
+      -->
+      <label class="field c-leitor" style="margin:12px 0 0;">
+        <span>Passe a etiqueta no leitor</span>
+        <input id="c_codigo" placeholder="bipe aqui — ou digite o código impresso"
+               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+               inputmode="text"/>
+      </label>
+      <div class="subtle" style="margin-top:6px;">
+        Leitor USB ou Bluetooth, sem instalar nada: para o navegador ele é um teclado.
+        Cada etiqueta conta uma vez — passar duas vezes não soma.
+      </div>
+
+      <!--
+        A CÂMERA FICA, MAS RECOLHIDA.
+
+        Ela funciona neste computador (localhost) e funcionaria em https. No
+        tablet, pelo endereço da rede, o navegador bloqueia — e isso não tem
+        conserto do nosso lado. Deixá-la como botão principal era prometer um
+        caminho que não existe na cozinha.
+      -->
+      <details style="margin-top:12px;" ${camera ? "open" : ""}>
+        <summary class="subtle" style="cursor:pointer;">📷 usar a câmera em vez do leitor</summary>
+        <div style="margin-top:10px;display:flex;gap:8px;">
+          ${camera
+            ? `<button type="button" class="btn btn-outline btn-sm" id="c_camOff">parar a câmera</button>`
+            : `<button type="button" class="btn btn-dark btn-sm" id="c_camOn" ${s.ok ? "" : "disabled"}>abrir a câmera</button>`}
+        </div>
+        ${!s.ok ? `<div class="msg warn" style="margin-top:10px;">${esc(s.texto)}</div>` : ""}
+        ${erroCamera ? `<div class="msg error" style="margin-top:10px;">${esc(erroCamera)}</div>` : ""}
+        <div style="margin-top:10px;${camera ? "" : "display:none;"}">
+          <div id="c_camBox"></div>
+          <div class="subtle" style="margin-top:6px;">
+            Aponte para o QR da etiqueta. Cada etiqueta conta uma vez.
+          </div>
+        </div>
+      </details>
+
+      ${total === 0 ? `<div class="subtle">Nenhuma etiqueta bipada ainda.</div>` : `
+        <div style="border-top:1px solid var(--line-suave);margin-top:8px;padding-top:10px;">
+          <div class="font-display" style="font-size:12px;margin-bottom:6px;">
+            ${total} etiqueta(s) bipada(s)
+          </div>
+          ${bipados.map((id) => {
+            const p = estado.produtos.find((x) => x.id === id);
+            const quantas = Object.values(lidas).filter((l) => l.productId === id).length;
+            return `<div class="cart-row">
+              <span>${esc(p ? p.nome : id)}
+                <span class="subtle">· ${quantas} etiqueta(s) · ${qtdBR(porScan[id] || 0)} ${esc(p ? p.unidade : "")}</span>
+              </span>
+            </div>`;
+          }).join("")}
+          <div style="margin-top:8px;">
+            ${Object.values(lidas).map((l) => `
+              <button type="button" class="chip" data-tirarlida="${l.id}" title="Tirar esta leitura">
+                ${esc(nomeParaEtiqueta(l))} #${esc(l.id)} ✕</button>`).join(" ")}
+          </div>
+        </div>`}
+
+      ${faltantes.length === 0 ? "" : `
+        <div class="msg warn" style="margin-top:12px;">
+          <strong>${faltantes.reduce((s2, f) => s2 + f.faltando.length, 0)} etiqueta(s) não apareceram
+          na contagem</strong>, valendo ${brl(valorFaltante)}. O sistema diz que estão em
+          circulação, mas nenhuma foi bipada — ou saíram sem baixa, ou ainda estão por contar.
+          ${faltantes.map((f) => `
+            <div style="margin-top:6px;">
+              <div><strong>${esc(f.produto.nome)}</strong> — ${f.faltando.length} faltando</div>
+              ${f.faltando.slice(0, 8).map((l) => `
+                <div class="subtle">#${esc(l.id)} · ${qtdBR(l.pesoQuantidade || 0)} ${esc(l.unidade || "")}
+                  · vence ${formatBR(l.validade)} · ${brl(valorDaEtiqueta(l))}</div>`).join("")}
+              ${f.faltando.length > 8 ? `<div class="subtle">e mais ${f.faltando.length - 8}…</div>` : ""}
+            </div>`).join("")}
+        </div>`}
+    </div>`;
+}
+
+/**
+ * A barra de salas. Cada botão traz quantos itens estão guardados ali, porque é
+ * essa informação que faz alguém escolher por onde começar a contar.
+ *
+ * "Sem local" aparece só quando existe: são as etiquetas de antes desta
+ * mudança. Mostrar um botão vazio para uma pendência que não existe seria
+ * inventar trabalho.
+ */
+function seletorDeLocalHTML() {
+  const ativas = estado.etiquetas.filter((e) => !e.baixaEm);
+  const conta = (id) => ativas.filter((e) => (e.localId || "") === id).length;
+  const semLocal = conta("");
+
+  const botao = (valor, rotulo, quantos) => `
+    <button type="button" class="chip ${localEscolhido === valor ? "active" : ""}" data-local="${esc(valor)}">
+      ${esc(rotulo)}${quantos === null ? "" : ` <span class="subtle">(${quantos})</span>`}
+    </button>`;
+
+  return `
+    <div style="margin-bottom:10px;">
+      <div class="subtle" style="margin-bottom:6px;font-size:12px;">
+        ${localEscolhido
+          ? "Contando <strong>uma sala</strong> — só o que está aqui pode sair do estoque ao fechar."
+          : "Contando a <strong>casa inteira</strong>. Escolha uma sala para contar uma de cada vez."}
+      </div>
+      <div class="chip-group">
+        ${botao("", "Casa inteira", ativas.length)}
+        ${estado.locais.map((l) => botao(l.id, l.nome, conta(l.id))).join("")}
+        ${semLocal > 0 ? botao("sem", "Sem local definido", semLocal) : ""}
+      </div>
+    </div>`;
+}
+
+export function render() {
+  const alvo = el("tab-contagem");
+
+  if (estado.produtos.length === 0) {
+    alvo.innerHTML = `<div class="empty">${simbolo()}
+      <div class="big">Cadastre um produto primeiro</div>
+      <div>Vá em "Produtos" para adicionar itens ao catálogo.</div></div>`;
+    return;
+  }
+
+  // Só mostra categoria que tem produto: chip vazio na cozinha só atrapalha
+  const comProduto = new Set(estado.produtos.map((p) => p.categoriaId).filter(Boolean));
+  const categorias = ["todos", ...estado.categorias.filter((c) => comProduto.has(c.id)).map((c) => c.id)];
+  const lista = listaAtual();
+
+  alvo.innerHTML = `
+    <h2 class="section">🧮 Contagem de estoque</h2>
+    <div class="subtle" style="margin-bottom:14px;">
+      O que faltar não é automaticamente prejuízo: pode ser consumo que ninguém deu baixa,
+      perda, ou erro de lançamento. Por isso a coluna se chama <strong>falta</strong>, e não
+      quebra — o que o sistema sabe é que faltou.
+    </div>
+    ${painelHTML()}
+    ${seletorDeLocalHTML()}
+    <div class="chip-group" style="margin-bottom:14px;">
+      ${categorias.map((c) =>
+        `<button type="button" class="chip ${categoria === c ? "active" : ""}" data-cat="${esc(c)}">${esc(nomeCategoria(c))}</button>`
+      ).join("")}
+    </div>
+
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple">
+        <thead><tr>
+          <th>Produto</th><th class="num">Sistema</th><th>Contado</th>
+          <th class="num">Diferença</th><th class="num">Em R$</th>
+        </tr></thead>
+        <tbody>
+          ${lista.map((p) => `
+            <tr>
+              <td>${esc(p.nome)} <span class="subtle">(${esc(p.unidade)})</span></td>
+              <td class="num">${qtdBR(p.estoqueAtual)}</td>
+              <td><input class="qty-input" type="number" min="0" step="any" data-contar="${p.id}"
+                value="${esc(contado[p.id] ?? Number(p.estoqueAtual || 0))}"/></td>
+              <td class="num" id="dif_${p.id}"></td>
+              <td class="num" id="difv_${p.id}"></td>
+            </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="stats" style="grid-template-columns:repeat(3,1fr);margin-top:14px;">
+      <div class="stat" style="border-color:var(--vencida-c);background:var(--vencida-bg);">
+        <div class="num neg" id="c_falta">—</div><div class="lbl neg">Faltando no estoque</div>
+      </div>
+      <div class="stat" style="border-color:var(--fresca-c);background:var(--fresca-bg);">
+        <div class="num pos" id="c_sobra">—</div><div class="lbl pos">Sobra apurada</div>
+      </div>
+      <div class="stat" style="border-color:var(--ink);background:var(--surface);">
+        <div class="num" id="c_itens">—</div><div class="lbl" style="color:var(--muted2);">Itens com diferença</div>
+      </div>
+    </div>
+
+    <label class="field" style="margin-top:6px;"><span>Observação (opcional)</span>
+      <input id="c_obs" value="${esc(observacao)}" placeholder="Ex: contagem semanal da câmara fria"/></label>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-primary" id="c_fecharEtiqueta">
+        ✓ Fechar contagem por etiqueta</button>
+      <button type="button" class="btn btn-outline" id="c_finalizar">
+        fechar pela quantidade digitada</button>
+    </div>
+    <div class="subtle" style="margin-top:8px;">
+      <strong>Fechar por etiqueta</strong> é o caminho certo: o que foi bipado fica no estoque,
+      o que não foi sai — cada unidade com nome, origem e valor. O outro botão continua
+      existindo para o caso de contar no olho, sem bipar, e só ajusta quantidades.
+    </div>
+    <div id="c_msg" style="margin-top:12px;"></div>
+
+    <h3 class="section" style="font-size:13px;color:var(--muted);text-transform:uppercase;margin-top:26px;">Últimas contagens</h3>
+    ${estado.contagens.length === 0 ? `<div class="subtle">Nenhuma contagem realizada ainda.</div>` :
+      estado.contagens.slice(0, 6).map((c) => `
+        <div class="plain-row">
+          <div>
+            <div class="name">${esc(c.categoria)}</div>
+            <div class="meta">${esc(c.responsavel)} · ${c.itens.length} itens · ${dataHoraBR(c.createdAt)}
+              ${c.itensComDiferenca ? ` · ${c.itensComDiferenca} com diferença` : ""}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <div style="text-align:right;">
+              <div class="name ${Number(c.totalDiferencaValor) < 0 ? "neg" : "pos"}">${brl(c.totalDiferencaValor)}</div>
+              <div class="meta">${Number(c.totalFaltaValor ?? c.totalQuebraValor)
+                ? `falta ${brl(c.totalFaltaValor ?? c.totalQuebraValor)}`
+                : "sem diferença"}</div>
+            </div>
+            ${estado.pode("contagem.excluir")
+              ? `<button type="button" class="icon-btn danger" data-excluircont="${c.id}"
+                   title="Excluir contagem e desfazer os ajustes">🗑</button>`
+              : ""}
+          </div>
+        </div>`).join("")}
+  `;
+
+  /* ---- leitura por câmera ---- */
+  const botaoOn = el("c_camOn");
+  if (botaoOn) botaoOn.addEventListener("click", ligarCamera);
+  const botaoOff = el("c_camOff");
+  if (botaoOff) botaoOff.addEventListener("click", () => { pararCamera(); render(); });
+  const botaoLimpar = el("c_limparScan");
+  if (botaoLimpar) {
+    botaoLimpar.addEventListener("click", () => {
+      Object.keys(lidas).forEach((k) => delete lidas[k]);
+      Object.keys(porScan).forEach((k) => { delete porScan[k]; delete contado[k]; });
+      render();
+    });
+  }
+  /* ---- o leitor de mão ---- */
+  ligarLeitor();
+
+  const avisoFoco = el("c_focar");
+  if (avisoFoco) avisoFoco.addEventListener("click", () => focarLeitor());
+
+  /**
+   * O FOCO VOLTA PARA O CAMPO DO LEITOR A CADA DESENHO.
+   *
+   * Cada leitura redesenha a tela, e redesenhar destrói o campo e cria outro —
+   * sem isso, a primeira etiqueta funcionaria e a segunda cairia no vazio. Foi
+   * assim que a tela ficou "lendo só a primeira" por um tempo.
+   *
+   * Só quando ninguém está digitando em outro campo: roubar o foco de quem está
+   * escrevendo uma quantidade seria pior que não ter foco nenhum.
+   */
+  focarLeitor({ respeitarQuemDigita: true });
+  alvo.querySelectorAll("[data-tirarlida]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const etiqueta = lidas[b.dataset.tirarlida];
+      if (!etiqueta) return;
+      delete lidas[etiqueta.id];
+      porScan[etiqueta.productId] = Math.max(
+        0,
+        (porScan[etiqueta.productId] || 0) - Number(etiqueta.pesoQuantidade || 0)
+      );
+      // Sem nenhuma leitura sobrando, o produto volta a ser digitado à mão
+      if (!Object.values(lidas).some((l) => l.productId === etiqueta.productId)) {
+        delete porScan[etiqueta.productId];
+        delete contado[etiqueta.productId];
+      } else {
+        contado[etiqueta.productId] = porScan[etiqueta.productId];
+      }
+      render();
+    })
+  );
+  // Devolve o <video> para o lugar dele sem interromper o fluxo
+  const caixa = el("c_camBox");
+  if (caixa && camera && videoEl) {
+    caixa.appendChild(videoEl);
+    videoEl.play().catch(() => {});
+  }
+
+  alvo.querySelectorAll("[data-cat]").forEach((b) =>
+    b.addEventListener("click", () => { categoria = b.dataset.cat; render(); })
+  );
+  alvo.querySelectorAll("[data-local]").forEach((b) =>
+    b.addEventListener("click", () => {
+      /**
+       * Trocar de sala no meio da contagem LIMPA o que já foi bipado.
+       *
+       * Sem isso, o que foi lido na câmara fria continuaria marcado ao passar
+       * para o estoque seco — e ao fechar, as etiquetas da câmara contariam como
+       * "encontradas no seco". Perder o bipado é chato; misturar duas salas numa
+       * contagem só é o defeito que faz mercadoria sumir do sistema.
+       */
+      const trocando = b.dataset.local !== localEscolhido;
+      const temBipado = Object.keys(lidas).length > 0;
+      if (trocando && temBipado) {
+        if (!confirm(
+          `Trocar de local vai limpar as ${Object.keys(lidas).length} etiquetas já bipadas.\n\n` +
+          "Uma contagem é de uma sala só — misturar duas daria baixa errada. Continuar?"
+        )) return;
+        Object.keys(lidas).forEach((k) => delete lidas[k]);
+        Object.keys(porScan).forEach((k) => delete porScan[k]);
+      }
+      localEscolhido = b.dataset.local;
+      render();
+    })
+  );
+  alvo.querySelectorAll("[data-contar]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      contado[inp.dataset.contar] = inp.value;
+      atualizarLinha(inp.dataset.contar);
+      atualizarTotais();
+    })
+  );
+  el("c_obs").addEventListener("input", (e) => { observacao = e.target.value; });
+
+  alvo.querySelectorAll("[data-excluircont]").forEach((b) =>
+    b.addEventListener("click", () => excluirContagem(b))
+  );
+  el("c_finalizar").addEventListener("click", () => finalizar(el("c_finalizar")));
+  el("c_fecharEtiqueta").addEventListener("click", () => fecharPorEtiqueta(el("c_fecharEtiqueta")));
+
+  lista.forEach((p) => atualizarLinha(p.id));
+  atualizarTotais();
+}
+
+function atualizarLinha(id) {
+  const produto = estado.produtos.find((p) => p.id === id);
+  if (!produto) return;
+  const celulaQtd = el(`dif_${id}`);
+  const celulaValor = el(`difv_${id}`);
+  if (!celulaQtd) return;
+
+  const dif = valorContado(produto) - Number(produto.estoqueAtual || 0);
+  if (Math.abs(dif) < 0.0005) {
+    celulaQtd.textContent = "—";
+    celulaQtd.className = "num";
+    celulaValor.textContent = "—";
+    celulaValor.className = "num";
+    return;
+  }
+  const valor = dif * Number(produto.custoMedio || 0);
+  const classe = `num ${dif < 0 ? "neg" : "pos"}`;
+  celulaQtd.textContent = `${dif > 0 ? "+" : ""}${qtdBR(dif)}`;
+  celulaQtd.className = classe;
+  celulaValor.textContent = brl(valor);
+  celulaValor.className = classe;
+}
+
+function atualizarTotais() {
+  const { falta, sobra, comDiferenca } = calcular();
+  el("c_falta").textContent = brl(falta);
+  el("c_sobra").textContent = brl(sobra);
+  el("c_itens").textContent = comDiferenca;
+}
+
+/**
+ * FECHAR A CONTAGEM PELO QUE FOI BIPADO.
+ *
+ * O que foi bipado fica; o que não foi, sai. Antes de qualquer baixa, a tela mostra a
+ * LISTA do que não apareceu, com valor — porque a contagem baixa dezenas de etiquetas
+ * de uma vez e não tem desfazer simples. Ver a lista depois não serviria de nada.
+ *
+ * O motivo é escolhido em bloco, com o padrão em CONSUMO: o caso comum é alguém ter
+ * pegado e esquecido de bipar. Chamar tudo de perda inflaria o desperdício com o que
+ * foi vendido — e é justamente essa confusão que o sistema existe para desfazer.
+ */
+async function fecharPorEtiqueta(botao) {
+  botao.disabled = true;
+  try {
+    const bipadas = Object.keys(lidas);
+    /** O escopo viaja junto: sem ele o servidor baixaria o que está nas outras salas. */
+    const escopo = localEscolhido ? { localId: localEscolhido } : {};
+    const previa = await api.post("/api/contagens/por-etiqueta", { bipadas, confirmar: false, ...escopo });
+
+    if (previa.sumidas.length === 0) {
+      if (!confirm(`Todas as ${previa.encontradas} etiquetas foram encontradas. Fechar a contagem?`)) {
+        botao.disabled = false;
+        return;
+      }
+      await api.post("/api/contagens/por-etiqueta", { bipadas, confirmar: true, ...escopo });
+      await recarregar();
+      toast("Contagem fechada. Estoque bate com o que foi bipado.");
+      return;
+    }
+
+    const escolha = await perguntarSumidas(previa);
+    if (!escolha) {
+      botao.disabled = false;
+      return;
+    }
+
+    const r = await api.post("/api/contagens/por-etiqueta", {
+      bipadas,
+      confirmar: true,
+      ...escopo,
+      motivoPadrao: escolha.motivoPadrao,
+      motivosPorEtiqueta: escolha.motivosPorEtiqueta,
+      observacao: escolha.observacao,
+    });
+
+    Object.keys(lidas).forEach((k) => delete lidas[k]);
+    Object.keys(porScan).forEach((k) => delete porScan[k]);
+    await recarregar();
+    toast(
+      `Contagem fechada: ${r.encontradas} em estoque, ${r.sumidas} baixadas (${brl(r.valorSumido)}).`,
+      r.sumidas > 0 ? "warn" : "ok"
+    );
+  } catch (err) {
+    el("c_msg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/**
+ * A tela do que não apareceu.
+ *
+ * Mostra tudo com valor e deixa marcar exceções — porque o padrão (consumo) está certo
+ * para a maioria, mas o que estragou precisa ser apontado, senão o relatório de perdas
+ * subestima o desperdício e ninguém descobre que a câmara está com defeito.
+ */
+function perguntarSumidas(previa) {
+  return new Promise((resolver) => {
+    const anterior = document.getElementById("sumidas-dialogo");
+    if (anterior) anterior.remove();
+
+    const caixa = document.createElement("div");
+    caixa.id = "sumidas-dialogo";
+    caixa.className = "motivo-fundo no-print";
+    caixa.innerHTML = `
+      <div class="motivo-cartao" style="max-width:560px;">
+        <div class="motivo-titulo">${previa.sumidas.length} etiqueta(s) não apareceram</div>
+        <div class="motivo-sub">
+          ${brl(previa.valorSumido)} que vão sair do estoque. ${previa.encontradas} etiqueta(s)
+          bipadas continuam nele.
+        </div>
+
+        <label class="field" style="margin-top:14px;"><span>O que aconteceu com elas?</span>
+          <select id="sm_padrao">
+            <option value="consumo">🍽 Consumo — alguém pegou e esqueceu de bipar</option>
+            <option value="estragou">🤢 Estragou</option>
+            <option value="venceu">📅 Venceu</option>
+            <option value="sobra-producao">🥕 Sobra de produção</option>
+          </select>
+        </label>
+        <div class="subtle" style="margin:-8px 0 12px;">
+          Vale para todas. Marque abaixo as que tiveram destino diferente.
+        </div>
+
+        <div style="max-height:280px;overflow-y:auto;border-top:1px solid var(--line-suave);padding-top:10px;">
+          ${previa.sumidas.map((e) => `
+            <div class="cart-row">
+              <span style="min-width:0;">
+                ${esc(nomeParaEtiqueta(e))}
+                <span class="subtle">· ${qtdBR(e.pesoQuantidade || 0)} ${esc(e.unidade || "")}
+                  · ${brl(e.valor)} · #${esc(e.id)}${e.numeroNF ? ` · NF ${esc(e.numeroNF)}` : ""}</span>
+              </span>
+              <select data-sumida="${esc(e.id)}" class="chip" style="max-width:130px;">
+                <option value="">padrão</option>
+                <option value="estragou">estragou</option>
+                <option value="venceu">venceu</option>
+                <option value="consumo">consumo</option>
+              </select>
+            </div>`).join("")}
+        </div>
+
+        <label class="field" style="margin-top:12px;"><span>Observação (opcional)</span>
+          <input id="sm_obs" maxlength="200" placeholder="ex: contagem do fim do mês"/></label>
+
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <button type="button" class="btn btn-primary" id="sm_confirmar">
+            Baixar ${previa.sumidas.length} e fechar</button>
+          <button type="button" class="btn btn-ghost" id="sm_cancelar">cancelar</button>
+        </div>
+      </div>`;
+    document.body.appendChild(caixa);
+
+    const fechar = (resposta) => {
+      caixa.remove();
+      resolver(resposta);
+    };
+    el("sm_cancelar").addEventListener("click", () => fechar(null));
+    el("sm_confirmar").addEventListener("click", () => {
+      const motivosPorEtiqueta = {};
+      caixa.querySelectorAll("[data-sumida]").forEach((sel) => {
+        if (sel.value) motivosPorEtiqueta[sel.dataset.sumida] = sel.value;
+      });
+      fechar({
+        motivoPadrao: el("sm_padrao").value,
+        motivosPorEtiqueta,
+        observacao: el("sm_obs").value.trim(),
+      });
+    });
+  });
+}
+
+async function finalizar(botao) {
+  const lista = listaAtual();
+  const { falta, comDiferenca } = calcular();
+
+  if (comDiferenca > 0) {
+    const texto = `Esta contagem vai ajustar ${comDiferenca} produto(s)` +
+      (falta < 0 ? ` e registrar ${brl(falta)} de falta` : "") +
+      `.\n\nConfirma?`;
+    if (!confirm(texto)) return;
+  }
+
+  botao.disabled = true;
+  try {
+    const resposta = await api.post("/api/contagens", {
+      categoria: nomeCategoria(categoria),
+      observacao,
+      itens: lista.map((p) => ({ productId: p.id, quantidadeContada: valorContado(p) })),
+    });
+    Object.keys(contado).forEach((k) => delete contado[k]);
+    observacao = "";
+    await recarregar();
+    const r = resposta.registro;
+    toast(
+      r.itensComDiferenca === 0
+        ? "Contagem salva — estoque estava correto."
+        : `Contagem salva. ${r.itensComDiferenca} ajuste(s), falta de ${brl(r.totalFaltaValor ?? r.totalQuebraValor)}.`,
+      Number(r.totalFaltaValor ?? r.totalQuebraValor) < 0 ? "warn" : "ok"
+    );
+  } catch (err) {
+    el("c_msg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/**
+ * Excluir contagem DESFAZ os ajustes dela. O aviso é explícito por isso: o
+ * estoque volta ao que era antes daquela contagem, e o estorno fica no livro.
+ */
+async function excluirContagem(botao) {
+  const contagem = estado.contagens.find((c) => c.id === botao.dataset.excluircont);
+  const quantos = contagem.itensComDiferenca || 0;
+
+  const texto =
+    `Excluir a contagem de ${dataHoraBR(contagem.createdAt)}?\n\n` +
+    (quantos > 0
+      ? `Isso DESFAZ o ajuste de ${quantos} produto(s): o estoque volta ao que era antes,` +
+        ` e a falta de ${brl(contagem.totalFaltaValor ?? contagem.totalQuebraValor)} deixa de valer.\n\n`
+      : `Essa contagem não mudou estoque nenhum.\n\n`) +
+    `O estorno fica registrado no seu nome.`;
+
+  if (!confirm(texto)) return;
+
+  botao.disabled = true;
+  try {
+    const r = await api.del(`/api/contagens/${contagem.id}`);
+    await recarregar();
+    toast(
+      r.desfeitos > 0
+        ? `Contagem excluída e ${r.desfeitos} ajuste(s) desfeitos.`
+        : "Contagem excluída."
+    );
+  } catch (err) {
+    botao.disabled = false;
+    toast(err.message, "error");
+  }
+}

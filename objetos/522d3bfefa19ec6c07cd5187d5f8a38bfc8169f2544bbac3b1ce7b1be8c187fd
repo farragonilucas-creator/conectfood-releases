@@ -1,0 +1,921 @@
+"use strict";
+
+const express = require("express");
+const auth = require("../auth");
+const qr = require("../qr");
+const impressora = require("../impressora");
+const porcionamento = require("../porcionamento");
+const motivos = require("../motivos");
+const { imprimirOuEnfileirar } = require("../imprimir-ou-enfileirar");
+const { usar } = require("../dados");
+const local = require("../local");
+const { rota } = require("../rota");
+const { uid, agora, hojeISO, texto, num, qtd } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+const DATA_VALIDA = /^\d{4}-\d{2}-\d{2}$/;
+
+function somarDias(dataISO, dias) {
+  const d = new Date(`${dataISO}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + num(dias));
+  return d.toISOString().slice(0, 10);
+}
+
+router.get(
+  "/",
+  rota(async (req, res) => {
+    res.json(await usar().etiquetas.listar({ limite: num(req.query.limite, 500) }));
+  })
+);
+
+/**
+ * A validade é calculada no servidor a partir do cadastro do produto — o
+ * navegador não decide data de vencimento, nem quem foi o responsável.
+ * Se `baixarEstoque` vier marcado e houver peso, a manipulação também sai do estoque.
+ */
+/**
+ * Criar etiqueta à mão. Quem tem a permissão cria direto. Quem não tem (chef ou
+ * funcionário sem o perfil) pode criar digitando a SENHA DO ADMINISTRADOR, em vez de
+ * receber uma recusa seca. A senha é conferida aqui; a tela só pede e repete o envio.
+ */
+function exigirCriarOuSenhaAdmin(req, res, proximo) {
+  const permissoes = (req.usuario && req.usuario.permissoes) || [];
+  if (permissoes.includes("etiquetas.criar") || (req.usuario && req.usuario.id === "admin")) {
+    return proximo();
+  }
+  if (auth.bloqueado(req)) {
+    return res.status(429).json({ error: `Muitas tentativas. Tente de novo em ${auth.minutosParaLiberar(req)} min.` });
+  }
+  const pin = String((req.body || {}).pinAdmin || "").replace(/\D/g, "");
+  if (pin.length < 4) {
+    return res.status(403).json({
+      error: "Sem permissão para adicionar item. Digite a senha do administrador.",
+      precisaSenhaAdmin: true,
+    });
+  }
+  auth
+    .confirmarAdmin(pin)
+    .then((admin) => {
+      if (!admin) {
+        auth.registrarFalha(req);
+        return res.status(403).json({ error: "Senha de administrador incorreta.", precisaSenhaAdmin: true });
+      }
+      req.autorizadoPor = admin.nome;
+      proximo();
+    })
+    .catch(proximo);
+}
+
+router.post(
+  "/",
+  exigirCriarOuSenhaAdmin,
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+    const produto = await dados.produtos.achar(corpo.productId);
+    if (!produto) return res.status(404).json({ error: "Produto não encontrado" });
+    if (produto.ativo === false) return res.status(400).json({ error: "Produto desativado" });
+
+    const dataManipulacao = DATA_VALIDA.test(texto(corpo.dataManipulacao))
+      ? corpo.dataManipulacao
+      : hojeISO();
+    const usarOriginal = corpo.usarOriginal === true;
+    const dias = usarOriginal ? produto.validadeOriginalDias : produto.validadeManipuladaDias;
+    const pesoQuantidade = qtd(num(corpo.pesoQuantidade, 0));
+
+    /** Onde este volume vai ficar. Cai no padrão do produto quando não vier no pedido. */
+    const onde = await local.resolver(dados, corpo.localId, produto);
+    if (onde.erro) return res.status(400).json({ error: onde.erro });
+
+    const etiqueta = {
+      id: uid(),
+      // Etiqueta avulsa é manipulação: aberto ou preparado sem vir de um volume.
+      // Sem tipo explícito a lista central viraria sopa.
+      tipo: "manipulacao",
+      paiId: null,
+      custoUnitario: produto.custoMedio,
+      productId: produto.id,
+      productNome: produto.nome,
+      localId: onde.localId,
+      localNome: onde.localNome,
+      categoria: produto.categoria,
+      conservacao: produto.conservacao,
+      fornecedor: produto.fornecedor,
+      sif: produto.sif,
+      unidade: produto.unidade,
+      lote: texto(corpo.lote) || "—",
+      pesoQuantidade,
+      peso: pesoQuantidade > 0 ? `${pesoQuantidade} ${produto.unidade}` : "—",
+      dataManipulacao,
+      validade: somarDias(dataManipulacao, dias),
+      diasValidade: num(dias),
+      usarOriginal,
+      responsavel: req.usuario.nome, // vem da sessão, não do formulário
+      responsavelId: req.usuario.id,
+      // Quando a senha do administrador liberou a criação, fica registrado quem autorizou.
+      autorizadoPor: req.autorizadoPor || null,
+      baixaEm: null,
+      createdAt: agora(),
+    };
+
+    const resultado = await dados.operacoes.criarEtiqueta({
+      etiqueta,
+      baixarEstoque: corpo.baixarEstoque === true,
+    });
+    if (resultado.erro) return res.status(400).json({ error: resultado.erro });
+
+    // Já vai com o QR: quem acabou de criar quer imprimir agora
+    res.json({
+      ok: true,
+      ...resultado,
+      qrSvg: await qr.svg(resultado.etiqueta.id),
+      qrConteudo: qr.conteudoDoCodigo(resultado.etiqueta.id),
+    });
+  })
+);
+
+/**
+ * Lote de etiquetas.
+ *
+ * A QUANTIDADE É OBRIGATÓRIA porque é ela que define quantas unidades passam a
+ * existir rastreadas: pedir 40 etiquetas é dizer que aquele volume virou 40
+ * porções. Cada etiqueta é uma unidade física, com QR próprio.
+ *
+ * Cada uma gera sua própria movimentação de saída quando baixa estoque. Poderia
+ * ser uma só, somada, mas aí perderíamos justamente o que dá nome ao sistema:
+ * saber qual etiqueta consumiu o quê.
+ */
+router.post(
+  "/lote",
+  exigirCriarOuSenhaAdmin,
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+
+    const quantidade = Math.floor(num(corpo.quantidade, 0));
+    if (!quantidade || quantidade < 1) {
+      return res.status(400).json({
+        error: "Informe quantas etiquetas gerar — é a quantidade que define quantas unidades passam a existir.",
+      });
+    }
+    if (quantidade > 200) {
+      return res.status(400).json({ error: "Máximo de 200 etiquetas por lote." });
+    }
+
+    const produto = await dados.produtos.achar(corpo.productId);
+    if (!produto) return res.status(404).json({ error: "Produto não encontrado" });
+    if (produto.ativo === false) return res.status(400).json({ error: "Produto desativado" });
+
+    const cfg = await dados.config.ler();
+    // O rolo é do sistema, não da tela: ver o comentário em src/impressora.js
+    const rolo = impressora.acharRolo(cfg.rolo).id;
+
+    const dataManipulacao = DATA_VALIDA.test(texto(corpo.dataManipulacao))
+      ? corpo.dataManipulacao
+      : hojeISO();
+    const usarOriginal = corpo.usarOriginal === true;
+    const dias = usarOriginal ? produto.validadeOriginalDias : produto.validadeManipuladaDias;
+    const pesoQuantidade = qtd(num(corpo.pesoQuantidade, 0));
+    const baixarEstoque = corpo.baixarEstoque === true && pesoQuantidade > 0;
+
+    /** Resolvido UMA vez, fora do laço: o lote inteiro nasce no mesmo lugar. */
+    const onde = await local.resolver(dados, corpo.localId, produto);
+    if (onde.erro) return res.status(400).json({ error: onde.erro });
+
+    const criadas = [];
+    const avisos = [];
+    /** Um id por pedido: é o que junta, na tela, as etiquetas criadas juntas. */
+    const grupoId = uid();
+
+    for (let i = 0; i < quantidade; i += 1) {
+      const etiqueta = {
+        id: uid(),
+        tipo: "manipulacao",
+        paiId: null,
+        custoUnitario: produto.custoMedio,
+        productId: produto.id,
+        productNome: produto.nome,
+        localId: onde.localId,
+        localNome: onde.localNome,
+        categoria: produto.categoria,
+        conservacao: produto.conservacao,
+        fornecedor: produto.fornecedor,
+        sif: produto.sif,
+        unidade: produto.unidade,
+        lote: texto(corpo.lote) || "—",
+        pesoQuantidade,
+        peso: pesoQuantidade > 0 ? `${pesoQuantidade} ${produto.unidade}` : "—",
+        dataManipulacao,
+        validade: somarDias(dataManipulacao, dias),
+        diasValidade: num(dias),
+        usarOriginal,
+        tamanho: rolo,
+        rolo,
+        loteEtiquetas: i === 0 ? undefined : undefined,
+        grupoId,
+        indiceNoLote: i + 1,
+        totalDoLote: quantidade,
+        responsavel: req.usuario.nome,
+        responsavelId: req.usuario.id,
+        baixaEm: null,
+        createdAt: agora(),
+      };
+
+      const r = await dados.operacoes.criarEtiqueta({ etiqueta, baixarEstoque });
+      if (r.erro) {
+        // Já criou algumas: devolve o que deu certo em vez de fingir que nada houve
+        return res.status(400).json({
+          error: r.erro,
+          criadas: criadas.length,
+          parcial: criadas.length > 0,
+        });
+      }
+      if (r.aviso) avisos.push(r.aviso);
+      criadas.push(r.etiqueta);
+    }
+
+    // Impressão é opcional: se falhar, as etiquetas já existem e podem ser
+    // reimpressas depois. Não faz sentido desfazer o lote por causa da impressora.
+    // Mesma regra do recebimento: pedir impressão sem impressora configurada
+    // devolve erro, não silêncio.
+    // Uma chamada só para o lote inteiro: rodando na cozinha, isso vira UM trabalho
+    // de impressão com N páginas; rodando no Firebase, vira UMA entrada na fila do
+    // agente. Nos dois casos ninguém imprime de uma em uma. Ver
+    // src/imprimir-ou-enfileirar.js.
+    const impressao =
+      corpo.imprimir === true ? await imprimirOuEnfileirar({ etiquetas: criadas, cfg }) : null;
+
+    res.json({
+      ok: true,
+      quantidade: criadas.length,
+      tamanho: rolo,
+      rolo,
+      etiquetas: criadas,
+      primeiroQr: await qr.svg(criadas[0].id),
+      impressao,
+      aviso: avisos.length ? avisos[avisos.length - 1] : null,
+    });
+  })
+);
+
+/**
+ * QR de várias etiquetas de uma vez.
+ *
+ * A folha de impressão do navegador precisa do QR de TODAS as etiquetas do lote.
+ * Pedir um por um seriam 40 requisições para um recebimento de 40 volumes — com
+ * uma só, a folha abre na hora. O QR continua sendo gerado sob demanda em vez de
+ * guardado: 1 KB por etiqueta inflaria a base sem necessidade.
+ */
+router.post(
+  "/qrs",
+  rota(async (req, res) => {
+    const brutos = Array.isArray((req.body || {}).ids) ? req.body.ids : [];
+    const ids = [...new Set(brutos.map((i) => texto(i)).filter(Boolean))].slice(0, 200);
+    const qrs = {};
+    for (const id of ids) {
+      qrs[id] = await qr.svg(id);
+    }
+    res.json({ qrs, quantidade: ids.length });
+  })
+);
+
+/**
+ * MOVER: a etiqueta muda de local.
+ *
+ * É o que impede o local de envelhecer. Sem esta tela, o campo diria para sempre
+ * onde a mercadoria ESTAVA no dia em que chegou — e um dado que só é verdade no
+ * primeiro dia é pior que nenhum, porque a contagem confia nele.
+ *
+ * Aceita VÁRIAS etiquetas de uma vez porque é assim que a coisa acontece: quem
+ * tira mercadoria da câmara não tira um pote, tira uma bandeja. Bipar seis e
+ * mandar uma vez é o mesmo trabalho de bipar uma.
+ *
+ * ETIQUETA JÁ BAIXADA NÃO SE MOVE. Ela saiu do estoque — mover seria criar um
+ * fantasma: um item que a contagem daquela sala mandaria procurar e que não está
+ * em lugar nenhum, porque virou prato ontem.
+ */
+router.post(
+  "/mover",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+
+    const brutos = Array.isArray(corpo.ids) ? corpo.ids : [corpo.id];
+    const ids = [...new Set(brutos.map((i) => qr.lerCodigo(i) || texto(i)).filter(Boolean))].slice(0, 200);
+    if (!ids.length) return res.status(400).json({ error: "Bipe pelo menos uma etiqueta." });
+
+    const destinoId = texto(corpo.localId);
+    if (!destinoId) return res.status(400).json({ error: "Escolha para onde vai." });
+    const destino = await dados.locais.achar(destinoId);
+    if (!destino) return res.status(404).json({ error: "Local não encontrado." });
+    if (destino.ativo === false) {
+      return res.status(400).json({ error: `O local "${destino.nome}" está desativado.` });
+    }
+
+    const { movidas, recusadas } = await dados.operacoes.moverLocal({
+      ids,
+      destino,
+      responsavel: req.usuario.nome,
+    });
+
+    res.json({
+      ok: true,
+      destino: { id: destino.id, nome: destino.nome },
+      movidas: movidas.map((e) => ({
+        id: e.id,
+        productNome: e.productNome,
+        porcaoNome: e.porcaoNome || "",
+        localAnterior: e.localAnterior,
+      })),
+      recusadas: recusadas.map((r) => ({
+        ...r,
+        aviso:
+          r.motivo === "inexistente"
+            ? `Etiqueta ${r.id} não está cadastrada.`
+            : r.motivo === "ja-saiu"
+              ? `${r.productNome} já saiu do estoque e não pode ser movida.`
+              : `${r.productNome} já estava em ${destino.nome}.`,
+      })),
+      /**
+       * A ETIQUETA IMPRESSA CONTINUA DIZENDO O LOCAL ANTIGO.
+       *
+       * O local vai impresso no papel, e papel não se atualiza sozinho. A tela
+       * avisa em vez de deixar a pessoa descobrir depois, olhando um pote que
+       * diz "Câmara fria" na prateleira da cozinha e concluindo que o sistema
+       * está errado.
+       */
+      avisoDeReimpressao: movidas.length > 0,
+    });
+  })
+);
+
+/**
+ * QR de uma etiqueta já existente — para reimprimir uma sozinha.
+ */
+router.get(
+  "/:id/qr",
+  rota(async (req, res) => {
+    const etiqueta = await usar().etiquetas.achar(req.params.id);
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+    res.json({
+      id: etiqueta.id,
+      conteudo: qr.conteudoDoCodigo(etiqueta.id),
+      svg: await qr.svg(etiqueta.id),
+    });
+  })
+);
+
+/**
+ * PORCIONAR: a peça vira N porções, tudo numa chamada.
+ *
+ * Uma chamada e não três (baixar a mãe, criar as filhas, ajustar o estoque) porque
+ * uma interrupção no meio deixaria porção órfã sem origem ou peça baixada sem porção
+ * — e nos dois casos o custo se perde. As regras estão em src/porcionamento.js.
+ *
+ * `?simular=1` calcula e devolve sem gravar nada: é o que a tela usa para mostrar
+ * custo da porção e rendimento enquanto a pessoa digita.
+ */
+router.post(
+  "/porcionar",
+  auth.exigir("etiquetas.criar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+    const maeId = texto(corpo.etiquetaMaeId);
+    if (!maeId) return res.status(400).json({ error: "Informe a etiqueta de origem." });
+
+    const mae = await dados.etiquetas.achar(maeId);
+    if (!mae) return res.status(404).json({ error: "Etiqueta de origem não encontrada." });
+    const produto = await dados.produtos.achar(mae.productId);
+
+    /**
+     * A validade da porção conta da data do PORCIONAMENTO, não da chegada da peça.
+     * É a regra sanitária: manipular reinicia o prazo, e com prazo mais curto — a
+     * peça inteira dura mais que a porção exposta ao ar e à faca.
+     */
+    const validadeDias =
+      corpo.validadeDias !== undefined && corpo.validadeDias !== null && corpo.validadeDias !== ""
+        ? num(corpo.validadeDias, 0)
+        : num(produto ? produto.validadeManipuladaDias : 0, 3);
+
+    // Simulação: calcula, mostra e não grava
+    if (corpo.simular === true) {
+      const plano = porcionamento.planejar({
+        etiquetaMae: mae,
+        produto,
+        quantas: corpo.quantas,
+        pesoCada: corpo.pesoCada,
+        porcoes: corpo.porcoes,
+        validadeDias,
+      });
+      if (plano.erro) return res.status(400).json({ error: plano.erro });
+
+      const novo = porcionamento.estoqueDepoisDaApara({
+        estoqueAtual: produto ? produto.estoqueAtual : 0,
+        custoMedio: produto ? produto.custoMedio : 0,
+        perda: plano.calculo.perdaDeProcesso,
+      });
+      return res.json({
+        ok: true,
+        simulacao: true,
+        calculo: plano.calculo,
+        porcoes: plano.porcoes,
+        rendimentoPorcento: plano.rendimentoPorcento,
+        /**
+         * A simulação já devolve o aviso, ANTES de a pessoa clicar em confirmar.
+         *
+         * A tela precisa poder mostrar "olha, isso vai pedir confirmação" enquanto
+         * ela ainda está digitando. Descobrir só no clique final seria uma parada
+         * seca depois do trabalho todo — e é aí que se clica em "sim" sem ler.
+         */
+        precisaConfirmar: plano.precisaConfirmar === true,
+        motivoDaConferencia: plano.motivoDaConferencia,
+        aviso: plano.aviso,
+        validadeDias,
+        validade: porcionamento.somarDias(hojeISO(), validadeDias),
+        custoMedioAtual: produto ? produto.custoMedio : 0,
+        custoMedioDepois: novo.custoDepois,
+        estoqueDepois: novo.estoqueDepois,
+      });
+    }
+
+    /**
+     * A CONFERÊNCIA ACONTECE NO SERVIDOR, e não só na tela.
+     *
+     * Esconder o botão é conveniência; quem chamar a rota direto passaria por
+     * cima. E aqui não é uma recusa: é uma pergunta. Quem está com a peça na mão
+     * decide, e o `confirmado: true` é o registro de que ela decidiu — o pedido
+     * volta com o motivo para a tela poder explicar o que exatamente está
+     * estranho, em vez de dizer só "não deu".
+     */
+    const conferencia = porcionamento.planejar({
+      etiquetaMae: mae,
+      produto,
+      quantas: corpo.quantas,
+      pesoCada: corpo.pesoCada,
+      porcoes: corpo.porcoes,
+      validadeDias,
+    });
+    if (conferencia.erro) return res.status(400).json({ error: conferencia.erro });
+
+    if (conferencia.precisaConfirmar && corpo.confirmado !== true) {
+      return res.status(409).json({
+        error: conferencia.aviso,
+        precisaConfirmar: true,
+        motivoDaConferencia: conferencia.motivoDaConferencia,
+        rendimentoPorcento: conferencia.rendimentoPorcento,
+      });
+    }
+
+    const cfg = await dados.config.ler();
+    const rolo = impressora.acharRolo(cfg.rolo).id;
+
+    /**
+     * PARA ONDE VÃO AS PORÇÕES — e por que o padrão é a peça, não o produto.
+     *
+     * O caso comum é o mais simples: a peça volta para a mesma câmara em forma de
+     * porção, então herdar o local da mãe acerta sozinho na maioria das vezes.
+     *
+     * Mas não sempre — e é por isso que existe a escolha. A peça sai do
+     * congelador e as porções vão para a geladeira da cozinha, prontas para o
+     * serviço. Sem poder dizer isso na hora, a contagem procuraria mercadoria
+     * numa sala onde ela ficou dez minutos, e alguém teria que abrir a tela de
+     * mover logo depois — que ninguém abre.
+     */
+    const ondePorcao = await local.resolver(dados, corpo.localId, {
+      localId: mae.localId,
+      localNome: mae.localNome,
+    });
+    if (ondePorcao.erro) return res.status(400).json({ error: ondePorcao.erro });
+
+    const resultado = await dados.operacoes.porcionar({
+      etiquetaMaeId: maeId,
+      local: ondePorcao,
+      quantas: corpo.quantas,
+      pesoCada: corpo.pesoCada,
+      porcoes: corpo.porcoes,
+      validadeDias,
+      responsavel: req.usuario.nome, // da sessão, nunca do formulário
+      responsavelId: req.usuario.id,
+      rolo,
+      dataISO: hojeISO(),
+    });
+    if (resultado.erro) return res.status(400).json({ error: resultado.erro });
+
+    // Imprime o lote inteiro de uma vez, ou põe na fila do agente
+    const impressao =
+      corpo.imprimir === true
+        ? await imprimirOuEnfileirar({ etiquetas: resultado.porcoes, cfg })
+        : null;
+
+    res.json({
+      ok: true,
+      ...resultado,
+      rolo,
+      impressao,
+      primeiroQr: resultado.porcoes.length ? await qr.svg(resultado.porcoes[0].id) : null,
+    });
+  })
+);
+
+/**
+ * SAÍDA RÁPIDA: bipou, saiu.
+ *
+ * É a rota do posto na porta da câmara. Uma chamada resolve tudo — lê o código,
+ * confere e baixa — porque o caminho "ler e depois baixar" seria duas idas ao
+ * servidor por item, e no ritmo de quem está com as mãos ocupadas isso é a diferença
+ * entre usar e não usar. Um sistema de saída que atrasa o serviço é burlado no
+ * primeiro dia corrido.
+ *
+ * Nunca devolve erro de servidor por etiqueta desconhecida ou já baixada: devolve
+ * `ok:false` com um motivo curto, porque a tela precisa dar um retorno imediato e
+ * seguir para a próxima bipada, não parar tudo com um alerta.
+ */
+router.post(
+  "/saida",
+  auth.exigir("etiquetas.baixar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+    const id = qr.lerCodigo(texto(corpo.codigo));
+
+    if (!id) {
+      return res.json({ ok: false, situacao: "codigo-invalido", aviso: "Esse código não é de uma etiqueta Tag.go." });
+    }
+
+    const etiqueta = await dados.etiquetas.achar(id);
+    if (!etiqueta) {
+      return res.json({ ok: false, situacao: "inexistente", id, aviso: `Etiqueta ${id} não está cadastrada.` });
+    }
+
+    if (etiqueta.baixaEm) {
+      /**
+       * Bipar duas vezes é comum e não é erro: o retorno diz que já saiu, com quem e
+       * quando. Baixar de novo não faria nada de útil e apagaria o registro de quem
+       * realmente tirou.
+       */
+      return res.json({
+        ok: false,
+        situacao: "ja-saiu",
+        etiqueta,
+        aviso: `${etiqueta.productNome} já saiu (${etiqueta.baixaMotivoNome || etiqueta.baixaMotivo || "baixada"}) por ${etiqueta.baixaPor || "alguém"}.`,
+      });
+    }
+
+    const escolha = motivos.normalizarMotivoDeBaixa(corpo.motivo || "consumo");
+    if (escolha.erro) return res.status(400).json({ error: escolha.erro });
+
+    const r = await dados.operacoes.baixarEtiquetas({
+      ids: [etiqueta.id],
+      motivo: escolha.id,
+      motivoNome: escolha.motivo.nome,
+      contaComoPerda: escolha.motivo.contaComoPerda === true,
+      responsavel: req.usuario.nome,
+      /** Marca que saiu pelo posto, e não pela tela — separa o fluxo no relatório. */
+      origem: "saida-rapida",
+      observacao: texto(corpo.observacao).slice(0, 200) || null,
+      quando: agora(),
+    });
+
+    res.json({
+      ok: true,
+      situacao: "saiu",
+      etiqueta: r.baixadas[0] || etiqueta,
+      motivo: escolha.id,
+      motivoNome: escolha.motivo.nome,
+    });
+  })
+);
+
+/**
+ * Desfaz uma saída — o item voltou para a câmara, ou a bipada foi por engano.
+ *
+ * Existe porque erro na bipada é inevitável e a alternativa seria a pessoa deixar
+ * para lá. Só desfaz o que saiu pelo posto e dentro de um limite de tempo: depois
+ * disso, o certo é uma correção com motivo, não um desfazer silencioso.
+ */
+router.post(
+  "/saida/desfazer",
+  auth.exigir("etiquetas.baixar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const etiqueta = await dados.etiquetas.achar(texto((req.body || {}).id));
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+    if (!etiqueta.baixaEm) return res.status(400).json({ error: "Essa etiqueta não saiu." });
+
+    const minutos = (Date.now() - new Date(etiqueta.baixaEm).getTime()) / 60000;
+    if (minutos > 30) {
+      return res.status(400).json({
+        error: "Já passou de 30 minutos. Para corrigir, use a tela de Etiquetas.",
+      });
+    }
+
+    const voltou = await dados.etiquetas.atualizar(etiqueta.id, {
+      baixaEm: null,
+      baixaPor: null,
+      baixaMotivo: null,
+      baixaMotivoNome: null,
+      baixaContaComoPerda: false,
+      baixaOrigem: null,
+      baixaObservacao: null,
+    });
+    res.json({ ok: true, etiqueta: voltou });
+  })
+);
+
+/**
+ * Devolve ao estoque um item que saiu (garrafa consumida pela metade, por exemplo).
+ *
+ * Feito na contagem, quando a pessoa relê a etiqueta e vê que o item ainda existe.
+ * A pessoa escolhe a porcentagem do que sobrou (20, 40, 60, 80 ou 100) sobre a
+ * QUANTIDADE PADRÃO da etiqueta. Só porcentagens fixas: texto livre aqui vira saldo errado.
+ */
+const PERCENTUAIS_RETORNO = [20, 40, 60, 80, 100];
+router.post(
+  "/:id/retornar",
+  auth.exigir("contagem.fazer"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const percentual = Number((req.body || {}).percentual);
+    if (!PERCENTUAIS_RETORNO.includes(percentual)) {
+      return res.status(400).json({ error: "Escolha 20, 40, 60, 80 ou 100% da quantidade padrão." });
+    }
+
+    const etiqueta = await dados.etiquetas.achar(req.params.id);
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+    if (!etiqueta.baixaEm) return res.status(400).json({ error: "Essa etiqueta já está no estoque." });
+
+    const pesoPadrao = num(etiqueta.pesoPadrao) || num(etiqueta.pesoQuantidade);
+    if (!(pesoPadrao > 0)) {
+      return res.status(400).json({ error: "Esta etiqueta não tem quantidade padrão para calcular a devolução." });
+    }
+
+    const r = await dados.operacoes.devolverEtiqueta({
+      id: etiqueta.id,
+      pesoPadrao,
+      percentual,
+      responsavel: req.usuario.nome,
+    });
+    if (r.erro) return res.status(400).json({ error: r.erro });
+    res.json({ ok: true, etiqueta: r.etiqueta, percentual, quantidade: r.quantidadeNova });
+  })
+);
+
+/**
+ * Corrigir uma etiqueta que saiu errada (lote, validade, quantidade, local).
+ *
+ * SÓ o administrador. Editar etiqueta muda o que o estoque e a rastreabilidade dizem,
+ * então quem edita fica registrado (`editadaPor`, `editadaEm`). Não mexe no produto,
+ * no custo, nem em baixas: para isso existe a baixa e o retorno.
+ */
+router.put(
+  "/:id/editar",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const etiqueta = await dados.etiquetas.achar(req.params.id);
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+
+    const corpo = req.body || {};
+    const patch = {};
+    if (corpo.lote !== undefined) patch.lote = texto(corpo.lote) || "—";
+    if (corpo.validade !== undefined) {
+      if (!DATA_VALIDA.test(texto(corpo.validade))) return res.status(400).json({ error: "Validade inválida (use AAAA-MM-DD)" });
+      patch.validade = corpo.validade;
+    }
+    if (corpo.pesoQuantidade !== undefined) {
+      const nova = qtd(num(corpo.pesoQuantidade, -1));
+      if (!(nova >= 0)) return res.status(400).json({ error: "Quantidade inválida" });
+      patch.pesoQuantidade = nova;
+      patch.peso = nova > 0 ? `${nova} ${etiqueta.unidade || ""}`.trim() : "—";
+    }
+    if (corpo.localId !== undefined) {
+      const onde = await local.resolver(dados, corpo.localId, { localId: corpo.localId });
+      if (onde.erro) return res.status(400).json({ error: onde.erro });
+      patch.localId = onde.localId;
+      patch.localNome = onde.localNome;
+    }
+    if (Object.keys(patch).length === 0) return res.status(400).json({ error: "Nada para editar" });
+
+    patch.editadaPor = req.usuario.nome;
+    patch.editadaEm = agora();
+    const atualizada = await dados.etiquetas.atualizar(etiqueta.id, patch);
+    res.json({ ok: true, etiqueta: atualizada });
+  })
+);
+
+/**
+ * Corrigir várias etiquetas de uma vez (ex.: um grupo de 94 bananas que saiu com o
+ * lote errado). SÓ o administrador. Mexe em lote, validade e local — quantidade é
+ * por etiqueta, porque cada porção pode ter pesado diferente. Etiqueta já baixada
+ * não muda: já saiu da câmara e o registro dela é histórico.
+ */
+router.put(
+  "/editar-lote",
+  auth.exigir("config.gerenciar"),
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const ids = Array.isArray(corpo.ids) ? [...new Set(corpo.ids.map((x) => texto(x)).filter(Boolean))] : [];
+    if (ids.length === 0) return res.status(400).json({ error: "Nenhuma etiqueta selecionada" });
+    if (ids.length > 500) return res.status(400).json({ error: "Máximo de 500 etiquetas por vez" });
+
+    const patch = {};
+    if (corpo.lote !== undefined) patch.lote = texto(corpo.lote) || "—";
+    if (corpo.validade !== undefined) {
+      if (!DATA_VALIDA.test(texto(corpo.validade))) return res.status(400).json({ error: "Validade inválida (use AAAA-MM-DD)" });
+      patch.validade = corpo.validade;
+    }
+    const dados = usar();
+    if (corpo.localId !== undefined) {
+      const onde = await local.resolver(dados, corpo.localId, { localId: corpo.localId });
+      if (onde.erro) return res.status(400).json({ error: onde.erro });
+      patch.localId = onde.localId;
+      patch.localNome = onde.localNome;
+    }
+    if (Object.keys(patch).length === 0) return res.status(400).json({ error: "Nada para editar" });
+
+    patch.editadaPor = req.usuario.nome;
+    patch.editadaEm = agora();
+    let alteradas = 0;
+    let puladas = 0;
+    for (const id of ids) {
+      const etiqueta = await dados.etiquetas.achar(id);
+      if (!etiqueta || etiqueta.baixaEm) {
+        puladas += 1;
+        continue;
+      }
+      await dados.etiquetas.atualizar(etiqueta.id, patch);
+      alteradas += 1;
+    }
+    res.json({ ok: true, alteradas, puladas });
+  })
+);
+
+/**
+ * A ÁRVORE de uma etiqueta: de onde veio e no que virou.
+ *
+ * É a pergunta que a rastreabilidade existe para responder — "esta porção saiu de
+ * qual caixa, de qual nota?" — e a inversa, que aparece em recall: "aquela caixa virou
+ * quais porções, e onde elas estão?".
+ */
+router.get(
+  "/:id/arvore",
+  rota(async (req, res) => {
+    const dados = usar();
+    const etiqueta = await dados.etiquetas.achar(req.params.id);
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+
+    // Sobe a cadeia: porção → peça → caixa recebida
+    const ancestrais = [];
+    let atual = etiqueta;
+    // Teto de 10: cadeia real tem 2 ou 3 níveis, e o teto evita laço infinito se
+    // algum dia um paiId apontar em círculo.
+    for (let i = 0; i < 10 && atual && atual.paiId; i += 1) {
+      const pai = await dados.etiquetas.achar(atual.paiId);
+      if (!pai) break;
+      ancestrais.push(pai);
+      atual = pai;
+    }
+
+    // Desce um nível: as filhas diretas
+    const todas = await dados.etiquetas.listar({ limite: 3000 });
+    const filhas = todas.filter((l) => l.paiId === etiqueta.id);
+
+    res.json({
+      etiqueta,
+      ancestrais,
+      filhas,
+      /** Quanto do valor da mãe está vivo nas filhas que ainda não tiveram baixa. */
+      valorVivoNasFilhas: filhas
+        .filter((f) => !f.baixaEm)
+        .reduce((soma, f) => soma + num(f.valorEtiqueta), 0),
+    });
+  })
+);
+
+/**
+ * Traduz o que a câmera leu (ou o que alguém digitou) em uma etiqueta.
+ *
+ * A leitura é feita aqui, no servidor, e não no navegador: é o servidor que sabe
+ * o formato do nosso código e que rejeita código de barras de embalagem de
+ * fornecedor — que é o que mais aparece na frente da câmera numa cozinha. Aceita
+ * também o código digitado, porque a etiqueta leva o código impresso em texto
+ * justamente para quando a câmera não colabora.
+ */
+router.post(
+  "/ler",
+  auth.exigir("contagem.fazer"),
+  rota(async (req, res) => {
+    const bruto = texto((req.body || {}).codigo);
+    const id = qr.lerCodigo(bruto);
+    if (!id) {
+      return res.status(400).json({
+        error: "Esse código não é de uma etiqueta Tag.go.",
+        motivo: "formato",
+      });
+    }
+
+    const etiqueta = await usar().etiquetas.achar(id);
+    if (!etiqueta) {
+      return res.status(404).json({
+        error: `Etiqueta ${id} não está cadastrada.`,
+        motivo: "inexistente",
+        id,
+      });
+    }
+    res.json({ ok: true, etiqueta });
+  })
+);
+
+/** A lista de motivos, para a tela oferecer as mesmas opções que o servidor aceita. */
+router.get(
+  "/motivos",
+  rota(async (req, res) => {
+    res.json({
+      baixa: motivos.motivosParaEscolher(),
+      exclusao: motivos.MOTIVOS_EXCLUSAO,
+      padrao: motivos.MOTIVO_BAIXA_PADRAO,
+    });
+  })
+);
+
+/**
+ * Dar baixa = a etiqueta saiu de circulação. O MOTIVO é obrigatório.
+ *
+ * Sem ele, o sistema sabe que o item sumiu mas não sabe se foi vendido, jogado fora
+ * ou porcionado — e as três somem igual do estoque significando coisas opostas para o
+ * negócio. Ver a lista e o porquê em src/motivos.js.
+ */
+router.patch(
+  "/:id/baixa",
+  auth.exigir("etiquetas.baixar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const etiqueta = await dados.etiquetas.achar(req.params.id);
+    if (!etiqueta) return res.status(404).json({ error: "Etiqueta não encontrada" });
+    if (etiqueta.baixaEm) {
+      return res.status(400).json({ error: "Essa etiqueta já saiu de circulação." });
+    }
+
+    const escolha = motivos.normalizarMotivoDeBaixa((req.body || {}).motivo);
+    if (escolha.erro) return res.status(400).json({ error: escolha.erro });
+
+    /**
+     * A baixa é uma operação só: marca a etiqueta E lança a saída no livro. Ver
+     * src/baixa.js — antes ela só marcava, e o estoque lançado nunca caía.
+     */
+    const r = await dados.operacoes.baixarEtiquetas({
+      ids: [etiqueta.id],
+      motivo: escolha.id,
+      motivoNome: escolha.motivo.nome,
+      /** Separa prejuízo de saída normal — é o que faz o relatório de perdas fechar. */
+      contaComoPerda: escolha.motivo.contaComoPerda === true,
+      responsavel: req.usuario.nome,
+      origem: "tela",
+      observacao: texto((req.body || {}).observacao).slice(0, 200) || null,
+      quando: agora(),
+    });
+    res.json(r.baixadas[0] || null);
+  })
+);
+
+/**
+ * EXCLUIR é outra coisa, e por isso pede outro motivo.
+ *
+ * Excluir é dizer "esta etiqueta nunca deveria ter existido", e por isso ela DEVOLVE
+ * a quantidade ao estoque. Quem quer registrar que o item foi usado ou descartado
+ * quer BAIXA, não exclusão — trocar as duas devolve ao estoque mercadoria que já foi
+ * embora, e o estoque passa a mentir para cima.
+ *
+ * O motivo vem por query (`?motivo=engano`) porque DELETE com corpo não é aceito por
+ * todo intermediário de rede.
+ */
+router.delete(
+  "/:id",
+  auth.exigir("etiquetas.excluir"),
+  rota(async (req, res) => {
+    const escolha = motivos.normalizarMotivoDeExclusao(
+      req.query.motivo || (req.body || {}).motivo
+    );
+    if (escolha.erro) {
+      return res.status(400).json({
+        error: escolha.erro,
+        opcoes: motivos.MOTIVOS_EXCLUSAO,
+      });
+    }
+
+    const resultado = await usar().operacoes.excluirEtiqueta({
+      id: req.params.id,
+      responsavel: req.usuario.nome,
+      motivo: escolha.id,
+      motivoNome: escolha.motivo.nome,
+    });
+    if (resultado.erro) return res.status(404).json({ error: resultado.erro });
+    res.json({ ok: true, ...resultado, motivo: escolha.id });
+  })
+);
+
+module.exports = router;

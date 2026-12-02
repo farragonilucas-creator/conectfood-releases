@@ -1,0 +1,255 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  PESSOAS — a tela do ConectFOOD
+ * ============================================================
+ *
+ * Quem está cadastrado, em que módulos entra, e onde cai ao entrar.
+ *
+ * ------------------------------------------------------------
+ *  POR QUE ISTO NÃO ESTÁ EM /api/employees
+ * ------------------------------------------------------------
+ *
+ * A tela de Funcionários é do Tag.go: nome, código, matrícula do posto,
+ * perfil de permissões. Ela trata a pessoa como quem opera a cozinha.
+ *
+ * Esta aqui é da PLATAFORMA, e trata a mesma pessoa como quem tem acesso ao
+ * sistema. A distinção se paga no dia em que existirem três módulos: o acesso
+ * não pertence a nenhum deles, e deixá-lo dentro do Tag.go obrigaria quem usa
+ * só o financeiro a entrar no módulo de estoque para liberar alguém.
+ *
+ * O cadastro é o MESMO — uma pessoa só, uma lista só. O que muda é o recorte,
+ * e por isso esta rota lê e escreve os mesmos registros, mexendo apenas nos
+ * dois campos que são da plataforma.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const acesso = require("../nucleo/acesso");
+const modulos = require("../nucleo/modulos");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto } = require("../util");
+const senha = require("../senha");
+const posto = require("../posto");
+const registro = require("../nucleo/registro");
+const funcionarios = require("./funcionarios").regras;
+
+const router = express.Router();
+
+/**
+ * Quem mexe no acesso dos outros é o administrador.
+ *
+ * `config.gerenciar` e não `funcionarios.gerenciar` de propósito: liberar
+ * módulo é decisão da casa, não de quem cadastra gente. Um gerente de cozinha
+ * pode precisar cadastrar um ajudante sem poder se dar acesso ao financeiro.
+ */
+router.use(auth.exigirLogin, auth.exigir("config.gerenciar"));
+
+function paraTela(pessoa, instalados, perfis = []) {
+  const perfil = perfis.find((p) => p.id === pessoa.perfilId);
+  const ehAdministrador = acesso.ehAdmin(pessoa);
+
+  return {
+    id: pessoa.id,
+    nome: pessoa.nome,
+    cargo: pessoa.cargo,
+    perfilNome: perfil ? perfil.nome : "sem perfil",
+    ativo: pessoa.ativo !== false,
+    matricula: pessoa.matricula || null,
+
+    /**
+     * `todos: true` não é o mesmo que "marcou todos os módulos".
+     *
+     * Quem está com `todos` acompanha a instalação: o dia em que o Spec.go
+     * subir, essa pessoa já entra nele. Quem tem a lista marcada item a item
+     * continua com os de antes, e alguém precisa liberar o novo — que é
+     * exatamente o que se quer de uma lista explícita.
+     */
+    todos: ehAdministrador || pessoa.modulos === null || pessoa.modulos === undefined,
+    modulos: acesso.modulosDe(pessoa, instalados),
+    telaInicial: pessoa.telaInicial || "",
+    /** Onde ela cai de fato hoje, já considerando as regras. */
+    caiEm: acesso.telaInicialDe(pessoa, instalados),
+    /** O administrador entra em tudo e não dá para mudar. Ver nucleo/acesso.js. */
+    travadoAdmin: ehAdministrador,
+  };
+}
+
+/** A lista, com os módulos desta instalação para a tela montar as opções. */
+router.get(
+  "/",
+  rota(async (req, res) => {
+    const dados = usar();
+    const [pessoas, perfis] = await Promise.all([
+      dados.funcionarios.listar(),
+      dados.perfis.listar(),
+    ]);
+    const instalados = modulos.listar().ativos;
+
+    res.json({
+      modulos: instalados.map((m) => ({ id: m.id, nome: m.nome, descricao: m.descricao })),
+      pessoas: pessoas
+        .filter((p) => p.ativo !== false)
+        .map((p) => paraTela(p, instalados, perfis)),
+      /**
+       * Quem está desativado vai separado, e não some: some seria pior —
+       * alguém procuraria a pessoa, não acharia, e cadastraria de novo, com
+       * matrícula nova e histórico partido em dois.
+       */
+      desativadas: pessoas
+        .filter((p) => p.ativo === false)
+        .map((p) => paraTela(p, instalados, perfis)),
+    });
+  })
+);
+
+/** Resumo legível do acesso, para o registro: "Ana: Tag.go, Financeiro". */
+function resumoDeAcesso(modulosLista, instalados, todos) {
+  if (todos) return "todos os módulos";
+  if (!Array.isArray(modulosLista) || modulosLista.length === 0) return "nenhum";
+  return modulosLista.map((id) => (instalados.find((m) => m.id === id) || { nome: id }).nome).join(", ");
+}
+
+/**
+ * Cadastra uma pessoa da plataforma. É o MESMO cadastro da tela de Funcionários
+ * (uma pessoa só): nome, código de acesso, perfil de permissões e, aqui, os
+ * módulos do ConectFOOD em que ela entra.
+ */
+router.post(
+  "/",
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+    const nome = texto(corpo.nome);
+    const pin = texto(corpo.pin);
+
+    if (!nome) return res.status(400).json({ error: "Informe o nome." });
+    if (!funcionarios.CODIGO_VALIDO.test(pin)) {
+      return res.status(400).json({ error: funcionarios.AVISO_CODIGO });
+    }
+    if (await funcionarios.codigoEmUso(dados, pin)) {
+      return res.status(400).json({ error: "Esse código já está em uso." });
+    }
+
+    const { perfil, perfis, erro } = await funcionarios.resolverPerfil(dados, corpo.perfilId);
+    if (erro) return res.status(400).json({ error: erro });
+
+    const instalados = modulos.listar().ativos;
+    const conferido = acesso.conferir(corpo, instalados, { ehAdministrador: false });
+    if (!conferido.ok) return res.status(400).json({ error: conferido.erro });
+
+    // Sem matrícula escolhida, o próximo número livre. Igual ao cadastro do Tag.go.
+    const matricula = posto.proximaMatricula(await dados.funcionarios.listar());
+    if (!matricula) {
+      return res.status(400).json({ error: "As matrículas de 6 dígitos estão esgotadas." });
+    }
+
+    const criada = await dados.funcionarios.criar({
+      id: uid(),
+      nome,
+      perfilId: perfil.id,
+      cargo: funcionarios.cargoDoPerfil(perfil),
+      ativo: true,
+      pinHash: senha.gerarHash(pin),
+      pinDigitos: pin.length,
+      pinMascara: senha.mascarar(pin),
+      matricula,
+      modulos: conferido.modulos,
+      telaInicial: conferido.telaInicial,
+      criadoEm: agora(),
+    });
+
+    await registro.registrar({
+      pessoaId: req.usuario.id,
+      pessoaNome: req.usuario.nome,
+      acao: `cadastrou ${nome} (entra em: ${resumoDeAcesso(conferido.modulos, instalados, conferido.modulos === null)})`,
+      resultado: "ok",
+      ip: auth.ipDe(req),
+    });
+
+    res.json(paraTela(criada, instalados, perfis));
+  })
+);
+
+/** Muda só o que é da plataforma: os módulos e a tela inicial. */
+router.put(
+  "/:id",
+  rota(async (req, res) => {
+    const dados = usar();
+    const pessoa = await dados.funcionarios.achar(req.params.id);
+    if (!pessoa) return res.status(404).json({ error: "Pessoa não encontrada" });
+
+    const instalados = modulos.listar().ativos;
+    const ehAdministrador = acesso.ehAdmin(pessoa);
+
+    const conferido = acesso.conferir(req.body, instalados, { ehAdministrador });
+    if (!conferido.ok) return res.status(400).json({ error: conferido.erro });
+
+    const corpo = req.body || {};
+    /**
+     * Só mexe no acesso quando o pedido traz o acesso. Sem isto, salvar só o nome
+     * zeraria os módulos (conferir devolve "todos" para pedido sem lista).
+     */
+    const mudaAcesso = "modulos" in corpo || "telaInicial" in corpo;
+    const patch = {};
+    if (mudaAcesso) {
+      patch.modulos = conferido.modulos;
+      patch.telaInicial = conferido.telaInicial;
+    }
+
+    // Nome, código e ativo também podem mudar aqui — a tela de Pessoas é o lugar
+    // da administração dos usuários do ConectFOOD.
+    const nomeNovo = texto(corpo.nome);
+    if (nomeNovo) patch.nome = nomeNovo;
+
+    const pin = texto(corpo.pin);
+    if (pin) {
+      if (!funcionarios.CODIGO_VALIDO.test(pin)) {
+        return res.status(400).json({ error: funcionarios.AVISO_CODIGO });
+      }
+      if (await funcionarios.codigoEmUso(dados, pin, pessoa.id)) {
+        return res.status(400).json({ error: "Esse código já está em uso." });
+      }
+      patch.pinHash = senha.gerarHash(pin);
+      patch.pinMascara = senha.mascarar(pin);
+      patch.pinDigitos = pin.length;
+    }
+
+    if (corpo.ativo !== undefined) patch.ativo = corpo.ativo !== false;
+
+    const atualizado = await dados.funcionarios.atualizar(pessoa.id, patch);
+
+    const mudou = [];
+    if (patch.nome && patch.nome !== pessoa.nome) mudou.push(`nome: ${pessoa.nome} → ${patch.nome}`);
+    if (pin) mudou.push("código de acesso trocado");
+    if (patch.ativo === false && pessoa.ativo !== false) mudou.push("desativada");
+    if (patch.ativo === true && pessoa.ativo === false) mudou.push("reativada");
+    if (mudaAcesso) {
+      const antes = resumoDeAcesso(pessoa.modulos, instalados, pessoa.modulos == null);
+      const depois = resumoDeAcesso(conferido.modulos, instalados, conferido.modulos === null);
+      if (antes !== depois) mudou.push(`acesso: ${antes} → ${depois}`);
+    }
+    await registro.registrar({
+      pessoaId: req.usuario.id,
+      pessoaNome: req.usuario.nome,
+      acao: `alterou ${atualizado.nome}${mudou.length ? " (" + mudou.join("; ") + ")" : ""}`,
+      resultado: "ok",
+      ip: auth.ipDe(req),
+    });
+
+    /**
+     * A SESSÃO DELA CAI. É o preço de os módulos viajarem na sessão (ver
+     * `auth.lerSessao`), e é o comportamento certo: tirar o acesso de alguém
+     * que está com o sistema aberto e deixar a sessão viva significaria que a
+     * mudança só vale no próximo login — que pode ser daqui a uma semana.
+     */
+    await auth.encerrarSessoesDoUsuario(pessoa.id);
+
+    const perfis = await dados.perfis.listar();
+    res.json(paraTela(atualizado, instalados, perfis));
+  })
+);
+
+module.exports = router;

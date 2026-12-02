@@ -1,0 +1,105 @@
+"use strict";
+
+/**
+ * CHAMADOS — o funcionário abre um aviso dentro do Tag.go quando algo não bate.
+ *
+ * Exemplos: "recebi 2 caixas e a nota diz 3", "etiquetei errado, o lote é outro".
+ * Quem percebe o erro escreve o que fez, e o chamado fica ABERTO até o administrador
+ * resolver. Não corrige nada sozinho: é um registro, para que o erro não se perca
+ * numa conversa de corredor.
+ *
+ * Quem abre vê só os próprios chamados. O administrador vê todos e é o único que
+ * resolve. Guardado na configuração da casa (`chamados`), que já é gravada em todos os
+ * backends.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+const soAdmin = auth.exigir("config.gerenciar");
+const ehAdminDaCasa = (req) => {
+  const permissoes = (req.usuario && req.usuario.permissoes) || [];
+  return permissoes.includes("config.gerenciar") || (req.usuario && req.usuario.id === "admin");
+};
+
+const MIN_TEXTO = 10;
+const MAX_TEXTO = 800;
+
+router.get(
+  "/",
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const todos = Array.isArray(cfg.chamados) ? cfg.chamados : [];
+    const lista = ehAdminDaCasa(req) ? todos : todos.filter((c) => c.abertoPorId === req.usuario.id);
+    // Abertos primeiro, depois os mais recentes.
+    lista.sort((a, b) => (a.resolvido === b.resolvido ? b.abertoEm.localeCompare(a.abertoEm) : a.resolvido ? 1 : -1));
+    res.json({ chamados: lista, abertos: lista.filter((c) => !c.resolvido).length });
+  })
+);
+
+router.post(
+  "/",
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const textoDoChamado = texto(corpo.texto).trim();
+    if (textoDoChamado.length < MIN_TEXTO) {
+      return res.status(400).json({ error: `Escreva o que aconteceu (pelo menos ${MIN_TEXTO} letras).` });
+    }
+    if (textoDoChamado.length > MAX_TEXTO) {
+      return res.status(400).json({ error: `Texto muito longo (máximo ${MAX_TEXTO} letras).` });
+    }
+
+    const etiquetaId = texto(corpo.etiquetaId) || null;
+    const novo = {
+      id: uid(),
+      texto: textoDoChamado,
+      etiquetaId,
+      abertoPor: req.usuario.nome,
+      abertoPorId: req.usuario.id,
+      abertoEm: agora(),
+      resolvido: false,
+      resolvidoPor: null,
+      resolvidoEm: null,
+      resposta: null,
+    };
+
+    const cfg = await usar().config.ler();
+    const chamados = [...(Array.isArray(cfg.chamados) ? cfg.chamados : []), novo];
+    await usar().config.salvar({ chamados });
+    res.json({ ok: true, chamado: novo });
+  })
+);
+
+/** Só o administrador resolve. A resposta fica registrada junto do chamado. */
+router.put(
+  "/:id/resolver",
+  soAdmin,
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const chamados = Array.isArray(cfg.chamados) ? cfg.chamados : [];
+    const i = chamados.findIndex((c) => c.id === req.params.id);
+    if (i < 0) return res.status(404).json({ error: "Chamado não encontrado" });
+
+    const resposta = texto((req.body || {}).resposta).trim().slice(0, MAX_TEXTO);
+    if (resposta.length < MIN_TEXTO) {
+      return res.status(400).json({ error: `Escreva a resposta (pelo menos ${MIN_TEXTO} letras) antes de resolver.` });
+    }
+    chamados[i] = {
+      ...chamados[i],
+      resolvido: true,
+      resolvidoPor: req.usuario.nome,
+      resolvidoEm: agora(),
+      resposta,
+    };
+    await usar().config.salvar({ chamados });
+    res.json({ ok: true, chamado: chamados[i] });
+  })
+);
+
+module.exports = router;

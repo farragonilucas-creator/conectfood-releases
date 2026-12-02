@@ -1,0 +1,482 @@
+/* ============================================================
+   POSTO DE SAÍDA — a tela do tablet na porta da câmara.
+   ============================================================
+
+   Esta tela é lida em condições que nenhuma outra do sistema enfrenta:
+   de pé, a dois metros de distância, de relance, com as mãos ocupadas
+   e às vezes com a luz da câmara batendo no vidro. Daí tudo aqui ser
+   grande demais para gosto de escritório — e ser assim de propósito.
+
+   FUNDO ESCURO porque a tela fica ligada o dia inteiro num corredor:
+   creme aceso 12 horas por dia cansa quem passa e queima o painel.
+
+   O RETORNO OCUPA A TELA INTEIRA. Não é enfeite: quem está carregando
+   caixa não vai procurar uma linha de status num canto. Verde tomando
+   tudo se lê sem olhar direito; um texto pequeno, não.
+
+   As cores são as da marca (tema.css), nas variantes de contraste alto.
+   ============================================================ */
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--expresso);
+  color: var(--buttercream);
+  font-family: var(--fonte-texto);
+  /* Ninguém seleciona texto num posto — e seleção acidental atrapalha o toque */
+  user-select: none;
+}
+
+#posto {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ------------------------------ Topo ------------------------------ */
+
+.po-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid #241812;
+  flex: 0 0 auto;
+}
+
+.po-topo h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--cappuccino);
+}
+
+.po-estado {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 13px;
+  color: #9d8d7d;
+}
+
+.po-bolinha {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+  background: var(--pistache);
+}
+
+.po-bolinha.off {
+  background: var(--cappuccino);
+}
+
+/* A fila pendente só aparece quando existe: contador zerado é ruído */
+.po-fila {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #3a2a14;
+  color: #e8c98f;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------ Corpo ------------------------------ */
+
+.po-corpo {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  text-align: center;
+  min-height: 0;
+}
+
+.po-pergunta {
+  font-size: clamp(22px, 4vw, 34px);
+  color: var(--nevoa);
+  margin: 0 0 6px;
+}
+
+.po-dica {
+  font-size: 15px;
+  color: #9d8d7d;
+  margin: 0 0 26px;
+}
+
+/* ------------------------ Matrícula e teclado ------------------------ */
+
+/*
+   TECLADO NA TELA, e não o do sistema.
+
+   O teclado do Android sobe do rodapé, cobre metade da tela e leva um
+   instante para aparecer — e traz junto letras, emoji e busca por voz,
+   que aqui não servem para nada. Um teclado numérico desenhado na página
+   é imediato, tem tecla do tamanho de um dedo de luva e não esconde o
+   que a pessoa está lendo.
+*/
+
+.po-visor {
+  font-size: clamp(36px, 8vw, 64px);
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  font-variant-numeric: tabular-nums;
+  color: var(--buttercream);
+  min-height: 1.1em;
+  margin-bottom: 18px;
+}
+
+.po-visor .vazio {
+  color: #4a3a2e;
+}
+
+.po-teclado {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  width: min(360px, 88vw);
+}
+
+.po-tecla {
+  font: inherit;
+  font-size: 30px;
+  font-weight: 600;
+  padding: 18px 0;
+  border-radius: 14px;
+  border: 1px solid #3a2a20;
+  background: #150e0a;
+  color: var(--buttercream);
+  cursor: pointer;
+  /* Alvo grande: dedo de luva de câmara fria não acerta botão pequeno */
+  min-height: 68px;
+}
+
+.po-tecla:active {
+  background: var(--cappuccino);
+  color: var(--expresso);
+}
+
+.po-tecla.apagar {
+  color: var(--cappuccino);
+  font-size: 22px;
+}
+
+/* ------------------------------ Bipando ------------------------------ */
+
+.po-quem {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.po-quem .nome {
+  font-size: clamp(26px, 5vw, 40px);
+  font-weight: 700;
+  color: var(--buttercream);
+}
+
+.po-quem .mat {
+  font-size: 18px;
+  color: var(--cappuccino);
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+   O tempo restante é uma barra, não um número.
+
+   "volta em 43s" obriga a pessoa a ler e calcular. Uma barra encolhendo
+   é entendida de canto de olho, que é como ela vai ser vista.
+*/
+.po-restante {
+  width: min(420px, 80vw);
+  height: 4px;
+  border-radius: 2px;
+  background: #2a1e16;
+  overflow: hidden;
+  margin: 10px 0 22px;
+}
+
+.po-restante > i {
+  display: block;
+  height: 100%;
+  background: var(--cappuccino);
+  transition: width 1s linear;
+}
+
+/* ------------------------ O retorno da bipada ------------------------ */
+
+.po-retorno {
+  width: min(560px, 92vw);
+  border-radius: 18px;
+  padding: 22px 24px;
+  margin-bottom: 20px;
+  border: 2px solid transparent;
+}
+
+.po-retorno.saiu {
+  background: #1b2a12;
+  border-color: var(--pistache);
+}
+
+.po-retorno.recusado {
+  background: #2c1216;
+  border-color: #b8555f;
+}
+
+.po-retorno.esperando {
+  background: #2e2410;
+  border-color: var(--cappuccino);
+}
+
+/**
+ * Etiqueta repetida: âmbar, e de propósito NÃO é o vermelho da recusa.
+ *
+ * Nada deu errado — o item saiu, está registrado, a pessoa pode levar. O que a
+ * cor precisa dizer é "não bipe de novo", não "deu problema". Pintar de vermelho
+ * o que deu certo é o caminho mais curto para a equipe parar de acreditar no
+ * vermelho, e aí o aviso que importa de verdade também deixa de ser lido.
+ */
+.po-retorno.repetida {
+  background: #2e2410;
+  border-color: var(--vencendo);
+}
+
+/**
+ * O aviso de janela sem foco. Ocupa espaço e incomoda porque precisa: enquanto
+ * ele estiver na tela, TODA bipada se perde no caminho.
+ */
+.po-semfoco {
+  width: min(560px, 92vw);
+  margin-bottom: 16px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  background: #2c1216;
+  border: 2px solid #b8555f;
+  color: #f0dcdc;
+  font-size: 16px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.po-retorno .produto {
+  font-size: clamp(24px, 5vw, 38px);
+  font-weight: 700;
+  line-height: 1.15;
+  margin-bottom: 6px;
+  /* Nome comprido não pode empurrar o resto para fora da tela */
+  overflow-wrap: anywhere;
+}
+
+.po-retorno .detalhe {
+  font-size: 16px;
+  color: #cbbfae;
+}
+
+.po-vazio {
+  font-size: 17px;
+  color: #7d6f61;
+  margin-bottom: 20px;
+}
+
+/* ------------------------------ Diário ------------------------------ */
+
+/*
+   As últimas saídas, em lista curta. É o que responde "eu bipei aquilo?"
+   sem ninguém precisar sair da tela — a pergunta mais comum de quem está
+   na porta com dúvida.
+*/
+.po-ultimas {
+  width: min(560px, 92vw);
+  max-height: 24vh;
+  overflow-y: auto;
+  border-top: 1px solid #241812;
+  padding-top: 10px;
+}
+
+.po-ultimas .linha {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  font-size: 15px;
+  color: #b3a494;
+  border-bottom: 1px solid #1a120d;
+}
+
+.po-ultimas .linha .hora {
+  color: #6d6053;
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+
+.po-ultimas .linha.pendente .hora::after {
+  content: " ↑";
+  color: var(--cappuccino);
+}
+
+/* ------------------------------ Rodapé ------------------------------ */
+
+.po-rodape {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid #241812;
+  flex-wrap: wrap;
+}
+
+.po-motivo {
+  font: inherit;
+  font-size: 15px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid #3a2a20;
+  background: #150e0a;
+  color: var(--buttercream);
+}
+
+.po-botao {
+  font: inherit;
+  font-size: 15px;
+  padding: 10px 18px;
+  border-radius: 10px;
+  border: 1px solid #3a2a20;
+  background: #150e0a;
+  color: var(--cappuccino);
+  cursor: pointer;
+}
+
+.po-botao.forte {
+  background: var(--cappuccino);
+  border-color: var(--cappuccino);
+  color: var(--expresso);
+  font-weight: 600;
+}
+
+/* ------------------------------ Câmera ------------------------------ */
+
+/*
+   A câmera fica pequena e num canto. Ela é o plano B: o leitor de mão é
+   mais rápido e não exige mirar. Grande no meio da tela, ela roubaria o
+   lugar do retorno, que é o que precisa ser visto.
+*/
+.po-video {
+  position: fixed;
+  right: 14px;
+  bottom: 76px;
+  width: 148px;
+  height: 148px;
+  object-fit: cover;
+  border-radius: 12px;
+  border: 1px solid #3a2a20;
+  background: #000;
+  display: none;
+}
+
+.po-video.on {
+  display: block;
+}
+
+/* ------------------------------ Primeira vez ------------------------------ */
+
+.po-chave {
+  width: min(520px, 92vw);
+  text-align: left;
+}
+
+.po-chave label {
+  display: block;
+  font-size: 15px;
+  color: #9d8d7d;
+  margin-bottom: 8px;
+}
+
+.po-chave input {
+  font: inherit;
+  font-size: 16px;
+  width: 100%;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid #3a2a20;
+  background: #150e0a;
+  color: var(--buttercream);
+  margin-bottom: 12px;
+}
+
+.po-erro {
+  color: var(--erro-no-escuro);
+  font-size: 16px;
+  margin-top: 14px;
+}
+
+/* ---------------------------- Diagnóstico ----------------------------
+
+   "O leitor não está pegando" é impossível de resolver por telefone: o leitor
+   pode estar mudo, mandando caractere estranho, mandando devagar demais, ou
+   mandando certo com a tela engolindo — e os quatro parecem a mesma coisa para
+   quem está na cozinha.
+
+   Este painel mostra o que REALMENTE chega. Fica preso ao pé da tela para não
+   empurrar o retorno da bipada, que é o que precisa continuar visível. */
+
+.po-diag {
+  position: fixed;
+  left: 0; right: 0; bottom: 0;
+  max-height: 46vh;
+  overflow-y: auto;
+  background: #0b0b0b;
+  border-top: 2px solid var(--cappuccino, #00c896);
+  padding: 10px 14px 14px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  color: #cfcfcf;
+  z-index: 50;
+}
+
+.po-diag-topo {
+  display: flex; justify-content: space-between; align-items: baseline;
+  color: var(--verde, #00c896); margin-bottom: 6px;
+}
+.po-diag-topo span { color: #7d7d7d; font-size: 11px; }
+
+.po-diag-estado {
+  color: #9e9e9e; padding-bottom: 8px; margin-bottom: 8px;
+  border-bottom: 1px solid #242424;
+}
+.po-diag-estado b { color: #f2f2f2; }
+
+.po-diag-vazio { color: #ffb020; line-height: 1.5; }
+
+.po-diag-tab { width: 100%; border-collapse: collapse; }
+.po-diag-tab td { padding: 3px 8px 3px 0; border-bottom: 1px solid #1a1a1a; }
+/* A tecla em destaque: é o que se procura ao correr o olho pela lista. */
+.po-diag-tab td:first-child { color: #f2f2f2; font-weight: 700; width: 90px; }
+.po-diag-tab td.num { color: #7d7d7d; text-align: right; width: 70px; }
+
+/* O botão do diagnóstico e a versão da tela, no canto do cabeçalho.
+   Discretos de propósito: precisam estar sempre disponíveis sem competir com
+   o que interessa, que é o retorno da bipada. */
+.po-diag-botao {
+  font: inherit; font-size: 13px; line-height: 1;
+  width: 24px; height: 24px; border-radius: 50%;
+  border: 1px solid #3a2a20; background: #150e0a; color: #9d8d7d;
+  cursor: pointer; padding: 0;
+}
+.po-diag-botao:active { background: var(--verde, #00c896); color: #000; }
+.po-versao { font-size: 11px; color: #5c5c5c; font-variant-numeric: tabular-nums; }

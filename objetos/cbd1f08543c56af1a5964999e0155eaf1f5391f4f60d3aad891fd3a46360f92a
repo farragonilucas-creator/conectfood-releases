@@ -1,0 +1,120 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  TAG.GO — o módulo de estoque, declarado para o ConectFOOD
+ * ============================================================
+ *
+ * O primeiro módulo da plataforma, e por isso o que define a forma dos
+ * próximos. Tudo que o Spec.go e o Conect Food vão fazer, fazem como aqui.
+ *
+ * ESTE ARQUIVO SÓ DECLARA. Ele não contém regra de negócio nenhuma: aponta
+ * para as rotas que já existem e diz o que elas acrescentam à interface e ao
+ * catálogo de permissões.
+ *
+ * Isso é de propósito, e é o que torna a separação barata. O código do estoque
+ * continua exatamente onde está, testado pelos mesmos 498 testes. O que muda é
+ * COMO a plataforma o encontra: antes era uma lista fixa dentro do servidor,
+ * agora é uma declaração que o módulo faz de si mesmo.
+ *
+ * Mover os arquivos para `src/modulos/estoque/` é um passo mecânico, para
+ * depois. A costura vem primeiro: cortar antes de saber onde é a linha é como
+ * se perde um sistema que funciona.
+ */
+
+module.exports = {
+  id: "estoque",
+  nome: "Tag.go",
+  descricao: "Rastreamento de cozinha: etiqueta, porcionamento, saída, contagem e CMV.",
+  versao: require("../../package.json").version,
+
+  /**
+   * As permissões que este módulo acrescenta ao catálogo.
+   *
+   * A plataforma não sabe o que é "porcionar" nem "dar baixa em etiqueta" —
+   * quem sabe é o estoque, e é ele que diz. Quando o Spec.go chegar, ele traz
+   * as dele e ninguém precisa editar o catálogo central.
+   */
+  permissoes: [
+    {
+      grupo: "Operação do dia",
+      itens: [
+        { chave: "etiquetas.criar", nome: "Criar e imprimir etiquetas" },
+        { chave: "etiquetas.baixar", nome: "Dar baixa em etiqueta" },
+        { chave: "etiquetas.excluir", nome: "Excluir etiqueta (devolve ao estoque)" },
+        { chave: "recebimento.lancar", nome: "Lançar recebimento de mercadoria" },
+        { chave: "contagem.fazer", nome: "Fazer contagem de estoque" },
+        { chave: "perdas.lancar", nome: "Lançar perda e descarte" },
+      ],
+    },
+    {
+      grupo: "Cadastros",
+      itens: [
+        { chave: "produtos.ver", nome: "Ver o catálogo de produtos" },
+        { chave: "produtos.cadastrar", nome: "Cadastrar e editar produtos" },
+        { chave: "produtos.desativar", nome: "Desativar produto" },
+        { chave: "cadastros.gerenciar", nome: "Gerenciar categorias, locais e fornecedores" },
+      ],
+    },
+    {
+      grupo: "Gestão",
+      itens: [
+        { chave: "relatorios.ver", nome: "Ver relatórios" },
+        { chave: "contagem.excluir", nome: "Excluir contagem (desfaz os ajustes)" },
+      ],
+    },
+  ],
+
+  /**
+   * O que entra no menu, na ordem do fluxo de trabalho.
+   *
+   * A ordem é a do dia na cozinha — chega, etiqueta, porciona, sai, conta —, e
+   * não a alfabética. Menu que não segue o trabalho obriga a pessoa a procurar.
+   */
+  abas: [
+    { id: "etiquetas", label: "Etiquetas", icone: "🏷", permissao: "etiquetas.criar" },
+    { id: "recebimento", label: "Recebimento", icone: "🚚", permissao: "recebimento.lancar" },
+    { id: "porcionamento", label: "Porcionamento", icone: "🔪", permissao: "etiquetas.criar" },
+    { id: "saida", label: "Saída", icone: "📤", permissao: "etiquetas.baixar" },
+    { id: "contagem", label: "Contagem", icone: "🧮", permissao: "contagem.fazer" },
+    { id: "produtos", label: "Produtos", icone: "📦", permissao: "produtos.ver" },
+    { id: "cadastros", label: "Cadastros", icone: "🗂", permissao: "cadastros.gerenciar" },
+    { id: "compras", label: "Compras", icone: "🛒", permissao: "relatorios.ver" },
+    { id: "relatorios", label: "Relatórios", icone: "📄", permissao: "relatorios.ver" },
+    { id: "analise", label: "Análise", icone: "📊", permissao: "relatorios.ver" },
+  ],
+
+  /**
+   * As rotas da API.
+   *
+   * O caminho vai declarado aqui, e não escondido dentro do router, porque é a
+   * plataforma que decide a ordem de montagem — caminho mais comprido primeiro,
+   * senão uma rota genérica engole a específica. Ver `montarRotas`.
+   */
+  rotas: [
+    { caminho: "/api/products", router: require("../routes/produtos") },
+    { caminho: "/api/labels", router: require("../routes/etiquetas") },
+    { caminho: "/api/recebimentos", router: require("../routes/recebimentos") },
+    { caminho: "/api/chamados", router: require("../routes/chamados") },
+    { caminho: "/api/contagens", router: require("../routes/contagens") },
+    { caminho: "/api/movimentacoes", router: require("../routes/movimentacoes") },
+    { caminho: "/api/impressao", router: require("../routes/impressao") },
+    { caminho: "/api/relatorios", router: require("../routes/controle") },
+    { caminho: "/api/relatorios", router: require("../routes/analise") },
+    { caminho: "/api/relatorios", router: require("../routes/compras") },
+    /**
+     * O posto de saída é do estoque, mas tem porta própria: ele é a única
+     * parte do sistema que atende SEM login, com uma chave de aparelho. Ver
+     * src/routes/posto.js.
+     */
+    { caminho: "/api/posto", router: require("../routes/posto") },
+    /**
+     * Categorias, locais e fornecedores ficam no estoque por enquanto.
+     *
+     * Fornecedor vai subir para a plataforma no dia em que existir um módulo
+     * financeiro — contas a pagar precisa do mesmo cadastro. Enquanto só o
+     * estoque usa, duplicar a decisão seria inventar trabalho.
+     */
+    { caminho: "/api", router: require("../routes/cadastros") },
+  ],
+};

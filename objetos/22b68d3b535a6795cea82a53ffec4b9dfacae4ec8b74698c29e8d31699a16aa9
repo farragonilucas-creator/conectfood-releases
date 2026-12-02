@@ -1,0 +1,275 @@
+"use strict";
+
+const express = require("express");
+const auth = require("../auth");
+const senha = require("../senha");
+const posto = require("../posto");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto } = require("../util");
+
+/**
+ * O CÓDIGO MÍNIMO SUBIU DE 4 PARA 6 DÍGITOS.
+ *
+ * Quatro dígitos são dez mil combinações. Enquanto o sistema só existia na rede
+ * da casa isso bastava — quem está lá dentro já passou pela porta. Com acesso
+ * remoto, o login passa a ser alcançável de qualquer lugar do mundo, e dez mil
+ * é pouco: um programa percorre tudo rápido demais para o limite de tentativas
+ * ser a única defesa.
+ *
+ * Seis dígitos são um milhão — cem vezes mais —, e continuam sendo um número
+ * que alguém decora e digita de luva na cozinha. Foi o ponto de equilíbrio.
+ *
+ * OS CÓDIGOS DE 4 E 5 DÍGITOS QUE JÁ EXISTEM CONTINUAM VALENDO. Invalidá-los
+ * trancaria a equipe inteira do lado de fora numa atualização, no meio do
+ * serviço, sem aviso. Eles aparecem como pendência na tela de estado do
+ * sistema, para serem trocados com calma.
+ */
+const CODIGO_VALIDO = /^\d{6,10}$/;
+const AVISO_CODIGO = "O código deve ter de 6 a 10 dígitos.";
+
+const router = express.Router();
+
+// Toda esta área é do administrador — e o código de ninguém sai daqui em texto puro.
+router.use(auth.exigirLogin, auth.exigir("funcionarios.gerenciar"));
+
+function paraTela(emp, perfis = []) {
+  const perfil = perfis.find((p) => p.id === emp.perfilId);
+  return {
+    id: emp.id,
+    nome: emp.nome,
+    cargo: emp.cargo,
+    perfilId: emp.perfilId || null,
+    perfilNome: perfil ? perfil.nome : "sem perfil",
+    ativo: emp.ativo !== false,
+    pinMascara: emp.pinMascara || "••••",
+    /**
+     * A matrícula aparece INTEIRA, ao contrário do código. Não é descuido: ela é
+     * crachá, não senha. Esconder daria a impressão errada de que é segredo — e
+     * quem cadastra precisa poder ler o número para dizer à pessoa qual é o dela.
+     */
+    matricula: emp.matricula || null,
+    criadoEm: emp.criadoEm,
+  };
+}
+
+/**
+ * A matrícula é única entre quem está ATIVO.
+ *
+ * Entre os desativados pode repetir de propósito: o número volta para o bolo
+ * quando alguém sai, e segurar 999 números por causa de gente que não trabalha
+ * mais ali seria burocracia sem dono. O histórico não se perde porque a baixa
+ * grava o id da pessoa junto, não só o número.
+ */
+async function matriculaEmUso(dados, matricula, ignorarId) {
+  const lista = await dados.funcionarios.listar();
+  return lista.some(
+    (e) => e.id !== ignorarId && e.ativo !== false && texto(e.matricula) === texto(matricula)
+  );
+}
+
+/**
+ * O perfil é o que define o que a pessoa pode fazer. Sem perfil válido ela
+ * entraria no sistema sem permissão nenhuma — então aqui isso é resolvido de
+ * forma explícita, com o de Funcionário como padrão.
+ */
+async function resolverPerfil(dados, perfilIdPedido) {
+  const perfis = await dados.perfis.listar();
+  const pedido = texto(perfilIdPedido);
+  if (pedido) {
+    const achado = perfis.find((p) => p.id === pedido);
+    if (!achado) return { erro: "Perfil não encontrado" };
+    return { perfil: achado, perfis };
+  }
+  const padrao =
+    perfis.find((p) => p.id === "PERFILFUNC") ||
+    perfis.slice().sort((a, b) => a.permissoes.length - b.permissoes.length)[0];
+  if (!padrao) return { erro: "Nenhum perfil cadastrado — crie um perfil antes." };
+  return { perfil: padrao, perfis };
+}
+
+/** O cargo antigo continua existindo, derivado do perfil, para não quebrar nada. */
+function cargoDoPerfil(perfil) {
+  return perfil.permissoes.includes("config.gerenciar") ? "admin" : "funcionario";
+}
+
+async function codigoEmUso(dados, pin, ignorarId) {
+  const cfg = await dados.config.ler();
+  if (senha.conferir(pin, cfg.adminPinHash)) return true;
+  const lista = await dados.funcionarios.listar();
+  return lista.some((e) => e.id !== ignorarId && e.pinHash && senha.conferir(pin, e.pinHash));
+}
+
+/**
+ * OS PERFIS DISPONÍVEIS, para a tela de funcionários montar o seletor.
+ *
+ * Fica aqui, e não em `/api/perfis`, porque aquela rota exige
+ * `perfis.gerenciar` — uma permissão diferente. Quem só gerencia pessoas
+ * levaria 403 ao abrir a tela, e o carregamento inteiro cairia junto por causa
+ * de um dado que ela nem edita.
+ *
+ * Vai só id e nome: quem precisa ver as permissões de cada perfil usa a tela
+ * de Perfis, que é de quem pode mexer nelas.
+ */
+router.get(
+  "/opcoes",
+  rota(async (req, res) => {
+    const perfis = await usar().perfis.listar();
+    res.json({ perfis: perfis.map((p) => ({ id: p.id, nome: p.nome })) });
+  })
+);
+
+router.get(
+  "/",
+  rota(async (req, res) => {
+    const dados = usar();
+    const [lista, perfis] = await Promise.all([
+      dados.funcionarios.listar(),
+      dados.perfis.listar(),
+    ]);
+    res.json(lista.map((e) => paraTela(e, perfis)));
+  })
+);
+
+router.post(
+  "/",
+  rota(async (req, res) => {
+    const dados = usar();
+    const nome = texto((req.body || {}).nome);
+    const pin = texto((req.body || {}).pin);
+
+    if (!nome || !pin) return res.status(400).json({ error: "Nome e código são obrigatórios" });
+    if (!CODIGO_VALIDO.test(pin)) {
+      return res.status(400).json({ error: AVISO_CODIGO });
+    }
+    if (await codigoEmUso(dados, pin)) {
+      return res.status(400).json({ error: "Esse código já está em uso" });
+    }
+
+    const { perfil, perfis, erro } = await resolverPerfil(dados, (req.body || {}).perfilId);
+    if (erro) return res.status(400).json({ error: erro });
+
+    /**
+     * A matrícula sai pronta se ninguém escolher. Cadastrar gente não deveria
+     * exigir mais uma decisão: quem cadastra quer terminar, não numerar crachá.
+     */
+    const pedida = texto((req.body || {}).matricula);
+    let matricula = pedida;
+    if (pedida) {
+      if (!posto.matriculaValida(pedida)) {
+        return res.status(400).json({ error: "A matrícula tem 6 dígitos. Deixe em branco para o sistema gerar." });
+      }
+      if (await matriculaEmUso(dados, pedida)) {
+        return res.status(400).json({ error: "Essa matrícula já é de outra pessoa." });
+      }
+    } else {
+      matricula = posto.proximaMatricula(await dados.funcionarios.listar());
+      if (!matricula) {
+        return res.status(400).json({ error: "As matrículas de 6 dígitos estão esgotadas." });
+      }
+    }
+
+    const emp = await dados.funcionarios.criar({
+      id: uid(),
+      nome,
+      perfilId: perfil.id,
+      cargo: cargoDoPerfil(perfil),
+      ativo: true,
+      pinHash: senha.gerarHash(pin),
+      /** Só o número de dígitos — nunca o código. Ver src/auth.js. */
+      pinDigitos: pin.length,
+      pinMascara: senha.mascarar(pin),
+      matricula,
+      criadoEm: agora(),
+    });
+    res.json(paraTela(emp, perfis));
+  })
+);
+
+router.put(
+  "/:id",
+  rota(async (req, res) => {
+    const dados = usar();
+    const emp = await dados.funcionarios.achar(req.params.id);
+    if (!emp) return res.status(404).json({ error: "Funcionário não encontrado" });
+
+    const nome = texto((req.body || {}).nome, emp.nome);
+    const pin = texto((req.body || {}).pin);
+
+    if (!nome) return res.status(400).json({ error: "Nome é obrigatório" });
+
+    const { perfil, perfis, erro } = await resolverPerfil(
+      dados,
+      (req.body || {}).perfilId || emp.perfilId
+    );
+    if (erro) return res.status(400).json({ error: erro });
+
+    const patch = { nome, perfilId: perfil.id, cargo: cargoDoPerfil(perfil) };
+
+    /**
+     * Quem já estava cadastrado antes da matrícula existir não tem número. Em vez
+     * de deixar essa pessoa sem crachá para sempre, qualquer edição do cadastro
+     * dela adota um número livre — assim o posto passa a reconhecê-la sem ninguém
+     * precisar saber que houve uma migração.
+     */
+    const matriculaPedida = texto((req.body || {}).matricula);
+    if (matriculaPedida) {
+      if (!posto.matriculaValida(matriculaPedida)) {
+        return res.status(400).json({ error: "A matrícula tem 6 dígitos." });
+      }
+      if (await matriculaEmUso(dados, matriculaPedida, emp.id)) {
+        return res.status(400).json({ error: "Essa matrícula já é de outra pessoa." });
+      }
+      patch.matricula = matriculaPedida;
+    } else if (!texto(emp.matricula)) {
+      patch.matricula = posto.proximaMatricula(await dados.funcionarios.listar());
+    }
+
+    if (pin) {
+      if (!CODIGO_VALIDO.test(pin)) {
+        return res.status(400).json({ error: AVISO_CODIGO });
+      }
+      if (await codigoEmUso(dados, pin, emp.id)) {
+        return res.status(400).json({ error: "Esse código já está em uso" });
+      }
+      patch.pinHash = senha.gerarHash(pin);
+      patch.pinMascara = senha.mascarar(pin);
+      patch.pinDigitos = pin.length;
+    }
+
+    if ((req.body || {}).ativo !== undefined) patch.ativo = (req.body || {}).ativo !== false;
+
+    const atualizado = await dados.funcionarios.atualizar(emp.id, patch);
+
+    // Trocou código, perfil ou desativou: sessões abertas dessa pessoa caem,
+    // porque as permissões ficam guardadas na sessão.
+    if (pin || emp.perfilId !== perfil.id || patch.ativo === false) {
+      await auth.encerrarSessoesDoUsuario(emp.id);
+    }
+
+    res.json(paraTela(atualizado, perfis));
+  })
+);
+
+/**
+ * Não apaga de verdade: desativa. Assim etiquetas, recebimentos e contagens
+ * antigas continuam mostrando quem foi o responsável.
+ */
+router.delete(
+  "/:id",
+  rota(async (req, res) => {
+    const dados = usar();
+    const emp = await dados.funcionarios.achar(req.params.id);
+    if (!emp) return res.status(404).json({ error: "Funcionário não encontrado" });
+
+    // pinHash em null: o código dela para de funcionar imediatamente
+    await dados.funcionarios.atualizar(emp.id, { ativo: false, pinHash: null });
+    await auth.encerrarSessoesDoUsuario(emp.id);
+    res.json({ ok: true, desativado: true });
+  })
+);
+
+/** Regras compartilhadas com a tela de Pessoas do ConectFOOD — uma só fonte de verdade. */
+router.regras = { CODIGO_VALIDO, AVISO_CODIGO, matriculaEmUso, resolverPerfil, cargoDoPerfil, codigoEmUso, paraTela };
+
+module.exports = router;

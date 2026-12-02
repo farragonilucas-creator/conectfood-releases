@@ -1,0 +1,501 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  PESSOAS.GO — as rotas do ponto dentro do ConectFOOD
+ * ============================================================
+ *
+ * DUAS PORTAS NO MESMO ROTEADOR.
+ *
+ *   /api/ponto/posto/...   o POSTO DE PONTO. Não tem sessão: quem bate o ponto
+ *                          se identifica digitando o PRÓPRIO código de acesso
+ *                          do ConectFOOD, o mesmo do login. Um código por
+ *                          pessoa, nada novo para decorar. O portão do módulo
+ *                          deixa passar pedido sem sessão (ver auth.js) e o
+ *                          limite de tentativas é o mesmo do login.
+ *
+ *   /api/ponto/...         o ADMINISTRATIVO. Exige login e permissão, cortada
+ *                          pelo método como no Fin.go: GET lê (ponto.ver), o
+ *                          resto muda (ponto.gerenciar). Rota nova que grava já
+ *                          nasce travada.
+ *
+ * O administrador da instalação (id "admin") não é funcionário e não bate
+ * ponto: ele não tem matrícula nem ficha, e um registro dele quebraria o
+ * espelho de ponto.
+ */
+
+const path = require("path");
+const express = require("express");
+const auth = require("../auth");
+const config = require("../config");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const motor = require("../ponto/motor");
+const U = require("../ponto/util");
+
+const router = express.Router();
+
+let configurado = false;
+function garantirMotor() {
+  if (configurado) return;
+  motor.configurar(path.join(config.dataDir, "ponto"));
+  configurado = true;
+}
+garantirMotor();
+
+const espera = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function pessoas() {
+  const lista = await usar().funcionarios.listar();
+  return lista.map(motor.comFicha);
+}
+async function pessoa(id) {
+  return (await pessoas()).find((p) => p.id === id) || null;
+}
+const quem = (req) => (req.usuario && req.usuario.nome) || "?";
+
+/* ======================= POSTO (sem sessão) ======================= */
+
+router.get("/posto/hora", (req, res) => res.json({ agora: Date.now(), empresa: motor.config().empresa, httpsPorta: config.httpsPort }));
+
+/**
+ * PONTO PELO CELULAR. Mesma identificação e mesma foto obrigatória do posto;
+ * muda só de onde vem. Duas travas no SERVIDOR, não na tela:
+ *   - a casa precisa ter ligado (config.pontoCelular);
+ *   - o pedido precisa vir da REDE DA CASA (IP privado: 10.x, 172.16-31.x,
+ *     192.168.x). É isso que quer dizer "conectado no nosso Wi-Fi" — se um dia
+ *     o servidor for publicado na internet, de fora ninguém bate ponto.
+ */
+const seguro = require("../nucleo/seguro");
+const ipLimpo = (req) => String(req.ip || "").replace(/^::ffff:/, "");
+function celularLiberado(req) {
+  if (!motor.config().pontoCelular) return "O ponto pelo celular está desligado. Use o posto da loja.";
+  const ip = ipLimpo(req);
+  if (!seguro.ehPrivado(ip) && ip !== "127.0.0.1" && ip !== "::1") return "Conecte o celular no Wi-Fi da loja para bater o ponto.";
+  return null;
+}
+router.get("/posto/celular", (req, res) => {
+  const bloqueio = celularLiberado(req);
+  res.json({ ativo: !bloqueio, motivo: bloqueio || "", empresa: motor.config().empresa, agora: Date.now() });
+});
+
+/**
+ * Confere quem está no posto: pelo QR do crachá ({ qr }) ou pelo código de
+ * acesso digitado ({ pin }). Devolve a pessoa (com ficha) ou responde o erro.
+ * Crachá que não existe conta como tentativa errada, igual a código errado.
+ */
+async function identificar(req, res) {
+  if (auth.bloqueado(req)) {
+    res.status(429).json({ error: `Muitas tentativas. Tente de novo em ${auth.minutosParaLiberar(req)} min.` });
+    return null;
+  }
+  const corpo = req.body || {};
+  let achado = null;
+  if (corpo.qr) {
+    const id = motor.funcIdDoCracha(corpo.qr);
+    if (id) achado = { id };
+  } else {
+    const pin = String(corpo.pin || "").replace(/\D/g, "");
+    achado = pin.length >= 4 ? await auth.autenticar(pin) : null;
+  }
+  if (!achado) {
+    auth.registrarFalha(req);
+    await espera(auth.atrasoDeFalha(req));
+    res.status(404).json({ error: corpo.qr ? "Crachá não reconhecido. Se ele foi trocado, use o novo ou digite o código." : "Código não reconhecido" });
+    return null;
+  }
+  if (achado.id === "admin") {
+    res.status(403).json({ error: "O administrador da instalação não bate ponto. Use o código de funcionário." });
+    return null;
+  }
+  const p = await pessoa(achado.id);
+  if (!p || !p.ativo) {
+    res.status(404).json({ error: "Código não reconhecido" });
+    return null;
+  }
+  if (p.temFicha && p.participa === false) {
+    res.status(403).json({ error: "Seu cadastro não está no controle de ponto. Fale com o gerente." });
+    return null;
+  }
+  return p;
+}
+
+router.post(
+  "/posto/identificar",
+  rota(async (req, res) => {
+    if ((req.body || {}).origem === "celular") {
+      const bloqueio = celularLiberado(req);
+      if (bloqueio) return res.status(403).json({ error: bloqueio });
+    }
+    const p = await identificar(req, res);
+    if (!p) return;
+    const st = motor.estadoDe(p.id);
+    res.json({
+      nome: p.nome,
+      apelido: p.nome.split(" ")[0],
+      estado: st.estado,
+      proximas: motor.PROXIMAS[st.estado],
+      hoje: st.hoje.map((r) => ({ tipo: motor.NOME_TIPO[r.tipo], hora: r.hora.slice(0, 5) })),
+      /** Ajustes que o gerente propôs e ainda esperam o aceite desta pessoa. */
+      ajustes: motor.ajustesPendentesDe(p.id).map((a) => ({
+        id: a.id, tipo: a.tipo, tipoNome: motor.NOME_TIPO[a.tipo], data: a.data, hora: a.hora.slice(0, 5), motivo: a.motivo,
+      })),
+    });
+  })
+);
+
+router.post(
+  "/posto/registrar",
+  rota(async (req, res) => {
+    const celular = (req.body || {}).origem === "celular";
+    if (celular) {
+      const bloqueio = celularLiberado(req);
+      if (bloqueio) return res.status(403).json({ error: bloqueio });
+    }
+    const p = await identificar(req, res);
+    if (!p) return;
+    const r = motor.baterPonto(p, String((req.body || {}).tipo || ""), (req.body || {}).foto, req.ip, celular ? "celular" : "posto");
+    if (r.erro) return res.status(r.status).json({ error: r.erro });
+    res.json(r);
+  })
+);
+
+/** A pessoa aceita um ajuste proposto pelo gerente, com a própria foto. */
+router.post(
+  "/posto/ajustes/aceitar",
+  rota(async (req, res) => {
+    const celular = (req.body || {}).origem === "celular";
+    if (celular) {
+      const bloqueio = celularLiberado(req);
+      if (bloqueio) return res.status(403).json({ error: bloqueio });
+    }
+    const p = await identificar(req, res);
+    if (!p) return;
+    const r = motor.aceitarAjuste(String((req.body || {}).id || ""), p, (req.body || {}).foto, req.ip);
+    if (r.erro) return res.status(r.status).json({ error: r.erro });
+    res.json(r);
+  })
+);
+
+/* ======================= ADMINISTRATIVO ======================= */
+
+router.use(auth.exigirLogin);
+router.use((req, res, next) => {
+  const le = req.method === "GET" || req.method === "HEAD";
+  return auth.exigir(le ? "ponto.ver" : "ponto.gerenciar")(req, res, next);
+});
+
+const responder = (res, r) => (r && r.erro ? res.status(r.status || 400).json({ error: r.erro }) : res.json(r));
+const mesDe = (q) => (/^\d{4}-\d{2}$/.test(q || "") ? q : U.dataStr().slice(0, 7));
+
+router.get(
+  "/config",
+  rota(async (req, res) => res.json({ ...motor.config(), ocorrencias: motor.OCORRENCIAS }))
+);
+router.put(
+  "/config",
+  rota(async (req, res) => res.json(motor.salvarConfig(req.body || {}, quem(req))))
+);
+
+router.get(
+  "/pessoas",
+  rota(async (req, res) => res.json(await pessoas()))
+);
+router.put(
+  "/pessoas/:id",
+  rota(async (req, res) => {
+    const p = await pessoa(req.params.id);
+    if (!p) return res.status(404).json({ error: "Pessoa não encontrada no cadastro do ConectFOOD" });
+    motor.salvarFicha(p.id, req.body || {}, quem(req));
+    res.json(await pessoa(p.id));
+  })
+);
+
+router.get(
+  "/painel",
+  rota(async (req, res) => {
+    const hoje = U.dataStr();
+    const c = motor.config();
+    const esc = motor.verEscala(hoje.slice(0, 7), []);
+    const agoraMin = U.hm2min(U.horaStr().slice(0, 5));
+    const lista = (await pessoas())
+      .filter((p) => p.ativo && p.participa !== false)
+      .map((p) => {
+        const st = motor.estadoDe(p.id);
+        const e = (esc.escala[p.id] || {})[hoje] || "";
+        const oc = motor.ocorrenciasDe(p.id).find((o) => hoje >= o.dataIni && hoje <= (o.dataFim || o.dataIni));
+        let aviso = "";
+        if (e === "T" && !oc && !esc.feriados[hoje] && !st.hoje.length && agoraMin > U.hm2min(p.turno.entrada) + c.toleranciaMarcacao) aviso = "Não registrou entrada";
+        return {
+          id: p.id, nome: p.nome, setor: p.setor, turno: p.turno, temFicha: p.temFicha, escala: e, estado: st.estado, aviso,
+          ocorrencia: oc ? motor.OCORRENCIAS[oc.tipo] : "",
+          hoje: st.hoje.map((r) => ({ nsr: r.nsr, tipo: r.tipo, hora: r.hora.slice(0, 5), foto: r.foto, origem: r.origem })),
+        };
+      });
+    res.json({ hoje, feriado: esc.feriados[hoje] || "", lista });
+  })
+);
+
+router.get(
+  "/foto",
+  rota(async (req, res) => {
+    const f = motor.caminhoFoto(req.query.f);
+    if (!f) return res.status(404).json({ error: "Foto não encontrada" });
+    res.setHeader("Cache-Control", "private, max-age=86400");
+    res.sendFile(f);
+  })
+);
+
+router.get(
+  "/escala",
+  rota(async (req, res) => {
+    const ps = (await pessoas()).filter((p) => p.ativo && p.participa !== false);
+    res.json({ ...motor.verEscala(mesDe(req.query.mes), ps), pessoas: ps });
+  })
+);
+router.post(
+  "/escala/gerar",
+  rota(async (req, res) => {
+    const mes = (req.body || {}).mes;
+    if (!/^\d{4}-\d{2}$/.test(mes || "")) return res.status(400).json({ error: "Mês inválido" });
+    const ids = (req.body || {}).ids;
+    const ps = (await pessoas()).filter((p) => p.ativo && p.participa !== false && p.temFicha && (!Array.isArray(ids) || !ids.length || ids.includes(p.id)));
+    if (!ps.length) return res.status(400).json({ error: "Nenhuma pessoa com ficha de ponto. Preencha a ficha em Funcionários." });
+    motor.gerar(mes, ps, quem(req));
+    res.json({ ok: true, pessoas: ps.length });
+  })
+);
+/* Apaga a escala do mês. Só com o código do administrador, que é conferido aqui no servidor. */
+router.post(
+  "/escala/limpar",
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    if (!/^\d{4}-\d{2}$/.test(corpo.mes || "")) return res.status(400).json({ error: "Mês inválido" });
+    if (auth.bloqueado(req)) return res.status(429).json({ error: `Muitas tentativas. Tente de novo em ${auth.minutosParaLiberar(req)} min.` });
+    const pin = String(corpo.pin || "").replace(/\D/g, "");
+    const autorizou = pin.length >= 4 ? await auth.confirmarAdmin(pin) : null;
+    if (!autorizou) {
+      auth.registrarFalha(req);
+      await espera(auth.atrasoDeFalha(req));
+      return res.status(403).json({ error: "Código de administrador incorreto" });
+    }
+    responder(res, motor.limparEscala(corpo.mes, `${quem(req)} (autorizado por ${autorizou.nome})`));
+  })
+);
+router.put(
+  "/escala/dia",
+  rota(async (req, res) => responder(res, motor.mudarDia(req.body || {}, quem(req))))
+);
+
+router.get(
+  "/registros",
+  rota(async (req, res) => {
+    const nomes = Object.fromEntries((await pessoas()).map((p) => [p.id, p.nome]));
+    const l = motor.listarRegistros(mesDe(req.query.mes), { funcId: req.query.funcId, data: req.query.data });
+    res.json(l.map((r) => ({ ...r, nome: nomes[r.funcId] || "?" })));
+  })
+);
+router.post(
+  "/registros/ajuste",
+  rota(async (req, res) => {
+    const p = await pessoa((req.body || {}).funcId);
+    if (!p) return res.status(404).json({ error: "Pessoa não encontrada" });
+    // Não entra no espelho agora: fica pendente até a pessoa aceitar no posto, com foto.
+    responder(res, motor.propoeAjuste({ ...(req.body || {}), pessoa: p, quem: quem(req), ip: req.ip }));
+  })
+);
+router.get(
+  "/ajustes",
+  rota(async (req, res) => {
+    const nomes = Object.fromEntries((await pessoas()).map((p) => [p.id, p.nome]));
+    res.json(motor.listarAjustes({ funcId: req.query.funcId }).map((a) => ({ ...a, nome: nomes[a.funcId] || a.nome || "?" })));
+  })
+);
+router.delete(
+  "/ajustes/:id",
+  rota(async (req, res) => responder(res, motor.cancelarAjuste(req.params.id, quem(req))))
+);
+router.post(
+  "/registros/desconsiderar",
+  rota(async (req, res) => responder(res, motor.desconsiderar(Number((req.body || {}).nsr), (req.body || {}).motivo, quem(req))))
+);
+
+router.get(
+  "/ocorrencias",
+  rota(async (req, res) => {
+    // suspensão não se lança aqui: nasce de uma advertência (com termo e motivo)
+    const { suspensao, ...tipos } = motor.OCORRENCIAS;
+    res.json({ lista: motor.listarOcorrencias(req.query.mes), tipos: { ...tipos, suspensao } , manuais: Object.keys(tipos) });
+  })
+);
+router.post(
+  "/ocorrencias",
+  rota(async (req, res) => {
+    const p = await pessoa((req.body || {}).funcId);
+    if (!p) return res.status(400).json({ error: "Pessoa inválida" });
+    if ((req.body || {}).tipo === "suspensao") return res.status(400).json({ error: "Suspensão se aplica pela tela de Advertências, com termo e motivo." });
+    responder(res, motor.lancarOcorrencia(req.body || {}, quem(req)));
+  })
+);
+router.delete(
+  "/ocorrencias/:id",
+  rota(async (req, res) => {
+    const o = motor.listarOcorrencias().find((x) => x.id === req.params.id);
+    if (o && o.tipo === "suspensao") return res.status(400).json({ error: "Essa suspensão veio de uma advertência: para tirar, anule a advertência." });
+    responder(res, motor.removerOcorrencia(req.params.id, quem(req)));
+  })
+);
+
+/* ---------------------------- advertências ---------------------------- */
+
+router.get(
+  "/advertencias",
+  rota(async (req, res) => {
+    const ps = await pessoas();
+    const lista = motor.listarAdvertencias({ funcId: req.query.funcId, mes: req.query.mes });
+    const historico = Object.fromEntries(ps.filter((p) => p.ativo).map((p) => [p.id, motor.historicoAdvertencias(p.id)]));
+    res.json({ lista, historico, tipos: motor.TIPOS_ADVERTENCIA, motivos: motor.MOTIVOS_ADVERTENCIA, enquadramentos: motor.ENQUADRAMENTOS });
+  })
+);
+router.get(
+  "/advertencias/sugestoes",
+  rota(async (req, res) => {
+    const ps = (await pessoas()).filter((p) => p.ativo && p.temFicha && p.participa !== false);
+    res.json(motor.sugestoesAdvertencia(ps, mesDe(req.query.mes)));
+  })
+);
+router.post(
+  "/advertencias",
+  rota(async (req, res) => {
+    const p = await pessoa((req.body || {}).funcId);
+    if (!p) return res.status(400).json({ error: "Escolha a pessoa" });
+    responder(res, motor.criarAdvertencia(req.body || {}, p, quem(req)));
+  })
+);
+router.put(
+  "/advertencias/:id/ciencia",
+  rota(async (req, res) => responder(res, motor.registrarCiencia(req.params.id, req.body || {}, quem(req))))
+);
+router.post(
+  "/advertencias/:id/anular",
+  rota(async (req, res) => responder(res, motor.anularAdvertencia(req.params.id, (req.body || {}).motivo, quem(req))))
+);
+
+router.get(
+  "/apuracao",
+  rota(async (req, res) => {
+    const mes = mesDe(req.query.mes);
+    const c = motor.config();
+    const ps = (await pessoas()).filter((p) => p.temFicha && p.participa !== false && (p.ativo || req.query.funcId === p.id));
+    if (req.query.funcId) {
+      const p = ps.find((x) => x.id === req.query.funcId);
+      if (!p) return res.status(404).json({ error: "Pessoa sem ficha de ponto" });
+      return res.json({ ...motor.apurar(p, mes), pessoa: p, empresa: c.empresa, cnpj: c.cnpj });
+    }
+    res.json({
+      mes,
+      lista: ps.map((p) => {
+        const r = motor.apurar(p, mes);
+        return {
+          funcId: p.id, nome: p.nome, setor: p.setor, faltas: r.faltas.length, suspensoes: r.suspensoes.length, dsrPerdidos: r.dsrPerdidos,
+          ocorrenciasAtraso: r.ocorrenciasAtraso, perdeAssiduidade: r.perdeAssiduidade, banco: r.banco, valores: r.valores,
+          beneficios: r.beneficios, alertas: r.alertas.length, diasPrevistos: r.diasPrevistos, diasTrabalhados: r.diasTrabalhados,
+        };
+      }),
+    });
+  })
+);
+
+function csv(linhas) {
+  return "﻿" + linhas.map((l) => l.map((v) => {
+    const s = v == null ? "" : String(v);
+    return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }).join(";")).join("\r\n");
+}
+const virgula = (n) => String(n ?? "").replace(".", ",");
+
+router.get(
+  "/exportar/marcacoes.csv",
+  rota(async (req, res) => {
+    const mes = mesDe(req.query.mes);
+    const nomes = Object.fromEntries((await pessoas()).map((p) => [p.id, p.nome]));
+    const linhas = [["NSR", "Data", "Hora", "Dia de referência", "Matrícula", "Nome", "Tipo", "Origem", "Motivo do ajuste", "Ajustado por", "Desconsiderada", "Motivo", "Foto", "Hash"]];
+    for (const r of motor.listarRegistros(mes).sort((a, b) => a.nsr - b.nsr)) {
+      linhas.push([r.nsr, r.data, r.hora, r.dataRef, r.matricula, nomes[r.funcId], r.tipoNome, r.origem, r.ajuste?.motivo, r.ajuste?.por, r.anulado ? "SIM" : "", r.anulado?.motivo, r.foto, r.hash]);
+    }
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="marcacoes_${mes}.csv"`);
+    res.send(csv(linhas));
+  })
+);
+router.get(
+  "/exportar/fechamento.csv",
+  rota(async (req, res) => {
+    const mes = mesDe(req.query.mes);
+    const ps = (await pessoas()).filter((p) => p.ativo && p.temFicha && p.participa !== false);
+    const nomesBen = [...new Set(ps.flatMap((p) => p.beneficios.map((b) => b.nome)))];
+    const linhas = [["Matrícula", "Nome", "Setor", "Salário", "Dias escalados", "Dias trabalhados", "Faltas", "Dias de suspensão", "DSR perdidos", "Atrasos/saídas antecipadas",
+      "Desconto faltas", "Desconto suspensão", "Desconto DSR", "Desconto atrasos", "Adicional noturno", "Indenização intervalo", "Banco anterior", "Banco crédito", "Banco débito", "Banco saldo",
+      ...nomesBen.map((n) => n + " (pago)"), "Desconto VT 6%"]];
+    for (const p of ps) {
+      const r = motor.apurar(p, mes), v = r.valores;
+      linhas.push([p.matricula, p.nome, p.setor, virgula(v.salario), r.diasPrevistos, r.diasTrabalhados, r.faltas.length, r.suspensoes.length, r.dsrPerdidos, r.ocorrenciasAtraso,
+        virgula(v.descontoFaltas), virgula(v.descontoSuspensao), virgula(v.descontoDSR), virgula(v.descontoAtrasos), virgula(v.adicionalNoturno), virgula(v.indenizacaoIntervalo),
+        U.min2hm(r.banco.anterior), U.min2hm(r.banco.credito), U.min2hm(r.banco.debito), U.min2hm(r.banco.final),
+        ...nomesBen.map((n) => virgula((r.beneficios.find((b) => b.nome === n) || {}).pago)), virgula(r.beneficios.reduce((s, b) => s + b.descontoVT, 0))]);
+    }
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="fechamento_${mes}.csv"`);
+    res.send(csv(linhas));
+  })
+);
+
+/* ---------------------------- crachás ---------------------------- */
+const QRCode = require("qrcode");
+// o crachá vale como credencial do posto: imprimir é de quem gerencia, não de quem só consulta
+router.get(
+  "/crachas",
+  auth.exigir("ponto.gerenciar"),
+  rota(async (req, res) => {
+    const ids = String(req.query.ids || "").split(",").filter(Boolean);
+    const ps = (await pessoas()).filter((p) => p.ativo && p.participa !== false && (!ids.length || ids.includes(p.id)));
+    const c = motor.config();
+    const lista = [];
+    for (const p of ps) {
+      const conteudo = motor.conteudoDoCracha(p.id);
+      const svg = await QRCode.toString(conteudo, { type: "svg", margin: 1, errorCorrectionLevel: "M" });
+      lista.push({ id: p.id, nome: p.nome, matricula: p.matricula, cargo: p.cargo, setor: p.setor, versao: motor.tokenDoCracha(p.id).versao, svg });
+    }
+    res.json({ empresa: c.empresa, lista });
+  })
+);
+router.post(
+  "/crachas/:id/novo",
+  rota(async (req, res) => {
+    const p = await pessoa(req.params.id);
+    if (!p) return res.status(404).json({ error: "Pessoa não encontrada" });
+    motor.tokenDoCracha(p.id, { novo: true, quem: quem(req) });
+    res.json({ ok: true });
+  })
+);
+
+/* ---------------------------- ponto pelo celular (cartaz) ---------------------------- */
+router.get(
+  "/celular",
+  auth.exigir("ponto.gerenciar"),
+  rota(async (req, res) => {
+    const porta = Number(config.port) || 3000;
+    const ips = seguro.enderecosDaCasa();
+    const enderecos = [];
+    for (const ip of ips) {
+      const url = `http://${ip}:${porta}/ponto/celular.html`;
+      enderecos.push({ ip, url, svg: await QRCode.toString(url, { type: "svg", margin: 1, errorCorrectionLevel: "M" }) });
+    }
+    res.json({ ativo: !!motor.config().pontoCelular, empresa: motor.config().empresa, enderecos });
+  })
+);
+
+router.get("/auditoria", rota(async (req, res) => res.json(motor.auditoria(mesDe(req.query.mes)))));
+router.get("/integridade", rota(async (req, res) => res.json(motor.integridade())));
+
+module.exports = router;

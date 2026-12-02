@@ -1,0 +1,748 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const config = require("./config");
+const senha = require("./senha");
+const {
+  CATEGORIAS_INICIAIS,
+  VERSAO_SEMENTE,
+  LOCAIS_INICIAIS,
+  VERSAO_LOCAIS,
+} = require("./sementes");
+const { PERFIS_INICIAIS, VERSAO_PERFIS, limparPermissoes } = require("./permissoes");
+const { IDS: TIPOS_ETIQUETA } = require("./etiquetas");
+const { uid, qtd, custo, num, texto, chave } = require("./util");
+
+const VERSAO_SCHEMA = 7;
+
+/**
+ * Unidades que saíram do cadastro. Produto que ainda as tem vai para "kg": a
+ * quantidade guardada continua a mesma, então o estoque deve ser pesado de novo
+ * na próxima contagem.
+ */
+const UNIDADES_MENSURAVEIS = ["kg", "g", "l", "ml"];
+const UNIDADE_ANTIGA = ["un", "maço", "bdj", "rolo", "fardo", "folha"];
+function unidadeMensuravel(u) {
+  if (UNIDADES_MENSURAVEIS.includes(u)) return u;
+  return UNIDADE_ANTIGA.includes(u) || !u ? "kg" : u;
+}
+
+/** Quantos registros de acesso a casa guarda. Passa disso, sai o mais antigo. */
+const LIMITE_AUDITORIA = 20000;
+
+/**
+ * A base fica carregada em memória e é a fonte da verdade durante a execução.
+ * Toda gravação em disco é atômica (escreve em arquivo temporário e renomeia) e
+ * enfileirada, então duas pessoas salvando ao mesmo tempo nunca corrompem nem
+ * sobrescrevem o trabalho uma da outra.
+ */
+let base = null;
+let gravando = false;
+let gravarDeNovo = false;
+let ultimoErroDeGravacao = null;
+
+function baseVazia() {
+  return {
+    schemaVersion: VERSAO_SCHEMA,
+    config: {
+      nomeSistema: "Tag.go",
+      adminPinHash: senha.gerarHash(config.adminPinInicial),
+      adminPinPadrao: true,
+      sementeVersao: 0,
+      perfisVersao: 0,
+      locaisVersao: 0,
+      impressora: "",
+      /**
+       * O rolo carregado na impressora. Guarda o MODO de impressão junto (driver ou
+       * TSPL), porque rolo e impressora andam juntos — separar os dois foi o que
+       * travou a impressão quando a máquina mudou.
+       */
+      rolo: "dk2205",
+      /**
+       * O papel escolhido na lista do DRIVER, com a medida que ele informou. Vazio
+       * significa "deixe o script escolher" — o que já cortou o QR uma vez, porque
+       * driver de etiquetadora recusa papel personalizado em silêncio.
+       */
+      papel: null,
+      /** Folga de segurança em mm. Ajustável: cada driver relata a área útil à sua maneira. */
+      margemMm: 0,
+      /**
+       * Chave do AGENTE DE IMPRESSÃO.
+       *
+       * Quando o sistema roda no Firebase, o servidor está na nuvem e não alcança a
+       * impressora da cozinha — nenhuma nuvem alcança. Então um programinha roda no
+       * computador da cozinha, pergunta "tem etiqueta para imprimir?" e imprime. Esta
+       * chave é como ele se identifica: não é sessão de pessoa, é de máquina.
+       *
+       * Fica em texto porque precisa ser copiada para o agente. Só o administrador lê.
+       */
+      agenteChave: "",
+      /** Última vez que o agente apareceu. É o que diz se a cozinha está ouvindo. */
+      agenteVistoEm: null,
+      /**
+       * Em que dia da semana a contagem é feita — e, por consequência, em que dia
+       * a semana do Tag.go fecha. 0 = domingo, 2 = terça. Ver src/semana.js.
+       */
+      diaDaContagem: 2,
+      // Nome antigo do mesmo ajuste; fica para bases já existentes não perderem nada
+      etiquetaTamanho: "dk2205",
+      atualizadoEm: new Date().toISOString(),
+    },
+    employees: [],
+    auditoria: [],
+    perfis: [],
+    categorias: [],
+    fornecedores: [],
+    /**
+     * Onde cada coisa mora: estoque seco, câmara fria, cozinha, bar, DML.
+     *
+     * Categoria diz O QUE é; local diz ONDE está. O mesmo produto pode mudar de
+     * local dez vezes por dia sem deixar de ser o que é — por isso o local vive
+     * na ETIQUETA (o volume físico), e no produto fica só o padrão de onde ele
+     * costuma ficar. Ver src/sementes.js.
+     */
+    locais: [],
+    products: [],
+    labels: [],
+    recebimentos: [],
+    contagens: [],
+    movimentacoes: [],
+    /**
+     * O faturamento de cada mês, lançado à mão. É a única informação do sistema
+     * que não nasce de uma operação da cozinha — ela vem do caixa, e existe por um
+     * motivo só: sem receita não há CMV%. Ver src/cmv.js.
+     */
+    faturamentos: [],
+    /**
+     * FICHAS TÉCNICAS do Spec.go (receita, rendimento e custo do prato).
+     *
+     * Mora no mesmo data.json dos outros módulos de propósito — é a razão de
+     * ser do ConectFOOD ser um servidor só (ver src/nucleo/modulos.js): "um
+     * login, um banco". A ficha NUNCA guarda custo calculado aqui — custo é
+     * sempre recalculado na hora a partir de `products`, para acompanhar o
+     * Tag.go sem ninguém precisar editar a ficha (ver repositorio/produtosTagGo.js
+     * do Spec.go).
+     */
+    fichas: [],
+  };
+}
+
+/** Cria as categorias iniciais que ainda não existem. Roda uma vez só. */
+function semear(base) {
+  if (num(base.config.sementeVersao) >= VERSAO_SEMENTE) return false;
+  const jaTem = new Set(base.categorias.map((c) => chave(c.nome)));
+  let ordem = base.categorias.length;
+  for (const nome of CATEGORIAS_INICIAIS) {
+    if (jaTem.has(chave(nome))) continue;
+    base.categorias.push({
+      id: uid(),
+      nome,
+      ordem: ordem++,
+      ativo: true,
+      criadoEm: new Date().toISOString(),
+    });
+  }
+  base.config.sementeVersao = VERSAO_SEMENTE;
+  return true;
+}
+
+/**
+ * Cria os locais iniciais que ainda não existem. Roda uma vez só.
+ *
+ * Gêmea de `semear`, e separada dela de propósito: as duas listas crescem em
+ * ritmos diferentes, e uma versão compartilhada faria acrescentar um local
+ * recriar categorias que a casa já tinha desativado.
+ */
+function semearLocais(base) {
+  if (num(base.config.locaisVersao) >= VERSAO_LOCAIS) return false;
+  const jaTem = new Set(base.locais.map((l) => chave(l.nome)));
+  let ordem = base.locais.length;
+  for (const nome of LOCAIS_INICIAIS) {
+    if (jaTem.has(chave(nome))) continue;
+    base.locais.push({
+      id: uid(),
+      nome,
+      ordem: ordem++,
+      ativo: true,
+      criadoEm: new Date().toISOString(),
+    });
+  }
+  base.config.locaisVersao = VERSAO_LOCAIS;
+  return true;
+}
+
+/** Cria os perfis iniciais que ainda não existem. Roda uma vez só. */
+function semearPerfis(base) {
+  if (num(base.config.perfisVersao) >= VERSAO_PERFIS) return false;
+  const jaTem = new Set(base.perfis.map((p) => p.id));
+  for (const perfil of PERFIS_INICIAIS) {
+    if (jaTem.has(perfil.id)) continue;
+    base.perfis.push({ ...perfil, criadoEm: new Date().toISOString() });
+  }
+  base.config.perfisVersao = VERSAO_PERFIS;
+  return true;
+}
+
+/* ------------------------------------------------------------------ *
+ * Migração — bases antigas continuam funcionando sem perder nada
+ * ------------------------------------------------------------------ */
+
+function migrar(bruta) {
+  const nova = baseVazia();
+  const cfgAntiga = bruta.config || {};
+
+  nova.config.nomeSistema = cfgAntiga.nomeSistema || nova.config.nomeSistema;
+
+  if (cfgAntiga.adminPinHash) {
+    nova.config.adminPinHash = cfgAntiga.adminPinHash;
+    nova.config.adminPinPadrao = cfgAntiga.adminPinPadrao === true;
+  } else if (cfgAntiga.adminPin) {
+    // Base antiga guardava o código em texto puro
+    nova.config.adminPinHash = senha.gerarHash(cfgAntiga.adminPin);
+    nova.config.adminPinPadrao = String(cfgAntiga.adminPin) === config.adminPinInicial;
+  }
+  nova.config.sementeVersao = num(cfgAntiga.sementeVersao, 0);
+  nova.config.perfisVersao = num(cfgAntiga.perfisVersao, 0);
+  nova.config.impressora = texto(cfgAntiga.impressora);
+  /**
+   * Base antiga guardava "etiquetaTamanho" com os tamanhos extintos (50x30,
+   * 100x150). Como agora o ajuste é o ROLO, qualquer id desconhecido cai no padrão
+   * em vez de virar um rolo que não existe.
+   */
+  const roloSalvo = texto(cfgAntiga.rolo) || texto(cfgAntiga.etiquetaTamanho);
+  nova.config.rolo = ["dk2205", "60x60"].includes(roloSalvo) ? roloSalvo : "dk2205";
+  nova.config.etiquetaTamanho = nova.config.rolo;
+
+  const papelAntigo = cfgAntiga.papel;
+  nova.config.papel =
+    papelAntigo && Number(papelAntigo.larguraMm) > 0
+      ? {
+          nome: texto(papelAntigo.nome),
+          larguraMm: num(papelAntigo.larguraMm),
+          alturaMm: num(papelAntigo.alturaMm),
+        }
+      : null;
+  nova.config.margemMm = num(cfgAntiga.margemMm, 0);
+  nova.config.agenteChave = texto(cfgAntiga.agenteChave);
+  nova.config.agenteVistoEm = cfgAntiga.agenteVistoEm || null;
+  // Histórico de planilhas já importadas: a trava de duplicata depende dele
+  nova.config.importacoes = Array.isArray(cfgAntiga.importacoes) ? cfgAntiga.importacoes.slice(-100) : [];
+
+  /* ---------- Perfis de acesso ---------- */
+
+  nova.perfis = (bruta.perfis || []).map((p) => ({
+    ...p,
+    id: p.id || uid(),
+    nome: texto(p.nome, "Sem nome"),
+    descricao: texto(p.descricao),
+    protegido: p.protegido === true,
+    permissoes: limparPermissoes(p.permissoes),
+    criadoEm: p.criadoEm || new Date().toISOString(),
+  }));
+
+  /* ---------- Categorias e fornecedores ---------- */
+
+  nova.categorias = (bruta.categorias || []).map((c, i) => ({
+    ...c,
+    id: c.id || uid(),
+    nome: texto(c.nome, "Sem nome"),
+    ordem: num(c.ordem, i),
+    ativo: c.ativo !== false,
+    criadoEm: c.criadoEm || new Date().toISOString(),
+  }));
+
+  nova.locais = (bruta.locais || []).map((l, i) => ({
+    ...l,
+    id: l.id || uid(),
+    nome: texto(l.nome, "Sem nome"),
+    ordem: num(l.ordem, i),
+    ativo: l.ativo !== false,
+    criadoEm: l.criadoEm || new Date().toISOString(),
+  }));
+
+  nova.fornecedores = (bruta.fornecedores || []).map((f) => ({
+    ...f,
+    id: f.id || uid(),
+    nome: texto(f.nome, "Sem nome"),
+    contato: texto(f.contato),
+    telefone: texto(f.telefone),
+    email: texto(f.email),
+    observacoes: texto(f.observacoes),
+    ativo: f.ativo !== false,
+    criadoEm: f.criadoEm || new Date().toISOString(),
+  }));
+
+  /**
+   * Até a v3, categoria e fornecedor eram texto livre dentro do produto — o que
+   * fazia o mesmo fornecedor aparecer escrito de três jeitos no relatório.
+   * Aqui cada nome distinto que já existia vira um cadastro, e o produto passa a
+   * apontar para ele. Nada é descartado: o nome também continua no produto, para
+   * a tela não depender de uma busca a cada linha.
+   */
+  function acharOuCriarCategoria(nome) {
+    const limpo = texto(nome);
+    if (!limpo) return null;
+    const existente = nova.categorias.find((c) => chave(c.nome) === chave(limpo));
+    if (existente) return existente;
+    const criada = {
+      id: uid(),
+      nome: limpo,
+      ordem: nova.categorias.length,
+      ativo: true,
+      criadoEm: new Date().toISOString(),
+    };
+    nova.categorias.push(criada);
+    return criada;
+  }
+
+  function acharOuCriarFornecedor(nome) {
+    const limpo = texto(nome);
+    if (!limpo || limpo === "—") return null;
+    const existente = nova.fornecedores.find((f) => chave(f.nome) === chave(limpo));
+    if (existente) return existente;
+    const criado = {
+      id: uid(),
+      nome: limpo,
+      contato: "",
+      telefone: "",
+      email: "",
+      observacoes: "Cadastrado automaticamente na migração.",
+      ativo: true,
+      criadoEm: new Date().toISOString(),
+    };
+    nova.fornecedores.push(criado);
+    return criado;
+  }
+
+  nova.employees = (bruta.employees || []).map((e) => {
+    // Até a v4 o acesso era um cargo fixo no código. Agora é um perfil
+    // cadastrável — quem era admin vira perfil Administrador, o resto vira
+    // Funcionário, e ninguém perde acesso na migração.
+    const cargoAntigo = e.cargo === "admin" ? "admin" : "funcionario";
+    const perfilId =
+      texto(e.perfilId) || (cargoAntigo === "admin" ? "PERFILADMIN" : "PERFILFUNC");
+    /**
+     * `...e` primeiro: TODO campo que já está gravado sobrevive à migração. Antes
+     * a lista era montada campo a campo, e a matrícula (e o tamanho do código)
+     * sumiam a cada reinício do servidor — a pessoa cadastrada perdia o crachá
+     * sem ninguém mexer em nada.
+     */
+    const emp = {
+      ...e,
+      id: e.id || uid(),
+      nome: e.nome || "Sem nome",
+      cargo: cargoAntigo,
+      perfilId,
+      ativo: e.ativo !== false,
+      criadoEm: e.criadoEm || new Date().toISOString(),
+      pinHash: e.pinHash || null,
+      pinMascara: e.pinMascara || null,
+      matricula: texto(e.matricula) || null,
+      pinDigitos: e.pinDigitos ?? null,
+    };
+    delete emp.pin;
+    if (!emp.pinHash && e.pin) {
+      emp.pinHash = senha.gerarHash(e.pin);
+      emp.pinMascara = senha.mascarar(e.pin);
+    }
+    return emp;
+  });
+
+  nova.products = (bruta.products || []).map((p) => {
+    const categoria = p.categoriaId
+      ? nova.categorias.find((c) => c.id === p.categoriaId)
+      : acharOuCriarCategoria(p.categoria);
+    const fornecedor = p.fornecedorId
+      ? nova.fornecedores.find((f) => f.id === p.fornecedorId)
+      : acharOuCriarFornecedor(p.fornecedor);
+    return {
+    ...p,
+    id: p.id || uid(),
+    nome: p.nome || "Sem nome",
+    unidade: unidadeMensuravel(p.unidade),
+    conservacao: p.conservacao || "refrigerado",
+    categoriaId: categoria ? categoria.id : null,
+    categoria: categoria ? categoria.nome : "",
+    fornecedorId: fornecedor ? fornecedor.id : null,
+    fornecedor: fornecedor ? fornecedor.nome : "",
+    /**
+     * ONDE ESTE PRODUTO COSTUMA FICAR. É só o padrão herdado no lançamento — o
+     * local de verdade vive na etiqueta, porque é o volume físico que se
+     * desloca. Base antiga não tem: nulo é o certo, e a tela pede na primeira
+     * vez que o produto for lançado.
+     */
+    localId: p.localId || null,
+    localNome: texto(p.localNome),
+    sif: p.sif || "",
+    validadeOriginalDias: num(p.validadeOriginalDias, 7),
+    validadeManipuladaDias: num(p.validadeManipuladaDias, 3),
+    /** Os tamanhos de porção da casa. Base antiga não tem — lista vazia é o certo. */
+    porcoesPadrao: Array.isArray(p.porcoesPadrao) ? p.porcoesPadrao : [],
+    estoqueMinimo: qtd(p.estoqueMinimo),
+    estoqueAtual: qtd(p.estoqueAtual),
+    custoMedio: custo(p.custoMedio),
+    ativo: p.ativo !== false,
+    criadoEm: p.criadoEm || new Date().toISOString(),
+    };
+  });
+
+  /**
+   * A etiqueta agora tem TIPO e etiqueta-mãe. As antigas, criadas antes disso,
+   * eram todas manipulação — que é exatamente o que a tela de Etiquetas fazia.
+   */
+  nova.labels = (bruta.labels || []).map((l) => ({
+    ...l,
+    id: l.id || uid(),
+    tipo: TIPOS_ETIQUETA.includes(l.tipo) ? l.tipo : "manipulacao",
+    paiId: l.paiId || null,
+    /**
+     * ONDE ESTE VOLUME ESTÁ AGORA — e o campo mais importante desta migração.
+     *
+     * Fica na etiqueta, e não no produto, porque quem anda pela casa é a caixa:
+     * o mesmo Filé Mignon está na câmara fria de manhã e na bancada da cozinha
+     * ao meio-dia, sem deixar de ser o mesmo produto.
+     *
+     * Etiqueta antiga fica com `null`, e isso é honesto: ninguém sabe onde ela
+     * estava. A contagem por local mostra essas separadas, como "sem local
+     * definido", para serem endereçadas na primeira passada — bem melhor que
+     * chutar um local e a pessoa procurar mercadoria na sala errada.
+     */
+    localId: l.localId || null,
+    localNome: texto(l.localNome),
+    custoUnitario: custo(l.custoUnitario),
+    valorEtiqueta: num(l.valorEtiqueta),
+    /**
+     * Temperatura da chegada, só nas etiquetas de volume recebido. `null` distingue
+     * "não foi medida" de "mediu e deu zero" — e 0 °C é temperatura legítima de
+     * câmara fria, então tratar as duas coisas igual apagaria registro sanitário.
+     */
+    temperatura:
+      l.temperatura === undefined || l.temperatura === null || l.temperatura === ""
+        ? null
+        : num(l.temperatura),
+  }));
+  nova.recebimentos = (bruta.recebimentos || []).map((r) => ({
+    ...r,
+    id: r.id || uid(),
+    temperatura:
+      r.temperatura === undefined || r.temperatura === null || r.temperatura === ""
+        ? null
+        : num(r.temperatura),
+  }));
+
+  nova.contagens = (bruta.contagens || []).map((c) => {
+    const itens = (c.itens || []).map((it) => {
+      const anterior = qtd(it.quantidadeAnterior);
+      const contada = qtd(it.quantidadeContada);
+      return {
+        ...it,
+        quantidadeAnterior: anterior,
+        quantidadeContada: contada,
+        diferenca: it.diferenca !== undefined ? qtd(it.diferenca) : qtd(contada - anterior),
+        custoUnitario: custo(it.custoUnitario),
+        valorDiferenca: num(it.valorDiferenca),
+      };
+    });
+    return {
+      ...c,
+      id: c.id || uid(),
+      /** Nome certo para o que já estava gravado como "quebra". Ver src/dados/arquivo.js. */
+      totalFaltaValor:
+        c.totalFaltaValor !== undefined ? num(c.totalFaltaValor) : num(c.totalQuebraValor),
+      itens,
+      totalDiferencaValor:
+        c.totalDiferencaValor !== undefined
+          ? num(c.totalDiferencaValor)
+          : itens.reduce((s, it) => s + num(it.valorDiferenca), 0),
+    };
+  });
+
+  nova.movimentacoes = (bruta.movimentacoes || []).map((m) => ({ ...m, id: m.id || uid() }));
+
+  /** Base anterior ao CMV não tem faturamento nenhum — lista vazia é o certo. */
+  nova.faturamentos = (bruta.faturamentos || []).map((f) => ({ ...f, id: f.id || uid() }));
+
+  /** Base anterior ao Spec.go não tem ficha nenhuma — lista vazia é o certo. */
+  nova.fichas = (bruta.fichas || []).map((f) => ({ ...f, id: f.id || uid() }));
+
+  /** Registro de acessos: só cresce, nunca reescrito. Base antiga começa vazia. */
+  nova.auditoria = (bruta.auditoria || []).slice(-LIMITE_AUDITORIA);
+
+  return nova;
+}
+
+/* ------------------------------------------------------------------ *
+ * Leitura, backup e gravação
+ * ------------------------------------------------------------------ */
+
+function garantirPasta(dir) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+function fazerBackup() {
+  try {
+    if (!fs.existsSync(config.dataFile)) return;
+    garantirPasta(config.backupDir);
+    const dia = new Date().toISOString().slice(0, 10);
+    const destino = path.join(config.backupDir, `data-${dia}.json`);
+    if (!fs.existsSync(destino)) {
+      fs.copyFileSync(config.dataFile, destino);
+    }
+    // Mantém apenas os N backups mais recentes
+    const arquivos = fs
+      .readdirSync(config.backupDir)
+      .filter((f) => /^data-\d{4}-\d{2}-\d{2}\.json$/.test(f))
+      .sort();
+    while (arquivos.length > config.backupsParaGuardar) {
+      const velho = arquivos.shift();
+      fs.unlinkSync(path.join(config.backupDir, velho));
+    }
+  } catch (err) {
+    console.warn("[tag.go] não foi possível gerar backup:", err.message);
+  }
+}
+
+/**
+ * Troca a base inteira pelo conteúdo de um backup (o formato que exportar()
+ * gera). Passa pela MESMA normalização da subida, então um backup antigo entra
+ * no formato atual sem perder campo nenhum.
+ */
+function restaurarDeExportacao(x) {
+  const bruta = {
+    schemaVersion: VERSAO_SCHEMA,
+    config: x.config || {},
+    employees: x.funcionarios || [],
+    perfis: x.perfis || [],
+    categorias: x.categorias || [],
+    fornecedores: x.fornecedores || [],
+    locais: x.locais || [],
+    products: x.produtos || [],
+    labels: x.etiquetas || [],
+    recebimentos: x.recebimentos || [],
+    contagens: x.contagens || [],
+    movimentacoes: x.movimentacoes || [],
+    faturamentos: x.faturamentos || [],
+    fichas: x.fichas || [],
+    // O registro de acessos NÃO volta com a restauração: ele é a prova de quem fez
+    // o quê, e restaurar um backup antigo não pode apagar o que aconteceu depois.
+    auditoria: base ? base.auditoria : [],
+  };
+  const nova = migrar(bruta);
+  semear(nova);
+  semearPerfis(nova);
+  semearLocais(nova);
+  base = nova;
+  gravarAgoraSincrono();
+  return base;
+}
+
+/**
+ * A cópia boa mais recente: procura nas cópias diárias e na cópia contínua
+ * (`data-ultimo.json`). Só aceita um arquivo que leia e migre sem erro.
+ */
+function restaurarUltimaCopiaBoa() {
+  if (!fs.existsSync(config.backupDir)) return null;
+  const candidatos = fs
+    .readdirSync(config.backupDir)
+    .filter((f) => /^data-(ultimo|\d{4}-\d{2}-\d{2})\.json$/.test(f))
+    .map((nome) => ({ nome, mtime: fs.statSync(path.join(config.backupDir, nome)).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime);
+  for (const { nome } of candidatos) {
+    try {
+      const bruta = JSON.parse(fs.readFileSync(path.join(config.backupDir, nome), "utf-8"));
+      if (!Array.isArray(bruta.employees) && !Array.isArray(bruta.products)) continue;
+      const recuperada = migrar(bruta);
+      semear(recuperada);
+      semearPerfis(recuperada);
+      semearLocais(recuperada);
+      return { base: recuperada, arquivo: nome, quando: new Date(fs.statSync(path.join(config.backupDir, nome)).mtime).toISOString() };
+    } catch {
+      // essa cópia também está ruim: tenta a próxima
+    }
+  }
+  return null;
+}
+
+function iniciar() {
+  garantirPasta(config.dataDir);
+
+  if (!fs.existsSync(config.dataFile)) {
+    // Arquivo sumiu mas há cópias: é perda, não instalação nova. Restaura.
+    const recuperada = restaurarUltimaCopiaBoa();
+    if (recuperada) {
+      console.error(`[tag.go] data.json não existia. Base recuperada da cópia ${recuperada.arquivo}.`);
+      base = recuperada.base;
+      gravarAgoraSincrono();
+      return base;
+    }
+    base = baseVazia();
+    semear(base);
+    semearPerfis(base);
+    semearLocais(base);
+    gravarAgoraSincrono();
+    console.log(`[tag.go] base nova criada em ${config.dataFile}`);
+    return base;
+  }
+
+  const conteudo = fs.readFileSync(config.dataFile, "utf-8");
+  let bruta;
+  try {
+    bruta = JSON.parse(conteudo);
+  } catch (err) {
+    // Não sobrescreve base corrompida: guarda de lado para não perder nada
+    const salvaguarda = `${config.dataFile}.corrompido-${Date.now()}`;
+    fs.copyFileSync(config.dataFile, salvaguarda);
+    console.error(`[tag.go] data.json ilegível (${err.message}). Copiado para ${salvaguarda}.`);
+    const recuperada = restaurarUltimaCopiaBoa();
+    if (recuperada) {
+      console.error(`[tag.go] base recuperada da cópia ${recuperada.arquivo} (${recuperada.quando}).`);
+      base = recuperada.base;
+      gravarAgoraSincrono();
+      return base;
+    }
+    console.error("[tag.go] nenhuma cópia boa encontrada: iniciando base nova.");
+    base = baseVazia();
+    semear(base);
+    semearPerfis(base);
+    semearLocais(base);
+    gravarAgoraSincrono();
+    return base;
+  }
+
+  fazerBackup();
+  const versaoAntiga = bruta.schemaVersion || 1;
+  base = migrar(bruta);
+  const semeou = semear(base);
+  const semeouPerfis = semearPerfis(base);
+  const semeouLocais = semearLocais(base);
+  if (versaoAntiga !== VERSAO_SCHEMA || semeou || semeouPerfis || semeouLocais) {
+    gravarAgoraSincrono();
+    if (versaoAntiga !== VERSAO_SCHEMA) {
+      console.log(`[tag.go] base migrada da versão ${versaoAntiga} para ${VERSAO_SCHEMA}`);
+    }
+    if (semeou) console.log(`[tag.go] categorias iniciais cadastradas`);
+    if (semeouPerfis) console.log(`[tag.go] perfis de acesso criados`);
+  }
+
+  // Backup diário enquanto o servidor estiver ligado
+  setInterval(fazerBackup, 6 * 60 * 60 * 1000).unref();
+
+  return base;
+}
+
+function serializar() {
+  return JSON.stringify(base, null, 2);
+}
+
+function gravarAtomico(conteudo) {
+  const temp = `${config.dataFile}.tmp`;
+  // fsync: sem ele o sistema operacional pode guardar o rename antes do conteúdo.
+  // Queda de energia nessa janela deixa o data.json vazio — e é exatamente o
+  // acidente que este arquivo existe para impedir.
+  const fd = fs.openSync(temp, "w");
+  try {
+    fs.writeSync(fd, conteudo, 0, "utf-8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, config.dataFile);
+  try {
+    const dir = fs.openSync(path.dirname(config.dataFile), "r");
+    try {
+      fs.fsyncSync(dir);
+    } finally {
+      fs.closeSync(dir);
+    }
+  } catch {
+    // Nem todo sistema deixa abrir pasta para fsync (Windows, por exemplo). Sem problema.
+  }
+}
+
+function gravarAgoraSincrono() {
+  gravarAtomico(serializar());
+}
+
+/**
+ * Enfileira uma gravação. Se já houver uma em andamento, marca para gravar
+ * novamente ao terminar — assim o disco sempre acaba com o estado mais recente,
+ * sem duas escritas concorrentes.
+ */
+const ouvintesDeSalvamento = [];
+
+/** Quem quer saber que a base mudou (o backup contínuo, por exemplo). */
+function aoSalvar(fn) {
+  ouvintesDeSalvamento.push(fn);
+}
+
+function avisarOuvintes() {
+  for (const fn of ouvintesDeSalvamento) {
+    try {
+      fn();
+    } catch (err) {
+      console.error("[tag.go] ouvinte de salvamento falhou:", err.message);
+    }
+  }
+}
+
+function salvar() {
+  avisarOuvintes();
+  if (gravando) {
+    gravarDeNovo = true;
+    return;
+  }
+  gravando = true;
+  const conteudo = serializar();
+  setImmediate(() => {
+    try {
+      gravarAtomico(conteudo);
+      ultimoErroDeGravacao = null;
+    } catch (err) {
+      ultimoErroDeGravacao = err.message;
+      console.error("[tag.go] falha ao gravar data.json:", err.message);
+    } finally {
+      gravando = false;
+      if (gravarDeNovo) {
+        gravarDeNovo = false;
+        salvar();
+      }
+    }
+  });
+}
+
+function dados() {
+  if (!base) iniciar();
+  return base;
+}
+
+function saude() {
+  return {
+    ok: !ultimoErroDeGravacao,
+    schemaVersion: base ? base.schemaVersion : null,
+    ultimoErroDeGravacao,
+    arquivo: config.dataFile,
+  };
+}
+
+/**
+ * `semear` é exportado para o zerar poder recriar as categorias na hora.
+ *
+ * Sem isso, zerar tudo deixaria o sistema sem categoria nenhuma até alguém reiniciar
+ * o servidor — e o primeiro cadastro de produto travaria. Marcar a versão da semente
+ * como zero não basta quando o processo já está de pé: a semente só é conferida na
+ * subida.
+ */
+module.exports = {
+  iniciar,
+  dados,
+  salvar,
+  saude,
+  fazerBackup,
+  semear,
+  semearPerfis,
+  aoSalvar,
+  restaurarUltimaCopiaBoa,
+  restaurarDeExportacao,
+  VERSAO_SCHEMA,
+};

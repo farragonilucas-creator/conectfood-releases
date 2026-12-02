@@ -1,0 +1,1026 @@
+/**
+ * POSTO DE SAÍDA — a tela do tablet na porta da câmara.
+ *
+ * O fluxo inteiro cabe em três frases: a pessoa digita os 3 dígitos dela, bipa o
+ * que vai levar, e vai embora. Passou um minuto sem bipar, a tela volta a
+ * perguntar quem é.
+ *
+ * Duas decisões explicam quase todo o código daqui:
+ *
+ * 1. A BIPADA NÃO ESPERA O SERVIDOR. Ela entra na fila (js/posto/fila.js), a tela
+ *    responde na hora, e a fila sobe sozinha. Um posto que trava quando o wi-fi
+ *    oscila é um posto que as pessoas aprendem a contornar — e controle
+ *    contornado é pior que controle nenhum, porque os números parecem certos.
+ *
+ * 2. O RETORNO É PARA SER VISTO DE LONGE, DE RELANCE. Cor tomando a tela e som.
+ *    Quem está carregando caixa não vai ler uma linha de status.
+ *
+ * A identidade do APARELHO é uma chave guardada aqui; a da PESSOA é a matrícula,
+ * pedida a cada rodada. Ver src/posto.js para o porquê da separação.
+ */
+
+import { abrir as abrirCamera, suporte as suporteCamera } from "../camera.js";
+import * as fila from "./fila.js";
+import * as leitor from "../leitor.js";
+
+const CHAVE_GUARDADA = "taggo.posto.chave";
+
+/**
+ * A VERSÃO APARECE NA TELA, e isso existe por um motivo prático.
+ *
+ * Quando o posto não faz o que deveria, a primeira pergunta é sempre a mesma:
+ * "o navegador está rodando a versão nova?". Sem um número visível não há como
+ * responder — e se gasta meia hora consertando algo que já estava consertado,
+ * só que em cache.
+ *
+ * Sobe a cada mudança neste arquivo.
+ */
+const VERSAO_DA_TELA = "6";
+const MAX_ULTIMAS = 12;
+
+let chave = "";
+let config = null;
+let erroDeAbertura = "";
+
+/** Quem está pegando agora. Null = a tela está perguntando. */
+let pessoa = null;
+let digitado = "";
+let motivo = "consumo";
+
+/** Segundos até esquecer a pessoa. Zera a cada bipada. */
+let restante = 0;
+let relogio = null;
+
+/** O último retorno, em destaque, e o diário curto abaixo. */
+let retorno = null;
+let ultimas = [];
+let situacaoDaFila = { pendentes: 0, online: true };
+
+/**
+ * AS ETIQUETAS QUE JÁ SAÍRAM NESTE APARELHO — a trava de repetição.
+ *
+ * Uma etiqueta é um objeto físico único: aquele pote sai da câmara UMA VEZ. Ler
+ * o mesmo QR de novo nunca é uma segunda saída, é sempre a mesma saída chegando
+ * duas vezes — e há dois jeitos de isso acontecer, com respostas diferentes:
+ *
+ *   O LEITOR REPETINDO SOZINHO. Quase todo leitor tem um modo em que fica lendo
+ *   enquanto a etiqueta estiver na frente do feixe. Uma passada vira cinco, seis
+ *   leituras em poucos segundos, e a tela enche de linhas iguais do mesmo
+ *   produto. Nesse caso o certo é ignorar CALADO: não houve engano de ninguém,
+ *   e apitar seis vezes só ensinaria a equipe a ignorar o apito.
+ *
+ *   A PESSOA BIPANDO DE NOVO. Aí houve engano — ela achou que não pegou, ou
+ *   pegou o pote errado da bancada — e precisa ser avisada com clareza, senão
+ *   vai levar o item achando que registrou.
+ *
+ * A fronteira entre os dois é o tempo: leitor que ecoa manda tudo em segundos,
+ * gente leva mais que isso para reposicionar a mão.
+ *
+ * O servidor tem a sua própria proteção (`ja-saiu`) e ela continua valendo — mas
+ * ela chega tarde demais para a tela, depois da ida à rede, e no meio-tempo a
+ * lista já mostrou a duplicata. Esta trava é a que a pessoa enxerga.
+ */
+const jaBipados = new Map();
+const ECO_DO_LEITOR_MS = 2500;
+/** Teto de memória: um dia inteiro de posto não chega perto disso. */
+const MAX_LEMBRADOS = 2000;
+
+let camera = null;
+let cameraLigada = false;
+/** O aviso e os dígitos ficam na tela até a pessoa começar a digitar de novo. */
+let erroPrecisaLimpar = false;
+/** Some sozinho o aviso de "identifique-se primeiro" — sem empilhar cronômetros. */
+let avisoDeMatricula = null;
+/** A conferência da matrícula é adiada, para uma leitura em curso poder cancelá-la. */
+let esperaDaMatricula = null;
+
+/* ------------------------------ Utilidades ------------------------------ */
+
+const alvo = () => document.getElementById("posto");
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+  );
+}
+
+/**
+ * "Filé Mignon - Médio". O tamanho vem de um campo separado e é juntado só na
+ * exibição — gêmeo de `nomeParaEtiqueta` em src/etiqueta.js. Repetido aqui de
+ * propósito: o posto é uma página isolada, que não importa nada do resto do
+ * sistema (ver posto.html), e trazer um módulo só por causa desta linha abriria
+ * exatamente o caminho que a separação existe para fechar.
+ */
+function nomeDaEtiqueta(etiqueta) {
+  const produto = String((etiqueta && etiqueta.productNome) || "").trim();
+  const tamanho = String((etiqueta && etiqueta.porcaoNome) || "").trim();
+  return tamanho ? `${produto} - ${tamanho}` : produto;
+}
+
+function horaCurta(iso) {
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * O id limpo de dentro do código lido — gêmeo de `lerCodigo` em src/qr.js.
+ *
+ * Existe aqui para a trava de repetição comparar maçã com maçã: o mesmo pote
+ * pode chegar como `TAGGO1:1291933384` pelo leitor e como `1291933384` digitado
+ * à mão, e as duas formas são a MESMA etiqueta. Comparar o texto cru deixaria a
+ * trava passar batido justamente no caso em que ela mais importa.
+ *
+ * Devolve null quando o código não tem cara de etiqueta nossa — aí não há id
+ * para travar, e a bipada segue para o servidor recusar e explicar.
+ */
+function idDaEtiqueta(codigo) {
+  const cru = String(codigo || "").trim().toUpperCase();
+  const solto = cru.match(/^(?:TAGGO1|RITO1)[^0-9A-Z]?([0-9A-F]{10})$/);
+  const limpo = solto ? solto[1] : cru;
+  return /^[0-9A-F]{10}$/.test(limpo) ? limpo : null;
+}
+
+/* ------------------------------ Som ------------------------------ */
+
+/**
+ * O som é o retorno que funciona de costas para a tela — e é assim que a pessoa
+ * costuma estar, virada para a prateleira. Dois tons bem diferentes: agudo curto
+ * para "saiu", grave longo para "não saiu". Ninguém precisa aprender: grave e
+ * longo já soa errado.
+ *
+ * Gerado no próprio navegador para não depender de arquivo que pode faltar, e
+ * para tocar sem o atraso do primeiro carregamento.
+ */
+let audio = null;
+
+function bip(ok) {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+    const osc = audio.createOscillator();
+    const vol = audio.createGain();
+    osc.type = "sine";
+    osc.frequency.value = ok ? 880 : 220;
+    vol.gain.value = 0.18;
+    osc.connect(vol).connect(audio.destination);
+    osc.start();
+    osc.stop(audio.currentTime + (ok ? 0.11 : 0.4));
+  } catch {
+    /* sem áudio: a cor da tela continua dando o retorno */
+  }
+}
+
+/* ------------------------------ Servidor ------------------------------ */
+
+async function chamar(caminho, corpo) {
+  const r = await fetch(`/api/posto${caminho}`, {
+    method: corpo === undefined ? "GET" : "POST",
+    headers: {
+      "x-taggo-posto": chave,
+      ...(corpo === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    body: corpo === undefined ? undefined : JSON.stringify(corpo),
+  });
+  const dados = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error(dados.error || `Erro ${r.status}`);
+    err.status = r.status;
+    err.dados = dados;
+    throw err;
+  }
+  return dados;
+}
+
+/* ------------------------------ A rodada ------------------------------ */
+
+function pararRelogio() {
+  if (relogio) clearInterval(relogio);
+  relogio = null;
+}
+
+/**
+ * Reinicia a contagem para esquecer a pessoa.
+ *
+ * Chamado a cada bipada: quem está bipando continua sendo quem se identificou. O
+ * relógio só corre quando as mãos param — que é exatamente quando a pessoa foi
+ * embora e a próxima está chegando.
+ */
+function renovar() {
+  restante = (config && config.segundosAteEsquecerAPessoa) || 60;
+  pararRelogio();
+  relogio = setInterval(() => {
+    restante -= 1;
+    if (restante <= 0) {
+      encerrarRodada();
+      return;
+    }
+    const barra = document.getElementById("po_restante");
+    if (barra) {
+      const total = (config && config.segundosAteEsquecerAPessoa) || 60;
+      barra.style.width = `${Math.max(0, (restante / total) * 100)}%`;
+    }
+  }, 1000);
+}
+
+function encerrarRodada() {
+  pararRelogio();
+  pessoa = null;
+  digitado = "";
+  retorno = null;
+  ultimas = [];
+  desligarCamera();
+  /** Sem ninguém identificado, a câmera fica lendo crachá. */
+  ligarCamera();
+  desenhar();
+}
+
+/* --------------------------- Digitar a matrícula --------------------------- */
+
+async function teclar(t) {
+  /** Recomeça depois de um erro: o primeiro toque limpa o que ficou na tela. */
+  if (erroPrecisaLimpar) {
+    erroPrecisaLimpar = false;
+    erroDeAbertura = "";
+    digitado = "";
+  }
+  if (t === "apagar") {
+    digitado = digitado.slice(0, -1);
+    desenhar();
+    return;
+  }
+  if (digitado.length >= 6) return;
+  digitado += t;
+
+  /**
+   * Confere sozinho no terceiro dígito, sem botão de OK.
+   *
+   * A matrícula tem tamanho fixo, então o "OK" não acrescenta informação nenhuma
+   * — só um toque a mais em cima do único gesto que a tela pede. Errou, apaga.
+   */
+  if (digitado.length === 3 || digitado.length === 6) {
+    /**
+     * A CONFERÊNCIA ESPERA UM INSTANTE antes de sair para a rede.
+     *
+     * Uma leitura de etiqueta traz dígitos no meio ("...1291933384"), e três
+     * deles bastariam para disparar uma consulta por uma matrícula que ninguém
+     * digitou — que voltaria "não existe" e apagaria a tela no meio da leitura.
+     *
+     * Esperando 250 ms, a leitura que estiver em curso cancela a consulta antes
+     * de ela acontecer. Para quem digita de verdade, é imperceptível: a mão
+     * ainda está saindo do teclado.
+     */
+    clearTimeout(esperaDaMatricula);
+    esperaDaMatricula = setTimeout(() => conferirMatricula(digitado), 250);
+    desenhar();
+    return;
+  }
+  desenhar();
+}
+
+/** Cancela a conferência pendente — usado quando uma leitura de etiqueta chega. */
+function cancelarMatricula() {
+  clearTimeout(esperaDaMatricula);
+  esperaDaMatricula = null;
+  if (!pessoa) digitado = "";
+}
+
+/**
+ * Matrícula antiga de 3 dígitos ainda vale. Como uma de 3 dígitos pode ser só o
+ * começo de uma de 6, um 3 que não existe fica em silêncio: a pessoa segue
+ * digitando. Só o 6° dígito mostra "não confere".
+ */
+async function conferirMatricula(numero) {
+  if (numero.length !== 3 && numero.length !== 6) return;
+  await identificar({ matricula: numero }, numero);
+}
+
+/** Crachá do Time.go (QR). Não tem o número na tela: o servidor diz quem é. */
+async function conferirCracha(codigo) {
+  await identificar({ qr: codigo }, "");
+}
+
+async function identificar(corpo, numero) {
+  {
+    try {
+      const r = await chamar("/quem", corpo);
+      if (!r.ok && numero.length === 3 && r.motivo === "nao-existe") {
+        return;
+      }
+      if (!r.ok) {
+        /**
+         * O NÚMERO DIGITADO FICA NA TELA junto com o aviso.
+         *
+         * Antes ele era apagado na hora, e o aviso sumia em dois segundos: quem
+         * estava com as mãos ocupadas via os dígitos desaparecerem e nada mais.
+         * A queixa que chegou foi exatamente essa — "digito a matrícula e ela
+         * apaga" — sem ninguém associar ao aviso que passou voando.
+         *
+         * Agora o número fica, o aviso fica, e o próximo toque limpa os dois. A
+         * pessoa consegue ler o que digitou e comparar com o crachá.
+         */
+        bip(false);
+        erroDeAbertura = r.aviso;
+        erroPrecisaLimpar = true;
+        desenhar();
+        return;
+      }
+      erroDeAbertura = "";
+      pessoa = { matricula: r.matricula || numero, nome: r.nome, id: r.id, qr: corpo.qr || null };
+      digitado = "";
+      bip(true);
+      renovar();
+      desenhar();
+      ligarCamera();
+    } catch (err) {
+      /**
+       * Sem rede na hora de identificar, a rodada não pode começar: sem saber
+       * quem é, a bipada não teria dono e o registro perderia o sentido. É o
+       * único ponto em que a falta de conexão trava alguma coisa — e é de
+       * propósito.
+       */
+      bip(false);
+      erroDeAbertura = "Sem conexão para conferir a matrícula. Tente em alguns segundos.";
+      erroPrecisaLimpar = true;
+      desenhar();
+    }
+  }
+}
+
+/* ------------------------------ Bipar ------------------------------ */
+
+function bipou(codigo) {
+  const limpo = String(codigo || "").trim();
+  if (limpo.length < 6) return;
+
+  /**
+   * Bipou antes de dizer quem é.
+   *
+   * Acontece o tempo todo: a pessoa chega com o produto na mão e o reflexo é
+   * passar no leitor. Ignorar em silêncio seria o pior desfecho — ela bipa três
+   * vezes, nada acontece, e conclui que o aparelho está quebrado. Então a tela
+   * pede a matrícula em voz alta, com o som de erro, e ela entende na hora.
+   */
+  /** Crachá passado antes de quem está pegando: identifica a pessoa, não dá baixa. */
+  if (!pessoa && /^CFPONTO1/i.test(limpo)) {
+    cancelarMatricula();
+    conferirCracha(limpo);
+    return;
+  }
+
+  if (!pessoa) {
+    bip(false);
+    erroDeAbertura = "Digite sua matrícula primeiro, ou passe o crachá, depois passe a etiqueta.";
+    desenhar();
+    clearTimeout(avisoDeMatricula);
+    avisoDeMatricula = setTimeout(() => {
+      erroDeAbertura = "";
+      desenhar();
+    }, 3000);
+    return;
+  }
+
+  renovar();
+
+  /**
+   * A trava. Ver `jaBipados` lá em cima para o porquê dos dois tratamentos.
+   *
+   * Só barra o que DEU CERTO ou ainda está subindo. Bipada recusada (etiqueta
+   * inexistente, código de outro sistema) é apagada da memória em `respondeu`,
+   * porque aí repetir é a coisa certa a fazer — a pessoa corrigiu alguma coisa e
+   * está tentando de novo.
+   */
+  const id = idDaEtiqueta(limpo);
+  const antes = id ? jaBipados.get(id) : null;
+  if (antes) {
+    const eco = Date.now() - antes.emMs < ECO_DO_LEITOR_MS;
+    anotar("(trava)", 0, eco ? `eco do leitor: ${id}` : `repetida: ${id}`);
+    if (!eco) {
+      bip(false);
+      retorno = {
+        classe: "repetida",
+        produto: antes.nome || "Etiqueta já bipada",
+        detalhe: `saiu às ${horaCurta(antes.quando)} — pode levar, já está registrada`,
+      };
+      desenhar();
+    }
+    return;
+  }
+
+  const item = {
+    codigo: limpo,
+    matricula: pessoa.matricula,
+    /** Sem matrícula cadastrada, a saída vai pelo crachá. Com ela, o número basta. */
+    qr: pessoa.matricula ? undefined : pessoa.qr || undefined,
+    motivo,
+    quando: new Date().toISOString(),
+  };
+
+  if (id) {
+    if (jaBipados.size >= MAX_LEMBRADOS) jaBipados.delete(jaBipados.keys().next().value);
+    jaBipados.set(id, { quando: item.quando, emMs: Date.now(), nome: "" });
+  }
+
+  /**
+   * A tela responde ANTES do servidor. A bipada já é um fato do mundo — a pessoa
+   * está com o produto na mão — e fazer o retorno depender da rede transformaria
+   * uma oscilação de wi-fi em fila parada na porta da câmara.
+   *
+   * O verde aqui quer dizer "registrei", não "o servidor confirmou". Quando o
+   * servidor responde, esta mesma linha é corrigida em `respondeu()` — e é raro
+   * ela mudar, porque o caso normal é a etiqueta existir e estar ativa.
+   */
+  const linha = {
+    codigo: limpo,
+    hora: item.quando,
+    texto: `Etiqueta ${limpo.slice(-6).toUpperCase()}`,
+    pendente: true,
+    ok: true,
+  };
+  ultimas.unshift(linha);
+  ultimas = ultimas.slice(0, MAX_ULTIMAS);
+  retorno = { classe: "esperando", produto: "Registrado", detalhe: "subindo…" };
+  bip(true);
+  desenhar();
+
+  fila.empurrar(item);
+}
+
+/**
+ * O servidor respondeu sobre uma bipada que já estava na tela.
+ *
+ * Aqui a linha otimista vira a verdade: nome do produto, ou o aviso de que aquela
+ * etiqueta não existe / já tinha saído.
+ */
+function respondeu(item) {
+  const r = item.resposta || {};
+  const linha = ultimas.find((l) => l.codigo === item.codigo && l.pendente);
+  const id = idDaEtiqueta(item.codigo);
+
+  /** O nome só existe depois da resposta — é ele que a trava mostra da próxima vez. */
+  const lembrar = (nome) => {
+    const guardado = id && jaBipados.get(id);
+    if (guardado) guardado.nome = nome;
+  };
+
+  if (r.ok) {
+    const nome = nomeDaEtiqueta(r.etiqueta) || "Saiu";
+    lembrar(nome);
+    if (linha) {
+      linha.pendente = false;
+      linha.texto = nome;
+    }
+    if (r.esperouMinutos > 1) {
+      retorno = {
+        classe: "saiu",
+        produto: nome,
+        detalhe: `subiu agora — bipado há ${r.esperouMinutos} min`,
+      };
+    } else {
+      retorno = { classe: "saiu", produto: nome, detalhe: `${r.motivoNome} · ${r.por}` };
+    }
+    desenhar();
+    return;
+  }
+
+  /**
+   * "Já saiu" por ESTA MESMA pessoa não é recusa: é o reenvio de uma bipada que
+   * chegou antes de a resposta voltar. Tratar como erro faria a tela piscar
+   * vermelho toda vez que a rede engasgasse, ensinando a equipe a ignorar o
+   * vermelho — que é o pior efeito colateral possível num aviso.
+   */
+  if (r.situacao === "ja-saiu" && r.jaEraMinha) {
+    const nome = nomeDaEtiqueta(r.etiqueta) || "Saiu";
+    lembrar(nome);
+    if (linha) {
+      linha.pendente = false;
+      linha.texto = nome;
+    }
+    desenhar();
+    return;
+  }
+
+  /**
+   * Recusa de verdade DESTRAVA a etiqueta.
+   *
+   * A trava existe para impedir baixa dupla, e onde não houve baixa não há o que
+   * duplicar. Manter travado o que o servidor recusou seria o pior dos dois
+   * mundos: a pessoa corrige o problema, bipa de novo, e a tela cala — sem baixa
+   * e sem explicação, que é exatamente o buraco por onde o estoque some.
+   */
+  if (id) jaBipados.delete(id);
+
+  if (linha) {
+    linha.pendente = false;
+    linha.ok = false;
+    linha.texto = r.aviso || "Não saiu";
+  }
+  bip(false);
+  retorno = {
+    classe: "recusado",
+    produto: r.situacao === "ja-saiu" ? "Já tinha saído" : "Não deu",
+    detalhe: r.aviso || "Bipe de novo ou chame o responsável.",
+  };
+  desenhar();
+}
+
+/* ------------------------- Leitor de mão (o bip) -------------------------
+ *
+ * As regras de leitura moraram aqui por muito tempo e agora vivem em
+ * `public/js/leitor.js`, porque a CONTAGEM passou a precisar exatamente das
+ * mesmas. O que sobrou neste arquivo é só o que é do posto: a matrícula, que
+ * divide o teclado com o leitor, e o diário do diagnóstico.
+ *
+ * Nada do comportamento mudou — e é por isso que os testes deste arquivo
+ * continuam apontando para cá, exercitando o módulo de verdade e não um dublê.
+ */
+
+let escuta = null;
+
+function ligarEscuta() {
+  /**
+   * O POSTO OUVE TUDO, INCLUSIVE COM CAMPO EM FOCO (`ignorarCampos: false`).
+   *
+   * É uma tela só, sem formulário. Num tablet basta alguém encostar na tela
+   * para o foco se perder, e a partir dali o leitor digitaria no vazio sem
+   * ninguém entender por quê. Na contagem é o contrário — ver o comentário de
+   * `ligar` em leitor.js.
+   */
+  escuta = leitor.ligar({
+    ignorarCampos: false,
+
+    aoLer(codigo) {
+      /** A leitura cancela a matrícula pela metade que os dígitos dela formaram. */
+      cancelarMatricula();
+      bipou(codigo);
+    },
+
+    /** Sem formato de etiqueta: deixa o servidor recusar e explicar. */
+    aoTexto(cru) {
+      bipou(cru);
+    },
+
+    aoApagar() {
+      if (!pessoa) teclar("apagar");
+    },
+
+    /**
+     * Na tela da matrícula, dígito é dígito — venha rápido ou devagar.
+     *
+     * A conferência é adiada um instante (ver `teclar`), e é isso que permite
+     * uma leitura em curso cancelá-la antes de consultar o servidor por um
+     * número que nunca foi digitado por ninguém.
+     */
+    aoDigito(tecla, acumulado) {
+      if (!pessoa && /^\d$/.test(tecla)) {
+        anotar(tecla, 0, `matrícula + acúmulo: ${acumulado}`);
+        teclar(tecla);
+        return;
+      }
+      anotar(tecla, 0, `acúmulo: ${acumulado}`);
+    },
+
+    aoAnotar: anotar,
+  });
+
+  /**
+   * O F9 fica fora do leitor de propósito: abrir o diagnóstico não é ler
+   * etiqueta, e o módulo de leitura não tem por que conhecer uma tecla de
+   * atalho desta tela.
+   */
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "F9") return;
+    e.preventDefault();
+    alternarDiagnostico();
+  });
+}
+
+
+/* ---------------------------- Diagnóstico ----------------------------
+ *
+ * "O leitor não está pegando" é impossível de resolver por telefone. O leitor
+ * pode estar mudo, mandando caractere estranho, mandando devagar demais, ou
+ * mandando certo e a tela é que está engolindo — e os quatro casos parecem
+ * exatamente a mesma coisa para quem está na cozinha.
+ *
+ * Este painel mostra o que REALMENTE chega: cada tecla, quanto tempo depois da
+ * anterior, e o que a tela decidiu fazer com ela. Com isso a conversa deixa de
+ * ser "não funciona" e vira "chegou T-A-G-G-O e parou", que tem conserto.
+ *
+ * Liga com F9, ou tocando cinco vezes no canto do cabeçalho — o tablet não tem
+ * F9, e quem está lá não vai ter teclado à mão.
+ */
+let diagnostico = false;
+let eventos = [];
+const MAX_EVENTOS = 18;
+
+/**
+ * GRAVA SEMPRE, mostra só quando pedido.
+ *
+ * A primeira versão só gravava com o painel aberto, e isso tornava o
+ * diagnóstico quase inútil no caso real: a pessoa bipa, nada acontece, abre o
+ * painel — e ele está vazio, porque só começou a gravar agora. Ficava sem saber
+ * se o leitor mandou algo e a tela ignorou, ou se não mandou nada.
+ *
+ * Guardar dezoito eventos numa lista não custa nada. Assim, ao abrir o painel,
+ * o que acabou de acontecer já está lá.
+ */
+function anotar(tecla, gap, destino) {
+  eventos.unshift({ tecla, gap, destino, quando: Date.now() });
+  eventos = eventos.slice(0, MAX_EVENTOS);
+  if (diagnostico) pintarDiagnostico();
+}
+
+function pintarDiagnostico() {
+  const alvo = document.getElementById("po_diag");
+  if (!alvo) return;
+  alvo.innerHTML = `
+    <div class="po-diag-topo">
+      <strong>diagnóstico do leitor</strong>
+      <span>F9 para fechar</span>
+    </div>
+    <div class="po-diag-estado">
+      identificado: <b>${pessoa ? pessoa.nome : "não"}</b> ·
+      acúmulo: <b>${esc(escuta ? escuta.acumulado() : "") || "(vazio)"}</b> ·
+      pausa: ${leitor.PAUSA_ENTRE_LEITURAS}ms · v${VERSAO_DA_TELA}
+    </div>
+    ${
+      eventos.length === 0
+        ? `<div class="po-diag-vazio">
+             <strong>Nenhuma tecla chegou nesta página desde que ela abriu.</strong><br/>
+             Passe a etiqueta no leitor agora. Se continuar vazio, o leitor não manda
+             nada para o navegador — teste no Bloco de Notas: se também não escrever lá,
+             é configuração do leitor, não do sistema.
+           </div>`
+        : `<table class="po-diag-tab"><tbody>${eventos
+            .map(
+              (v) => `<tr>
+                <td>${esc(v.tecla)}</td>
+                <td class="num">${v.gap}ms</td>
+                <td>${esc(v.destino)}</td>
+              </tr>`
+            )
+            .join("")}</tbody></table>`
+    }`;
+}
+
+function alternarDiagnostico() {
+  /** Não limpa a lista: o que já aconteceu é justamente o que se quer ver. */
+  diagnostico = !diagnostico;
+  desenhar();
+}
+
+/* --------------------------- Foco da janela ---------------------------
+ *
+ * O LEITOR DIGITA NA JANELA DE CIMA — e é por isso que este aviso existe.
+ *
+ * Um leitor USB é um teclado, e teclado escreve onde o SISTEMA OPERACIONAL está
+ * apontando, não onde a pessoa está olhando. Se o navegador perder o foco — outra
+ * janela na frente, um clique na barra de tarefas, o próprio painel do
+ * desenvolvedor abrindo ao lado — o código lido vai inteiro para o vazio. O
+ * leitor pisca verde e apita normalmente, porque para ele deu certo. A tela do
+ * posto fica parada. E não há absolutamente nada, olhando para a tela, que
+ * explique o que aconteceu.
+ *
+ * Esse é o defeito mais cruel que este posto pode ter, porque parece defeito do
+ * sistema e o conserto é encostar na tela. Então a tela passa a dizer isso.
+ */
+let comFoco = true;
+
+function ligarAvisoDeFoco() {
+  const conferir = () => {
+    const agora = document.hasFocus();
+    if (agora === comFoco) return;
+    comFoco = agora;
+    desenhar();
+  };
+  window.addEventListener("focus", conferir);
+  window.addEventListener("blur", conferir);
+  comFoco = document.hasFocus();
+}
+
+function avisoDeFocoHTML() {
+  if (comFoco) return "";
+  return `<div class="po-semfoco" data-acao="focar">
+            Toque aqui antes de bipar — enquanto esta janela não estiver na
+            frente, o leitor escreve fora dela e a leitura se perde.
+          </div>`;
+}
+
+
+/* ------------------------------ Câmera ------------------------------ */
+
+async function ligarCamera() {
+  if (camera || !suporteCamera().ok) return;
+  const video = document.getElementById("po_video");
+  try {
+    camera = await abrirCamera({
+      video,
+      aoLer: (codigo) => bipou(codigo),
+      aoErro: () => {
+        camera = null;
+        cameraLigada = false;
+      },
+    });
+    cameraLigada = true;
+    video.classList.add("on");
+  } catch {
+    camera = null;
+  }
+}
+
+function desligarCamera() {
+  if (camera) camera.parar();
+  camera = null;
+  cameraLigada = false;
+  const video = document.getElementById("po_video");
+  if (video) video.classList.remove("on");
+}
+
+/* ------------------------------ Desenho ------------------------------ */
+
+function topoHTML() {
+  const online = situacaoDaFila.online;
+  const pendentes = situacaoDaFila.pendentes;
+  return `
+    <div class="po-topo">
+      <h1 id="po_titulo">${esc((config && config.nome) || "Saída do estoque")}</h1>
+      <div class="po-estado">
+        <span><i class="po-bolinha ${online ? "" : "off"}"></i>${online ? "conectado" : "sem rede"}</span>
+        ${pendentes > 0 ? `<span class="po-fila">${pendentes} esperando</span>` : ""}
+        <!--
+          O botão do diagnóstico fica SEMPRE VISÍVEL, e não escondido atrás de um
+          gesto. Gesto secreto falha exatamente quando é mais necessário: no
+          telefone com o cliente, tentando descobrir por que o leitor não pega.
+          Um botão discreto no canto não atrapalha ninguém e sempre está lá.
+        -->
+        <button type="button" class="po-diag-botao" id="po_abrirDiag"
+                title="Diagnóstico do leitor">?</button>
+        <span class="po-versao">v${VERSAO_DA_TELA}</span>
+      </div>
+    </div>`;
+}
+
+function tecladoHTML() {
+  const teclas = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "apagar", "0"];
+  return `
+    <div class="po-teclado">
+      ${teclas
+        .map(
+          (t) =>
+            `<button class="po-tecla ${t === "apagar" ? "apagar" : ""}" data-tecla="${t}">${
+              t === "apagar" ? "apagar" : t
+            }</button>`
+        )
+        .join("")}
+    </div>`;
+}
+
+function telaDaMatricula() {
+  const mostrado = digitado.padEnd(6, "·");
+  return `
+    ${topoHTML()}
+    <div class="po-corpo">
+      <p class="po-pergunta">Identifique-se</p>
+      <p class="po-dica">Passe o crachá no leitor, ou digite os 6 números da sua matrícula</p>
+      <div class="po-visor">${mostrado
+        .split("")
+        .map((c) => (c === "·" ? `<span class="vazio">·</span>` : esc(c)))
+        .join("")}</div>
+      ${tecladoHTML()}
+      ${erroDeAbertura ? `<div class="po-erro">${esc(erroDeAbertura)}</div>` : ""}
+    </div>`;
+}
+
+function telaDeBipar() {
+  const total = (config && config.segundosAteEsquecerAPessoa) || 60;
+  const larguraBarra = Math.max(0, (restante / total) * 100);
+
+  const retornoHTML = retorno
+    ? `<div class="po-retorno ${retorno.classe}">
+         <div class="produto">${esc(retorno.produto)}</div>
+         <div class="detalhe">${esc(retorno.detalhe)}</div>
+       </div>`
+    : `<div class="po-vazio">Passe a etiqueta no leitor</div>`;
+
+  const lista = ultimas.length
+    ? `<div class="po-ultimas">
+         ${ultimas
+           .map(
+             (l) => `<div class="linha ${l.pendente ? "pendente" : ""}">
+               <span>${l.ok ? "" : "✗ "}${esc(l.texto)}</span>
+               <span class="hora">${horaCurta(l.hora)}</span>
+             </div>`
+           )
+           .join("")}
+       </div>`
+    : "";
+
+  const motivos = (config && config.motivos) || [];
+
+  return `
+    ${topoHTML()}
+    <div class="po-corpo">
+      <div class="po-quem">
+        <span class="nome">${esc(pessoa.nome)}</span>
+        <span class="mat">${esc(pessoa.matricula)}</span>
+      </div>
+      <div class="po-restante"><i id="po_restante" style="width:${larguraBarra}%"></i></div>
+      ${avisoDeFocoHTML()}
+      ${retornoHTML}
+      ${lista}
+    </div>
+    <div class="po-rodape">
+      <select class="po-motivo" id="po_motivo">
+        ${motivos
+          .map(
+            (m) =>
+              `<option value="${esc(m.id)}" ${m.id === motivo ? "selected" : ""}>${esc(m.nome)}</option>`
+          )
+          .join("")}
+      </select>
+      <button class="po-botao" data-acao="trocar">Terminei</button>
+    </div>`;
+}
+
+function telaDaChave() {
+  return `
+    ${topoHTML()}
+    <div class="po-corpo">
+      <div class="po-chave">
+        <p class="po-pergunta" style="text-align:left;">Autorizar este tablet</p>
+        <label for="po_chave">
+          Cole aqui a chave do posto. Ela é gerada uma vez em
+          Configurações → Posto de saída, no sistema, e só precisa ser
+          feita neste aparelho uma vez.
+        </label>
+        <input id="po_chave" type="text" autocomplete="off" placeholder="chave do posto" />
+        <button class="po-botao forte" data-acao="salvar-chave">Autorizar</button>
+        ${erroDeAbertura ? `<div class="po-erro">${esc(erroDeAbertura)}</div>` : ""}
+      </div>
+    </div>`;
+}
+
+function desenhar() {
+  const raiz = alvo();
+  if (!chave || !config) raiz.innerHTML = telaDaChave();
+  else if (!pessoa) raiz.innerHTML = telaDaMatricula();
+  else raiz.innerHTML = telaDeBipar();
+
+  /**
+   * O DIAGNÓSTICO NUNCA PODE DERRUBAR A TELA.
+   *
+   * Ele é ferramenta de conserto, e ferramenta de conserto que quebra o que
+   * está consertando é pior que não ter. Aconteceu: o painel citava uma
+   * constante que eu havia removido, estourava ao abrir, e o botão parecia
+   * simplesmente não fazer nada — sem erro visível para ninguém.
+   *
+   * Com o try, um defeito aqui vira uma linha de aviso no próprio painel, e a
+   * saída do estoque continua funcionando.
+   */
+  if (diagnostico) {
+    try {
+      raiz.insertAdjacentHTML("beforeend", `<div class="po-diag" id="po_diag"></div>`);
+      pintarDiagnostico();
+    } catch (err) {
+      const caixa = document.getElementById("po_diag");
+      if (caixa) caixa.textContent = `diagnóstico com defeito: ${err.message}`;
+    }
+  }
+
+  const video = document.getElementById("po_video");
+  if (video) video.classList.toggle("on", cameraLigada && Boolean(pessoa));
+}
+
+/* ------------------------------ Eventos ------------------------------ */
+
+/**
+ * Um ouvinte só, no documento inteiro, em vez de um por botão.
+ *
+ * A tela é redesenhada a cada bipada; ligar ouvinte em cada botão a cada desenho
+ * acumularia ouvintes num aparelho que fica ligado por semanas sem recarregar a
+ * página, até a tela começar a responder duas vezes ao mesmo toque.
+ */
+/** Cinco toques seguidos no título abrem o diagnóstico. */
+let toquesNoTitulo = 0;
+let zeraToques = null;
+
+function ligarEventos() {
+  document.addEventListener("click", async (e) => {
+    if (e.target && (e.target.id === "po_abrirDiag" || e.target.id === "po_titulo")) {
+      if (e.target.id === "po_abrirDiag") {
+        alternarDiagnostico();
+        return;
+      }
+      /** Cinco toques no título também abrem — costume de quem já usou assim. */
+      toquesNoTitulo += 1;
+      clearTimeout(zeraToques);
+      zeraToques = setTimeout(() => { toquesNoTitulo = 0; }, 1500);
+      if (toquesNoTitulo >= 5) {
+        toquesNoTitulo = 0;
+        alternarDiagnostico();
+      }
+      return;
+    }
+    const botao = e.target.closest("[data-tecla],[data-acao]");
+    if (!botao) return;
+
+    if (botao.dataset.tecla) {
+      teclar(botao.dataset.tecla);
+      return;
+    }
+
+    if (botao.dataset.acao === "trocar") {
+      encerrarRodada();
+      return;
+    }
+
+    if (botao.dataset.acao === "salvar-chave") {
+      const campo = document.getElementById("po_chave");
+      const valor = (campo && campo.value.trim()) || "";
+      if (!valor) return;
+      chave = valor;
+      erroDeAbertura = "";
+      const ok = await abrir();
+      if (ok) {
+        localStorage.setItem(CHAVE_GUARDADA, chave);
+      } else {
+        chave = "";
+      }
+      desenhar();
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    if (e.target.id === "po_motivo") {
+      motivo = e.target.value;
+      renovar();
+    }
+  });
+
+  /**
+   * A tela nunca apaga enquanto o posto está de pé. Sem isso o tablet dorme em
+   * 30 segundos e a primeira bipada da manhã vira "apertar o botão de ligar,
+   * desbloquear, achar a aba" — três passos que ninguém vai fazer com as mãos
+   * ocupadas.
+   */
+  if (navigator.wakeLock) {
+    const segurar = () => navigator.wakeLock.request("screen").catch(() => {});
+    segurar();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") segurar();
+    });
+  }
+}
+
+/* ------------------------------ Abertura ------------------------------ */
+
+async function abrir() {
+  try {
+    config = await chamar("");
+    erroDeAbertura = "";
+    motivo = config.motivoPadrao || "consumo";
+    return true;
+  } catch (err) {
+    config = null;
+    erroDeAbertura =
+      err.status === 401
+        ? "Chave não confere. Gere de novo em Configurações → Posto de saída."
+        : err.message;
+    return false;
+  }
+}
+
+async function iniciar() {
+  /**
+   * A chave também pode vir no endereço (`posto.html#chave=...`), e é assim que
+   * ela costuma chegar: o administrador manda o link pronto e a pessoa só abre.
+   * Depois de guardada, o pedaço some da barra — endereço com segredo escrito
+   * fica no histórico do navegador e em qualquer print da tela.
+   */
+  const doEndereco = new URLSearchParams(location.hash.slice(1)).get("chave");
+  chave = doEndereco || localStorage.getItem(CHAVE_GUARDADA) || "";
+  if (doEndereco) {
+    localStorage.setItem(CHAVE_GUARDADA, doEndereco);
+    history.replaceState(null, "", location.pathname);
+  }
+
+  ligarEventos();
+  ligarEscuta();
+  ligarAvisoDeFoco();
+
+  fila.iniciar({
+    enviar: (item) => chamar("/saida", item),
+    aoMudar: (situacao, concluido) => {
+      situacaoDaFila = situacao;
+      if (concluido) respondeu(concluido);
+      else desenhar();
+    },
+  });
+
+  if (chave) await abrir();
+  desenhar();
+  if (config) ligarCamera();
+}
+
+iniciar();

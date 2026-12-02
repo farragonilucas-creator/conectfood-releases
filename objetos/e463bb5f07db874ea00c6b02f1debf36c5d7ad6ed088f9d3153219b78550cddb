@@ -1,0 +1,856 @@
+/* ============================================================
+ *  PESSOAS.GO — administrativo (ponto, escala, fichas, fechamento)
+ * ============================================================
+ * O login é o do ConectFOOD: o token fica em sessionStorage ("taggo.token"),
+ * o mesmo que o Fin.go e o Spec.go usam. Sem token, volta para a entrada.
+ * A CSP da plataforma não aceita script nem evento inline: tudo aqui é ligado
+ * por addEventListener e delegação em [data-acao].
+ */
+(function () {
+  "use strict";
+  const CHAVE_TOKEN = "taggo.token";
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const brl = (v) => (Number(v) || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+  const hm = (m) => { if (m == null) return ""; const s = m < 0 ? "-" : ""; m = Math.abs(Math.round(m)); return s + String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"); };
+  const dBR = (d) => (d ? d.split("-").reverse().join("/") : "");
+  const hoje = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+  const TIPOS = { entrada: "Entrada", pausa_inicio: "Início pausa", pausa_fim: "Fim pausa", saida: "Saída" };
+  const DIAS = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+  const REGRAS = { assiduidade: "Perde com falta ou atrasos (assiduidade)", proporcional: "Proporcional aos dias trabalhados", fixo: "Fixo (não muda)" };
+  const estado = { mes: hoje().slice(0, 7), pessoas: [], config: {}, usuario: null, filtro: "" };
+  const pode = (k) => ((estado.usuario && estado.usuario.permissoes) || []).includes(k);
+
+  /* ------------------------------ servidor ------------------------------ */
+  function token() { try { return sessionStorage.getItem(CHAVE_TOKEN); } catch { return null; } }
+  async function api(url, metodo = "GET", corpo) {
+    const h = {};
+    if (corpo) h["Content-Type"] = "application/json";
+    const t = token(); if (t) h.Authorization = "Bearer " + t;
+    const r = await fetch(url, { method: metodo, headers: h, body: corpo ? JSON.stringify(corpo) : undefined });
+    if (r.status === 401) { location.href = "/"; throw new Error("Sessão expirada"); }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Erro " + r.status);
+    return j;
+  }
+  async function baixar(url, nome) {
+    const r = await fetch(url, { headers: { Authorization: "Bearer " + token() } });
+    if (!r.ok) return toast("Não consegui exportar", true);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob()); a.download = nome; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  }
+  // A CSP só aceita imagem "self" ou data: — a foto vem com o token e vira data:
+  const cacheFotos = new Map();
+  async function carregarFotos(raiz = document) {
+    for (const img of raiz.querySelectorAll("img[data-foto]:not([src])")) {
+      const f = img.dataset.foto;
+      try {
+        if (!cacheFotos.has(f)) {
+          cacheFotos.set(f, fetch("/api/ponto/foto?f=" + encodeURIComponent(f), { headers: { Authorization: "Bearer " + token() } })
+            .then((r) => (r.ok ? r.blob() : Promise.reject()))
+            .then((b) => new Promise((ok) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.readAsDataURL(b); })));
+        }
+        img.src = await cacheFotos.get(f);
+      } catch { img.alt = "foto indisponível"; }
+    }
+  }
+
+  function toast(msg, erro) { const t = $("#toast"); t.textContent = msg; t.className = "toast on" + (erro ? " erro" : ""); clearTimeout(t._t); t._t = setTimeout(() => (t.className = "toast"), 3000); }
+  function modal(html, classe = "") { $("#modalCaixa").className = "modal-caixa " + classe; $("#modalCaixa").innerHTML = html; $("#modal").classList.remove("oculto"); carregarFotos($("#modalCaixa")); }
+  function fecharModal() { $("#modal").classList.add("oculto"); }
+  $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal" || e.target.closest("[data-fechar]")) fecharModal(); });
+
+  const fotoTag = (r, cls = "", legenda = "") => r.foto
+    ? `<img class="${cls}" data-foto="${esc(r.foto)}" data-legenda="${esc(legenda)}" data-zoom alt="foto">`
+    : '<span class="pilula">sem foto (ajuste)</span>';
+  document.addEventListener("click", (e) => {
+    const img = e.target.closest("img[data-zoom]");
+    if (img && img.src) modal(`<img src="${img.src}"><div class="acoes-modal"><span class="suave" style="margin-right:auto">${esc(img.dataset.legenda || "")}</span><button class="btn" data-fechar>Fechar</button></div>`, "foto");
+    const acao = e.target.closest("[data-acao]");
+    if (acao && ACOES[acao.dataset.acao]) { e.preventDefault(); ACOES[acao.dataset.acao](acao); }
+  });
+  const ACOES = {
+    ir: (b) => ir(b.dataset.v),
+    imprimir: () => window.print(),
+    removerLinha: (b) => b.closest("tr").remove(),
+  };
+  const seletorMes = () => `<input type="month" id="mes" value="${estado.mes}" style="width:auto">`;
+  const ligarMes = (fn) => { $("#mes").onchange = (e) => { if (e.target.value) { estado.mes = e.target.value; fn(); } }; };
+
+  /* ------------------------------ navegação ------------------------------ */
+  const VISTAS = {};
+  function ir(v) {
+    if (!VISTAS[v]) v = "painel";
+    if (location.hash !== "#" + v) history.replaceState(null, "", "#" + v);
+    document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("ativo", a.dataset.v === v));
+    VISTAS[v]().then(() => carregarFotos()).catch((e) => toast(e.message, true));
+  }
+  $("#nav").addEventListener("click", (e) => { const a = e.target.closest("a[data-v]"); if (a) ir(a.dataset.v); });
+
+  async function carregarPessoas() { estado.pessoas = await api("/api/ponto/pessoas"); }
+
+  /* ------------------------------ HOJE ------------------------------ */
+  const EST = { fora: ["Fora", ""], trabalhando: ["Trabalhando", "ok"], pausa: ["Em pausa", "alerta"] };
+  VISTAS.painel = async () => {
+    const p = await api("/api/ponto/painel");
+    const dentro = p.lista.filter((f) => f.estado !== "fora").length;
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Hoje · ${dBR(p.hoje)}</h1>${p.feriado ? `<span class="pilula alerta">${esc(p.feriado)}</span>` : ""}
+        <span class="suave">${dentro} em expediente · ${p.lista.length} no ponto</span>
+        <div class="dir"><button class="btn" data-acao="ir" data-v="painel">Atualizar</button></div></div>
+      ${p.lista.length ? "" : `<div class="nota">Ninguém no controle de ponto ainda. Comece por <a data-acao="ir" data-v="funcionarios">Funcionários</a>: cadastre a pessoa e preencha a ficha (turno, salário, benefícios).</div>`}
+      <div class="cartoes">${p.lista.map((f) => `
+        <div class="cartao">
+          <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(f.nome)}</b><span class="pilula ${EST[f.estado][1]}">${EST[f.estado][0]}</span></div>
+          <div class="suave">${esc(f.setor || "sem setor")} · turno ${esc(f.turno.entrada)}–${esc(f.turno.saida)} · ${f.escala === "F" ? "folga hoje" : f.escala === "T" ? "escalado" : f.escala === "FE" ? "férias" : "sem escala"}</div>
+          ${f.temFicha ? "" : '<div style="margin-top:6px"><span class="pilula alerta">sem ficha de ponto</span></div>'}
+          ${f.aviso ? `<div style="margin-top:6px"><span class="pilula erro">${esc(f.aviso)}</span></div>` : ""}
+          ${f.ocorrencia ? `<div style="margin-top:6px"><span class="pilula dest">${esc(f.ocorrencia)}</span></div>` : ""}
+          <div class="fotos">${f.hoje.map((r) => `<figure>${fotoTag(r, "", `${f.nome} · ${TIPOS[r.tipo]} · ${r.hora}`)}${TIPOS[r.tipo]}<br><b>${r.hora}</b></figure>`).join("")}</div>
+        </div>`).join("")}</div>`;
+  };
+  setInterval(() => { if (location.hash === "#painel" && !document.hidden && $("#modal").classList.contains("oculto")) VISTAS.painel().then(() => carregarFotos()).catch(() => {}); }, 30000);
+
+  /* ------------------------------ FUNCIONÁRIOS ------------------------------ */
+  VISTAS.funcionarios = async () => {
+    await carregarPessoas();
+    const lista = estado.pessoas.filter((p) => estado.inativos || p.ativo);
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Funcionários</h1>
+        <label class="inline"><input type="checkbox" id="inat" ${estado.inativos ? "checked" : ""}> mostrar desligados</label>
+        <div class="dir">${pode("ponto.gerenciar") ? '<button class="btn" data-acao="ir" data-v="crachas">Crachás (QR)</button>' : ""}${pode("funcionarios.gerenciar") ? '<button class="btn primario" id="novo">+ Novo funcionário</button>' : ""}</div></div>
+      <div class="nota">A pessoa é a do ConectFOOD: nome, matrícula e o <b>código de acesso</b> (que é também o código do posto de ponto) ficam no cadastro da plataforma. Aqui se preenche a <b>ficha de ponto</b>: turno, escala, salário e benefícios.</div>
+      <table><tr><th>Mat.</th><th>Nome</th><th>Setor / cargo</th><th>Turno</th><th>Escala</th><th class="num">Salário</th><th class="num">Benefícios</th><th>Ponto</th></tr>
+      ${lista.map((p) => `<tr class="clicavel" data-id="${p.id}">
+        <td>${esc(p.matricula)}</td><td>${esc(p.nome)}${p.ativo ? "" : ' <span class="pilula">desligado</span>'}</td>
+        <td>${esc(p.setor)}<div class="suave">${esc(p.cargo)}</div></td>
+        <td>${p.temFicha ? `${esc(p.turno.entrada)}–${esc(p.turno.saida)}<div class="suave">intervalo ${esc(p.turno.intervaloMin)} min</div>` : ""}</td>
+        <td>${p.temFicha ? `${esc(p.modeloEscala)}<div class="suave">${p.tipoFolga === "fixa" ? "folga fixa: " + p.folgasFixas.map((d) => DIAS[d]).join(", ") : "folga rotativa"}</div>` : ""}</td>
+        <td class="num">${p.temFicha ? brl(p.salario) : ""}</td><td class="num">${p.temFicha ? brl(p.beneficios.reduce((s, b) => s + Number(b.valor || 0), 0)) : ""}</td>
+        <td>${!p.temFicha ? '<span class="pilula alerta">preencher ficha</span>' : p.participa === false ? '<span class="pilula">fora do ponto</span>' : '<span class="pilula ok">no ponto</span>'}</td></tr>`).join("") || '<tr><td colspan="8" class="suave">Nenhum funcionário cadastrado no ConectFOOD ainda.</td></tr>'}
+      </table>`;
+    $("#inat").onchange = (e) => { estado.inativos = e.target.checked; VISTAS.funcionarios(); };
+    if ($("#novo")) $("#novo").onclick = novoFuncionario;
+    document.querySelectorAll("tr[data-id]").forEach((tr) => (tr.onclick = () => formFicha(estado.pessoas.find((p) => p.id === tr.dataset.id))));
+  };
+
+  async function novoFuncionario() {
+    let perfis = [];
+    try { perfis = (await api("/api/employees/opcoes")).perfis; } catch {}
+    modal(`<h1>Novo funcionário</h1>
+      <form id="fn"><div class="grade">
+        <label style="grid-column:span 2">Nome completo<input name="nome" required></label>
+        <label>Código de acesso (também é o do ponto)<input name="pin" inputmode="numeric" required placeholder="6 a 10 números"></label>
+        <label>Perfil no sistema<select name="perfilId">${perfis.map((p) => `<option value="${esc(p.id)}" ${p.id === "PERFILFUNC" ? "selected" : ""}>${esc(p.nome)}</option>`).join("")}</select></label>
+      </div><div class="nota">Cria a pessoa no cadastro do ConectFOOD (o mesmo da tela Funcionários do Tag.go). Em seguida abre a ficha de ponto.</div>
+      <div class="erro" id="fnErro"></div>
+      <div class="acoes-modal"><button type="button" class="btn" data-fechar>Cancelar</button><button class="btn primario">Criar e abrir ficha</button></div></form>`);
+    $("#fn").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const criado = await api("/api/employees", "POST", Object.fromEntries(new FormData(e.target)));
+        await carregarPessoas();
+        formFicha(estado.pessoas.find((p) => p.id === criado.id));
+      } catch (err) { $("#fnErro").textContent = err.message; }
+    };
+  }
+
+  function linhaBeneficio(b = {}) {
+    return `<tr class="ben">
+      <td><input name="bnome" value="${esc(b.nome || "")}" placeholder="ex.: Prêmio assiduidade"></td>
+      <td><input name="bvalor" type="number" step="0.01" min="0" value="${esc(b.valor ?? "")}" style="width:110px"></td>
+      <td><select name="bregra">${Object.entries(REGRAS).map(([k, v]) => `<option value="${k}" ${b.regra === k ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+      <td><label class="inline"><input type="checkbox" name="bvt" ${b.descontoVT ? "checked" : ""}> é VT (desconta 6%)</label>
+          <label class="inline"><input type="checkbox" name="bat" ${b.perdeComAtestado ? "checked" : ""}> atestado também tira</label></td>
+      <td><button type="button" class="btn peq perigo" data-acao="removerLinha">×</button></td></tr>`;
+  }
+
+  function formFicha(p) {
+    if (!p) return;
+    const f = p.temFicha ? p : {
+      ...p, setor: estado.config.setores?.[0] || "",
+      beneficios: [
+        { nome: "Prêmio assiduidade", valor: 0, regra: "assiduidade" },
+        { nome: "Vale-alimentação", valor: 0, regra: "proporcional" },
+        { nome: "Vale-transporte", valor: 0, regra: "proporcional", descontoVT: true },
+      ],
+    };
+    const setores = [...new Set([...(estado.config.setores || []), f.setor].filter(Boolean))];
+    const so = !pode("ponto.gerenciar");
+    modal(`
+      <h1>${esc(p.nome)} <span class="suave" style="font-size:14px">mat. ${esc(p.matricula)}</span></h1>
+      <form id="ff">
+      ${pode("funcionarios.gerenciar") ? `<h2>Cadastro no ConectFOOD</h2>
+        <div class="grade">
+          <label style="grid-column:span 2">Nome completo<input name="nomePessoa" value="${esc(p.nome)}" required></label>
+          <label>Novo código de acesso (6 a 10 números)<input name="novoPin" inputmode="numeric" pattern="\\d{6,10}" autocomplete="off" placeholder="vazio = mantém o atual"></label>
+        </div>
+        <div class="suave" style="font-size:12px;margin-top:4px">O código é o mesmo do login e do posto de ponto. Ninguém consegue ver o atual: se a pessoa esquecer, defina um novo aqui.</div>` : ""}
+      <fieldset ${so ? "disabled" : ""} style="border:0;padding:0;margin:0">
+        <h2>Dados</h2>
+        <div class="grade">
+          <label>Cargo<input name="cargo" value="${esc(f.cargo || "")}" placeholder="ex.: Barista"></label>
+          <label>Setor<select name="setor">${setores.map((s) => `<option ${s === f.setor ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></label>
+          <label>CPF<input name="cpf" value="${esc(f.cpf || "")}"></label>
+          <label>Admissão<input type="date" name="admissao" value="${esc(f.admissao || "")}"></label>
+          <label>Desligamento<input type="date" name="desligamento" value="${esc(f.desligamento || "")}"></label>
+          <label>Controle de ponto<select name="participa"><option value="1" ${f.participa !== false ? "selected" : ""}>Bate ponto</option><option value="0" ${f.participa === false ? "selected" : ""}>Fora do ponto (ex.: PJ)</option></select></label>
+        </div>
+        <h2>Jornada e escala</h2>
+        <div class="grade">
+          <label>Modelo de escala<select name="modeloEscala">${["5x2", "6x1", "12x36"].map((m) => `<option ${m === f.modeloEscala ? "selected" : ""}>${m}</option>`).join("")}</select></label>
+          <label>Jornada semanal (h)<input type="number" name="jornadaSemanal" value="${esc(f.jornadaSemanal)}" min="1" max="44"></label>
+          <label>Entrada<input type="time" name="entrada" value="${esc(f.turno.entrada)}"></label>
+          <label>Saída<input type="time" name="saida" value="${esc(f.turno.saida)}"></label>
+          <label>Intervalo (min)<input type="number" name="intervaloMin" value="${esc(f.turno.intervaloMin)}" min="0"></label>
+          <label>Folgas<select name="tipoFolga"><option value="rotativa" ${f.tipoFolga !== "fixa" ? "selected" : ""}>Rotativas (geradas)</option><option value="fixa" ${f.tipoFolga === "fixa" ? "selected" : ""}>Fixas</option></select></label>
+          <label>Início do 12x36<input type="date" name="inicio12x36" value="${esc(f.inicio12x36 || "")}"></label>
+        </div>
+        <div style="margin-top:8px" id="fixas">Dias de folga fixa: ${DIAS.map((d, i) => `<label class="inline" style="display:inline-flex;margin-right:10px"><input type="checkbox" name="fx" value="${i}" ${(f.folgasFixas || []).includes(i) ? "checked" : ""}>${d}</label>`).join("")}</div>
+        <div class="nota" id="jornadaInfo"></div>
+        <h2>Salário e benefícios</h2>
+        <div class="grade">
+          <label>Salário base (R$)<input type="number" step="0.01" name="salario" value="${esc(f.salario || "")}"></label>
+          <label>Saldo inicial do banco (hh:mm)<input name="saldoInicialBanco" value="${esc(f.saldoInicialBanco || "00:00")}" placeholder="ex.: 03:30 ou -01:00"></label>
+          <label>Banco de horas a partir de<input type="date" name="inicioBanco" value="${esc(f.inicioBanco || "")}"></label>
+        </div>
+        <table style="margin-top:10px"><tr><th>Benefício</th><th>Valor mensal</th><th>Regra</th><th>Opções</th><th></th></tr>
+          <tbody id="bens">${(f.beneficios || []).map(linhaBeneficio).join("")}</tbody></table>
+        <button type="button" class="btn peq" id="addBen" style="margin-top:8px">+ benefício</button>
+        <div class="nota">Assiduidade: perde com qualquer falta injustificada ou com ${esc(estado.config.limiteAtrasosAssiduidade || 3)} atrasos/saídas antecipadas no mês. Proporcional: paga dias trabalhados ÷ dias escalados.</div>
+      </fieldset>
+      <div class="erro" id="ffErro"></div>
+      <div class="acoes-modal"><button type="button" class="btn" data-fechar>${so && !pode("funcionarios.gerenciar") ? "Fechar" : "Cancelar"}</button>${so && !pode("funcionarios.gerenciar") ? "" : '<button class="btn primario">Salvar</button>'}</div></form>`);
+    const ff = $("#ff");
+    const info = () => {
+      const e = ff.entrada.value, s = ff.saida.value, iv = Number(ff.intervaloMin.value) || 0;
+      if (!e || !s) return;
+      let m = Number(s.slice(0, 2)) * 60 + Number(s.slice(3)) - (Number(e.slice(0, 2)) * 60 + Number(e.slice(3)));
+      if (m <= 0) m += 1440; m -= iv;
+      const dias = { "5x2": 5, "6x1": 6, "12x36": 3.5 }[ff.modeloEscala.value];
+      const sem = m * dias, alvo = Number(ff.jornadaSemanal.value) * 60;
+      $("#jornadaInfo").innerHTML = `Jornada diária: <b>${hm(m)}</b> · semanal: <b>${hm(sem)}</b> (${ff.modeloEscala.value}) ${Math.abs(sem - alvo) > 10 && ff.modeloEscala.value !== "12x36" ? `<span class="pilula alerta">não fecha com ${esc(ff.jornadaSemanal.value)}h — 5x2 de 44h = 8h48/dia; 40h = 8h/dia</span>` : ""}`;
+      $("#fixas").style.display = ff.tipoFolga.value === "fixa" && ff.modeloEscala.value !== "12x36" ? "" : "none";
+    };
+    ff.addEventListener("input", info); info();
+    $("#addBen").onclick = () => $("#bens").insertAdjacentHTML("beforeend", linhaBeneficio());
+    ff.onsubmit = async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(ff));
+      const corpo = {
+        cargo: d.cargo, setor: d.setor, cpf: d.cpf, admissao: d.admissao, desligamento: d.desligamento, participa: d.participa === "1",
+        modeloEscala: d.modeloEscala, jornadaSemanal: Number(d.jornadaSemanal), tipoFolga: d.tipoFolga, inicio12x36: d.inicio12x36,
+        folgasFixas: [...ff.querySelectorAll("[name=fx]:checked")].map((x) => Number(x.value)),
+        turno: { entrada: d.entrada, saida: d.saida, intervaloMin: Number(d.intervaloMin) },
+        salario: Number(d.salario), saldoInicialBanco: d.saldoInicialBanco, inicioBanco: d.inicioBanco,
+        beneficios: [...ff.querySelectorAll("tr.ben")].map((tr) => ({ nome: tr.querySelector("[name=bnome]").value.trim(), valor: Number(tr.querySelector("[name=bvalor]").value), regra: tr.querySelector("[name=bregra]").value, descontoVT: tr.querySelector("[name=bvt]").checked, perdeComAtestado: tr.querySelector("[name=bat]").checked })).filter((b) => b.nome),
+      };
+      try {
+        if (ff.nomePessoa) {
+          const nome = ff.nomePessoa.value.trim(), pin = ff.novoPin.value.trim();
+          if (pin && !/^\d{6,10}$/.test(pin)) throw new Error("O código deve ter de 6 a 10 números.");
+          if (nome !== p.nome || pin) await api("/api/employees/" + p.id, "PUT", pin ? { nome, pin } : { nome });
+        }
+        if (!so) await api("/api/ponto/pessoas/" + p.id, "PUT", corpo);
+        fecharModal(); toast("Salvo"); VISTAS.funcionarios();
+      }
+      catch (err) { $("#ffErro").textContent = err.message; }
+    };
+  }
+
+  /* ------------------------------ ESCALA ------------------------------ */
+  VISTAS.escala = async () => {
+    const e = await api("/api/ponto/escala?mes=" + estado.mes);
+    const ciclo = { T: "F", F: "FE", FE: "T", "": "T" };
+    const porSetor = {};
+    for (const p of e.pessoas.filter((x) => x.temFicha)) (porSetor[p.setor || "Geral"] ||= []).push(p);
+    const cab = e.dias.map((d) => { const w = new Date(d + "T12:00").getDay(); return `<th class="${e.feriados[d] ? "fer" : w === 0 || w === 6 ? "fds" : ""}" title="${esc(e.feriados[d] || "")}">${DIAS[w][0]}<br>${d.slice(8)}</th>`; }).join("");
+    let linhas = "";
+    for (const [setor, ps] of Object.entries(porSetor)) {
+      linhas += `<tr><td class="nome" style="background:var(--suave-fundo)"><b>${esc(setor)}</b></td>${e.dias.map(() => '<td style="background:var(--suave-fundo)"></td>').join("")}</tr>`;
+      for (const p of ps) {
+        const m = e.escala[p.id] || {};
+        const al = e.alertas[p.id] || [];
+        linhas += `<tr><td class="nome">${esc(p.nome)} <span class="suave">${esc(p.modeloEscala)}</span>${al.length ? ` <span class="pilula alerta" title="${esc(al.join("\n"))}">⚠ ${al.length}</span>` : ""}</td>
+          ${e.dias.map((d) => `<td class="c ${m[d] || ""}" data-f="${p.id}" data-d="${d}">${m[d] === "F" ? "F" : m[d] === "FE" ? "Fé" : m[d] === "T" ? "•" : ""}</td>`).join("")}</tr>`;
+      }
+      linhas += `<tr class="cob"><td class="nome" style="background:var(--suave-fundo)">trabalhando</td>${e.dias.map((d) => { const n = ps.filter((p) => (e.escala[p.id] || {})[d] === "T").length; return `<td class="${n < Math.ceil(ps.length / 2) ? "baixo" : ""}">${n}</td>`; }).join("")}</tr>`;
+    }
+    const nomes = Object.fromEntries(e.pessoas.map((p) => [p.id, p.nome]));
+    const alertas = Object.entries(e.alertas).flatMap(([id, l]) => l.map((a) => `${esc(nomes[id])}: ${esc(a)}`));
+    const semFicha = e.pessoas.filter((p) => !p.temFicha);
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Escala</h1>${seletorMes()}
+        <div class="dir"><button class="btn" data-acao="imprimir">Imprimir</button>${pode("ponto.gerenciar") ? '<button class="btn primario" id="gerar">Gerar escala automática</button><button class="btn perigo" id="limpar-escala">Limpar escala</button>' : ""}</div></div>
+      <div class="nota nao-imprime">Clique num dia para trocar: <b>•</b> trabalha → <b>F</b> folga → <b>Fé</b> férias. O gerador segue o modelo de cada um (5x2 = 2 folgas por semana), no máximo ${esc(estado.config.maxDiasSeguidos)} dias seguidos, folga no domingo a cada ${esc(estado.config.domingoFolgaACadaSemanas)} semanas, e espalha as folgas do setor nos dias de menos movimento. Dia com pouca gente fica em vermelho.</div>
+      ${semFicha.length ? `<div class="nota nao-imprime">Sem ficha (não entram na escala): ${semFicha.map((p) => esc(p.nome)).join(", ")}.</div>` : ""}
+      ${alertas.length ? `<ul class="alertas">${alertas.map((a) => `<li>${a}</li>`).join("")}</ul>` : ""}
+      <div class="escala-wrap"><table class="escala"><tr><th class="nome">${Object.values(porSetor).flat().length} pessoa(s)</th>${cab}</tr>${linhas || '<tr><td class="nome suave">Preencha as fichas em Funcionários.</td></tr>'}</table></div>`;
+    ligarMes(VISTAS.escala);
+    if ($("#gerar")) $("#gerar").onclick = async () => {
+      if (Object.keys(e.escala).length && !confirm("Já existe escala neste mês. Gerar de novo substitui os dias de todos. Continuar?")) return;
+      try { await api("/api/ponto/escala/gerar", "POST", { mes: estado.mes }); toast("Escala gerada"); VISTAS.escala(); } catch (err) { toast(err.message, true); }
+    };
+    if ($("#limpar-escala")) $("#limpar-escala").onclick = async () => {
+      if (!Object.keys(e.escala).length) return toast("Esta escala já está vazia");
+      if (!confirm(`Apagar a escala de ${estado.mes} de todas as pessoas? Os dias marcados somem. Não dá para desfazer.`)) return;
+      const pin = prompt("Código de administrador para limpar a escala:");
+      if (!pin) return;
+      try { await api("/api/ponto/escala/limpar", "POST", { mes: estado.mes, pin }); toast("Escala apagada"); VISTAS.escala(); } catch (err) { toast(err.message, true); }
+    };
+    if (pode("ponto.gerenciar")) document.querySelectorAll("td.c").forEach((td) => (td.onclick = async () => {
+      const atual = (e.escala[td.dataset.f] || {})[td.dataset.d] || "";
+      try { await api("/api/ponto/escala/dia", "PUT", { mes: estado.mes, funcId: td.dataset.f, data: td.dataset.d, valor: ciclo[atual] }); VISTAS.escala(); } catch (err) { toast(err.message, true); }
+    }));
+  };
+
+  /* ------------------------------ MARCAÇÕES ------------------------------ */
+  VISTAS.marcacoes = async () => {
+    if (!estado.pessoas.length) await carregarPessoas();
+    const fid = estado.filtro;
+    const regs = await api(`/api/ponto/registros?mes=${estado.mes}${fid ? "&funcId=" + fid : ""}`);
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Marcações</h1>${seletorMes()}
+        <select id="fp" style="width:auto"><option value="">Todos</option>${estado.pessoas.map((p) => `<option value="${p.id}" ${p.id === fid ? "selected" : ""}>${esc(p.nome)}</option>`).join("")}</select>
+        <div class="dir"><button class="btn" id="csv">Exportar CSV</button>${pode("ponto.gerenciar") ? '<button class="btn primario" id="ajuste">+ Incluir marcação esquecida</button>' : ""}</div></div>
+      <div class="nota">Marcação do posto nunca é apagada nem editada. Para corrigir, inclua uma marcação (com motivo) ou desconsidere a errada (com motivo). Tudo fica na auditoria.</div>
+      <table><tr><th>NSR</th><th>Foto</th><th>Pessoa</th><th>Data</th><th>Hora</th><th>Tipo</th><th>Origem</th><th></th></tr>
+      ${regs.map((r) => `<tr style="${r.anulado ? "opacity:.45" : ""}">
+        <td>${r.nsr}</td><td>${fotoTag(r, "mini", `${r.nome} · ${r.tipoNome} · ${dBR(r.data)} ${r.hora.slice(0, 5)}`)}</td><td>${esc(r.nome)}</td>
+        <td>${dBR(r.data)}${r.dataRef !== r.data ? `<div class="suave">ref. ${dBR(r.dataRef)}</div>` : ""}</td><td>${r.hora.slice(0, 5)}</td><td>${esc(r.tipoNome)}</td>
+        <td>${r.origem === "ajuste" ? `<span class="pilula alerta">ajuste · ${esc(r.ajuste?.por)}</span><div class="suave">${esc(r.ajuste?.motivo)}</div>` : r.origem === "celular" ? '<span class="pilula dest">celular</span>' : '<span class="pilula ok">posto</span>'}
+          ${r.anulado ? `<div class="suave">desconsiderada: ${esc(r.anulado.motivo)}</div>` : ""}</td>
+        <td>${r.anulado || !pode("ponto.gerenciar") ? "" : `<button class="btn peq perigo" data-anular="${r.nsr}">Desconsiderar</button>`}</td></tr>`).join("") || '<tr><td colspan="8" class="suave">Sem marcações neste mês.</td></tr>'}
+      </table>`;
+    ligarMes(VISTAS.marcacoes);
+    $("#fp").onchange = (e) => { estado.filtro = e.target.value; VISTAS.marcacoes().then(() => carregarFotos()); };
+    $("#csv").onclick = () => baixar(`/api/ponto/exportar/marcacoes.csv?mes=${estado.mes}`, `marcacoes_${estado.mes}.csv`);
+    if ($("#ajuste")) $("#ajuste").onclick = () => formAjuste(fid);
+    document.querySelectorAll("[data-anular]").forEach((b) => (b.onclick = async () => {
+      const motivo = prompt("Motivo para desconsiderar a marcação NSR " + b.dataset.anular + " (obrigatório):");
+      if (!motivo) return;
+      try { await api("/api/ponto/registros/desconsiderar", "POST", { nsr: Number(b.dataset.anular), motivo }); toast("Marcação desconsiderada"); VISTAS.marcacoes().then(() => carregarFotos()); } catch (e) { toast(e.message, true); }
+    }));
+  };
+  function formAjuste(fid, data, depois) {
+    modal(`<h1>Incluir marcação</h1>
+      <form id="fa"><div class="grade">
+        <label style="grid-column:span 2">Pessoa<select name="funcId">${estado.pessoas.filter((p) => p.ativo).map((p) => `<option value="${p.id}" ${p.id === fid ? "selected" : ""}>${esc(p.nome)}</option>`).join("")}</select></label>
+        <label>Data<input type="date" name="data" value="${data || hoje()}" required></label>
+        <label>Hora<input type="time" name="hora" required></label>
+        <label>Tipo<select name="tipo">${Object.entries(TIPOS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
+        <label>Dia do turno (se passou da meia-noite)<input type="date" name="dataRef"></label>
+        <label style="grid-column:1/-1">Motivo (obrigatório, aparece no espelho)<input name="motivo" required minlength="5" placeholder="ex.: esqueceu de bater a saída; confirmado pelo gerente"></label>
+      </div><div class="erro" id="faErro"></div>
+      <div class="acoes-modal"><button type="button" class="btn" data-fechar>Cancelar</button><button class="btn primario">Incluir</button></div></form>`);
+    $("#fa").onsubmit = async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target)); if (!d.dataRef) delete d.dataRef;
+      try { await api("/api/ponto/registros/ajuste", "POST", d); fecharModal(); toast("Ajuste enviado. Fica pendente até o funcionário aceitar no posto, com foto."); (depois || (() => ir(location.hash.slice(1))))(); } catch (err) { $("#faErro").textContent = err.message; }
+    };
+  }
+
+  /* ------------------------------ OCORRÊNCIAS ------------------------------ */
+  VISTAS.ocorrencias = async () => {
+    if (!estado.pessoas.length) await carregarPessoas();
+    const { lista, tipos, manuais } = await api("/api/ponto/ocorrencias?mes=" + estado.mes);
+    const nome = (id) => (estado.pessoas.find((p) => p.id === id) || {}).nome || "?";
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Atestados e ocorrências</h1>${seletorMes()}<div class="dir">${pode("ponto.gerenciar") ? '<button class="btn primario" id="nova">+ Lançar</button>' : ""}</div></div>
+      <div class="nota"><b>Atestado</b> e <b>falta justificada (art. 473)</b>: não contam como falta e não tiram DSR. <b>Abono</b>: a empresa perdoa o dia (conta como trabalhado). <b>Férias</b>: fora da apuração. <b>Folga compensada</b>: o dia sai do banco de horas.</div>
+      <table><tr><th>Pessoa</th><th>Tipo</th><th>De</th><th>Até</th><th>Observação</th><th>Lançado por</th><th></th></tr>
+      ${lista.map((o) => `<tr><td>${esc(nome(o.funcId))}</td><td>${esc(tipos[o.tipo])}</td><td>${dBR(o.dataIni)}</td><td>${dBR(o.dataFim)}</td><td>${esc(o.obs)}</td><td class="suave">${esc(o.por)}</td>
+        <td>${o.tipo === "suspensao" ? '<a data-acao="ir" data-v="advertencias">ver advertência</a>' : pode("ponto.gerenciar") ? `<button class="btn peq perigo" data-rm="${o.id}">Remover</button>` : ""}</td></tr>`).join("") || '<tr><td colspan="7" class="suave">Nada lançado neste mês.</td></tr>'}</table>`;
+    ligarMes(VISTAS.ocorrencias);
+    document.querySelectorAll("[data-rm]").forEach((b) => (b.onclick = async () => { if (confirm("Remover esta ocorrência?")) { await api("/api/ponto/ocorrencias/" + b.dataset.rm, "DELETE"); VISTAS.ocorrencias(); } }));
+    if ($("#nova")) $("#nova").onclick = () => {
+      modal(`<h1>Lançar ocorrência</h1><form id="fo"><div class="grade">
+        <label style="grid-column:span 2">Pessoa<select name="funcId">${estado.pessoas.filter((p) => p.ativo).map((p) => `<option value="${p.id}">${esc(p.nome)}</option>`).join("")}</select></label>
+        <label>Tipo<select name="tipo">${(manuais || Object.keys(tipos)).map((k) => `<option value="${k}">${esc(tipos[k])}</option>`).join("")}</select></label>
+        <label>De<input type="date" name="dataIni" required value="${hoje()}"></label><label>Até<input type="date" name="dataFim"></label>
+        <label style="grid-column:1/-1">Observação (CID não é obrigatório)<input name="obs"></label></div>
+        <div class="erro" id="foErro"></div><div class="acoes-modal"><button type="button" class="btn" data-fechar>Cancelar</button><button class="btn primario">Lançar</button></div></form>`);
+      $("#fo").onsubmit = async (e) => { e.preventDefault(); try { await api("/api/ponto/ocorrencias", "POST", Object.fromEntries(new FormData(e.target))); fecharModal(); toast("Lançado"); VISTAS.ocorrencias(); } catch (err) { $("#foErro").textContent = err.message; } };
+    };
+  };
+
+  /* ------------------------------ FECHAMENTO ------------------------------ */
+  VISTAS.fechamento = async () => {
+    const a = await api("/api/ponto/apuracao?mes=" + estado.mes);
+    const nomesBen = [...new Set(a.lista.flatMap((l) => l.beneficios.filter((b) => b.regra !== "assiduidade").map((b) => b.nome)))];
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Fechamento do mês</h1>${seletorMes()}<div class="dir"><button class="btn" id="csv">Exportar p/ contabilidade (CSV)</button></div></div>
+      <div class="nota">Prévia para a folha: faltas, DSR, atrasos, banco de horas e benefícios pelas regras. INSS, IRRF e FGTS ficam com a contabilidade. Clique numa pessoa para ver e imprimir o <b>espelho de ponto</b> para assinatura.</div>
+      <table><tr><th>Pessoa</th><th class="num">Dias</th><th class="num">Faltas</th><th class="num">DSR perd.</th><th class="num">Atrasos</th><th>Assiduidade</th>
+        ${nomesBen.map((n) => `<th class="num">${esc(n)}</th>`).join("")}<th class="num">Descontos</th><th class="num">Banco (mês)</th><th class="num">Banco (saldo)</th><th class="num">⚠</th></tr>
+      ${a.lista.map((l) => {
+        const desc = l.valores.descontoFaltas + (l.valores.descontoSuspensao || 0) + l.valores.descontoDSR + l.valores.descontoAtrasos;
+        const assid = l.beneficios.find((b) => b.regra === "assiduidade");
+        return `<tr class="clicavel" data-id="${l.funcId}"><td>${esc(l.nome)}<div class="suave">${esc(l.setor || "")}</div></td>
+        <td class="num">${l.diasTrabalhados}/${l.diasPrevistos}</td><td class="num">${l.faltas || ""}${l.suspensoes ? `<div class="suave">+${l.suspensoes} susp.</div>` : ""}</td><td class="num">${l.dsrPerdidos || ""}</td><td class="num">${l.ocorrenciasAtraso || ""}</td>
+        <td>${assid ? (assid.pago > 0 || assid.valorCheio === 0 ? `<span class="pilula ok">${brl(assid.pago)}</span>` : '<span class="pilula erro">perdeu</span>') : '<span class="suave">—</span>'}</td>
+        ${nomesBen.map((n) => { const b = l.beneficios.find((x) => x.nome === n); return `<td class="num">${b ? brl(b.pago) : ""}</td>`; }).join("")}
+        <td class="num">${desc ? brl(desc) : ""}</td><td class="num">${hm(l.banco.saldoMes)}</td><td class="num"><b>${hm(l.banco.final)}</b></td><td class="num">${l.alertas || ""}</td></tr>`;
+      }).join("") || '<tr><td colspan="12" class="suave">Ninguém com ficha de ponto ainda.</td></tr>'}</table>`;
+    ligarMes(VISTAS.fechamento);
+    $("#csv").onclick = () => baixar(`/api/ponto/exportar/fechamento.csv?mes=${estado.mes}`, `fechamento_${estado.mes}.csv`);
+    document.querySelectorAll("tr[data-id]").forEach((tr) => (tr.onclick = () => espelho(tr.dataset.id).then(() => carregarFotos()).catch((e) => toast(e.message, true))));
+  };
+
+  async function espelho(fid) {
+    if (!estado.pessoas.length) await carregarPessoas();
+    const r = await api(`/api/ponto/apuracao?mes=${estado.mes}&funcId=${fid}`);
+    const pendentes = (await api(`/api/ponto/ajustes?funcId=${fid}`)).filter((a) => a.status === "pendente");
+    const v = r.valores, p = r.pessoa;
+    const [ano, mes] = r.mes.split("-");
+    $("#conteudo").innerHTML = `
+      <div class="cab nao-imprime"><a data-acao="ir" data-v="fechamento">← Fechamento</a><div class="dir">${pode("ponto.gerenciar") ? '<button class="btn" id="incluir">+ Incluir marcação</button>' : ""}<button class="btn primario" data-acao="imprimir">Imprimir espelho</button></div></div>
+      ${pendentes.length ? `<div class="cartao nao-imprime"><b>Ajustes aguardando o aceite de ${esc(p.nome)}</b><div class="suave">Não entram no espelho até a pessoa aceitar no posto, com a foto dela.</div>
+        ${pendentes.map((a) => `<div style="display:flex;justify-content:space-between;gap:12px;margin-top:8px;align-items:center"><span>${esc(a.data.split("-").reverse().join("/"))} ${esc(a.hora.slice(0, 5))} · ${esc(TIPOS[a.tipo] || a.tipo)} — <span class="suave">${esc(a.motivo)}</span> <span class="suave">(proposto por ${esc(a.propostoPor)})</span></span>${pode("ponto.gerenciar") ? `<button class="btn" data-cancelar-aj="${esc(a.id)}">Cancelar</button>` : ""}</div>`).join("")}
+      </div>` : ""}
+      <div class="cartao espelho">
+        <div style="display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap">
+          <div><h1>Espelho de ponto · ${mes}/${ano}</h1><div class="suave">${esc(r.empresa)} · CNPJ ${esc(r.cnpj)}</div></div>
+          <div style="text-align:right"><b>${esc(p.nome)}</b><div class="suave">Mat. ${esc(p.matricula)} · ${esc(p.cargo)} · ${esc(p.setor)}<br>
+            Turno ${esc(p.turno.entrada)}–${esc(p.turno.saida)} · intervalo ${esc(p.turno.intervaloMin)} min · ${esc(p.modeloEscala)} · ${esc(p.jornadaSemanal)}h/sem</div></div>
+        </div>
+        <div class="resumo">
+          <div class="cartao"><div class="v">${r.diasTrabalhados}/${r.diasPrevistos}</div><div class="r">dias trabalhados / escalados</div></div>
+          <div class="cartao"><div class="v">${r.faltas.length}</div><div class="r">faltas injustificadas</div></div>
+          ${r.suspensoes.length ? `<div class="cartao"><div class="v">${r.suspensoes.length}</div><div class="r">dias de suspensão</div></div>` : ""}
+          <div class="cartao"><div class="v">${r.dsrPerdidos}</div><div class="r">DSR/feriado perdidos</div></div>
+          <div class="cartao"><div class="v">${r.ocorrenciasAtraso}</div><div class="r">atrasos + saídas antecipadas</div></div>
+          <div class="cartao"><div class="v">${hm(r.banco.anterior)}</div><div class="r">banco anterior</div></div>
+          <div class="cartao"><div class="v">+${hm(r.banco.credito)} / -${hm(r.banco.debito)}</div><div class="r">banco no mês</div></div>
+          <div class="cartao"><div class="v"><b>${hm(r.banco.final)}</b></div><div class="r">saldo do banco</div></div>
+          <div class="cartao"><div class="v">${hm(r.noturno)}</div><div class="r">horas noturnas (22h–5h)</div></div>
+        </div>
+        ${r.alertas.length ? `<ul class="alertas nao-imprime">${r.alertas.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : ""}
+        <table><tr><th>Dia</th><th>Escala</th><th>Marcações</th><th class="num">Trab.</th><th class="num">Pausa</th><th class="num">Saldo</th><th>Situação</th></tr>
+        ${r.dias.map((d) => `<tr style="${d.status === "FALTA" || d.status === "Suspensão disciplinar" ? "background:var(--vencido-fundo)" : ""}">
+          <td>${d.data.slice(8)} ${d.semana}</td><td>${d.escala === "T" ? "Trab." : d.escala === "F" ? "Folga" : d.escala === "FE" ? "Férias" : ""}</td>
+          <td>${d.marcacoes.map((m) => `${m.hora}${m.origem === "ajuste" ? "*" : ""}`).join(" · ")}</td>
+          <td class="num">${d.trabalhado ? hm(d.trabalhado) : ""}</td><td class="num">${d.pausa ? hm(d.pausa) : ""}</td><td class="num">${d.saldo ? hm(d.saldo) : ""}</td>
+          <td>${esc(d.status)}${d.feriado ? ` · ${esc(d.feriado)}` : ""}${d.atraso ? ` · atraso ${d.atraso} min` : ""}${d.saidaAntecipada ? ` · saiu ${d.saidaAntecipada} min antes` : ""}${d.alertas.length ? ` <span class="pilula alerta nao-imprime" title="${esc(d.alertas.join("\n"))}">⚠</span>` : ""}</td></tr>`).join("")}
+        </table>
+        <div class="suave" style="font-size:11px;margin-top:4px">* marcação incluída por ajuste administrativo, com motivo registrado.</div>
+        <h2>Valores do mês</h2>
+        <table><tr><th>Item</th><th class="num">Valor</th><th>Observação</th></tr>
+          <tr><td>Salário base</td><td class="num">${brl(v.salario)}</td><td class="suave">dia ${brl(v.valorDia)} · hora ${brl(v.valorHora)} (${v.jornadaMensal}h/mês)</td></tr>
+          ${v.descontoFaltas ? `<tr><td>Desconto de faltas</td><td class="num">-${brl(v.descontoFaltas)}</td><td class="suave">${r.faltas.map(dBR).join(", ")}</td></tr>` : ""}
+          ${v.descontoSuspensao ? `<tr><td>Desconto de suspensão</td><td class="num">-${brl(v.descontoSuspensao)}</td><td class="suave">${r.suspensoes.map(dBR).join(", ")} (art. 474)</td></tr>` : ""}
+          ${v.descontoDSR ? `<tr><td>Desconto de DSR</td><td class="num">-${brl(v.descontoDSR)}</td><td class="suave">${r.semanasComFalta.length} semana(s) com falta ou suspensão${r.feriadosPerdidos ? ` + ${r.feriadosPerdidos} feriado(s)` : ""} (Lei 605/49)</td></tr>` : ""}
+          ${v.descontoAtrasos ? `<tr><td>Desconto de atrasos</td><td class="num">-${brl(v.descontoAtrasos)}</td><td></td></tr>` : ""}
+          ${v.adicionalNoturno ? `<tr><td>Adicional noturno</td><td class="num">${brl(v.adicionalNoturno)}</td><td class="suave">${hm(r.noturno)} com hora reduzida</td></tr>` : ""}
+          ${v.indenizacaoIntervalo ? `<tr><td>Intervalo suprimido (art. 71 §4º)</td><td class="num">${brl(v.indenizacaoIntervalo)}</td><td class="suave">${r.intervaloSuprimido} min + 50%</td></tr>` : ""}
+          ${v.pagarFeriado100 ? `<tr><td>Feriado trabalhado (100%)</td><td class="num">${brl(v.pagarFeriado100)}</td><td></td></tr>` : ""}
+          ${v.pagarFolga100 ? `<tr><td>Folga trabalhada (100%)</td><td class="num">${brl(v.pagarFolga100)}</td><td></td></tr>` : ""}
+          ${r.beneficios.map((b) => `<tr><td>${esc(b.nome)}</td><td class="num">${brl(b.pago)}</td><td class="suave">${b.pago < b.valorCheio ? `de ${brl(b.valorCheio)} · ` : ""}${esc(b.obs)}${b.descontoVT ? ` · desconto 6%: -${brl(b.descontoVT)}` : ""}</td></tr>`).join("")}
+        </table>
+        <div class="assin"><div>${esc(p.nome)}<br>Funcionário — declaro que as marcações conferem</div><div>${esc(r.empresa)}<br>Empregador</div></div>
+      </div>`;
+    if ($("#incluir")) $("#incluir").onclick = () => formAjuste(fid, r.mes + "-01", () => espelho(fid));
+    document.querySelectorAll("[data-cancelar-aj]").forEach((b) => b.onclick = async () => {
+      try { await api(`/api/ponto/ajustes/${b.dataset.cancelarAj}`, "DELETE"); toast("Ajuste pendente cancelado"); espelho(fid); } catch (err) { toast(err.message); }
+    });
+  }
+
+
+  /* ------------------------------ ADVERTÊNCIAS ------------------------------ */
+  const TIPO_COR = { verbal: "", escrita: "alerta", suspensao: "erro" };
+  const MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
+  const porExtenso = (d) => { const [y, m, dd] = d.split("-"); return `${Number(dd)} de ${MESES[Number(m) - 1]} de ${y}`; };
+  let advCache = null;
+  let ENQ = {};
+  const EXTENSO = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze", "doze", "treze", "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove", "vinte", "vinte e um", "vinte e dois", "vinte e três", "vinte e quatro", "vinte e cinco", "vinte e seis", "vinte e sete", "vinte e oito", "vinte e nove", "trinta"];
+
+  VISTAS.advertencias = async () => {
+    if (!estado.pessoas.length) await carregarPessoas();
+    const fid = estado.filtroAdv || "";
+    const [a, sug] = await Promise.all([
+      api("/api/ponto/advertencias" + (fid ? "?funcId=" + fid : "")),
+      pode("ponto.gerenciar") ? api("/api/ponto/advertencias/sugestoes?mes=" + estado.mes) : Promise.resolve([]),
+    ]);
+    advCache = a; ENQ = a.enquadramentos;
+    const nomeDe = (id) => (estado.pessoas.find((p) => p.id === id) || {}).nome || "?";
+    const comHist = Object.entries(a.historico).filter(([, h]) => h.total > 0);
+    const ST = { aguardando: ['<span class="pilula alerta">aguardando assinatura</span>'], assinada: ['<span class="pilula ok">assinada</span>'], recusou: ['<span class="pilula">recusou — 2 testemunhas</span>'] };
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Advertências</h1>
+        <select id="fa2" style="width:auto"><option value="">Todas as pessoas</option>${estado.pessoas.map((p) => `<option value="${p.id}" ${p.id === fid ? "selected" : ""}>${esc(p.nome)}</option>`).join("")}</select>
+        <div class="dir">${pode("ponto.gerenciar") ? '<button class="btn primario" id="novaAdv">+ Nova advertência</button>' : ""}</div></div>
+      <div class="nota">Gradação: <b>verbal (registrada) → escrita → suspensão → justa causa</b>. Aplique logo depois do fato (punir semanas depois pode ser anulado), uma punição por fato, e sempre com o termo assinado — se a pessoa recusar, duas testemunhas assinam. Suspensão: no máximo 30 dias (art. 474); os dias saem do salário e tiram o DSR da semana e a assiduidade no fechamento.</div>
+      ${sug.length ? `<h2>Sugestões do ponto · <input type="month" id="mes" value="${estado.mes}" style="width:auto;font-size:13px"></h2>
+        <div class="suave" style="margin:-4px 0 8px">Faltas, atrasos e saídas antecipadas do mês que ainda não têm advertência. É sugestão: você decide se aplica.</div>
+        <table><tr><th>Dia</th><th>Pessoa</th><th>Ocorrência</th><th>Histórico (12 meses)</th><th></th></tr>
+        ${sug.slice(0, 40).map((x, i) => { const h = a.historico[x.funcId] || {}; return `<tr><td>${dBR(x.data)}</td><td>${esc(x.nome)}</td><td>${esc(x.motivo)}<div class="suave">${esc(x.detalhe)}</div></td>
+          <td class="suave">${h.total ? `${h.verbal} verbal · ${h.escrita} escrita · ${h.suspensao} susp.` : "nenhuma"}</td><td><button class="btn peq" data-sug="${i}">Advertir</button></td></tr>`; }).join("")}</table>` : (pode("ponto.gerenciar") ? `<div class="suave" style="margin:6px 0">Sem faltas ou atrasos pendentes em ${esc(estado.mes)}. <input type="month" id="mes" value="${estado.mes}" style="width:auto;font-size:13px"></div>` : "")}
+      ${comHist.length ? `<h2>Histórico por pessoa (últimos 12 meses)</h2><div class="cartoes">${comHist.map(([id, h]) => `<div class="cartao"><b>${esc(nomeDe(id))}</b>
+        <div class="suave">${h.verbal} verbal · ${h.escrita} escrita · ${h.suspensao} suspensão${h.diasSuspensao ? ` (${h.diasSuspensao} dia(s))` : ""}</div><div style="margin-top:6px;font-size:13px">${esc(h.sugestao)}</div></div>`).join("")}</div>` : ""}
+      <h2>Registro</h2>
+      <table><tr><th>Nº</th><th>Fato</th><th>Pessoa</th><th>Tipo</th><th>Motivo</th><th>Ciência</th><th></th></tr>
+      ${a.lista.map((x) => `<tr style="${x.anulada ? "opacity:.45" : ""}">
+        <td>${x.numero}</td><td>${dBR(x.dataFato)}</td><td>${esc(x.nome)}</td>
+        <td><span class="pilula ${TIPO_COR[x.tipo]}">${esc(a.tipos[x.tipo])}</span>${x.dias ? `<div class="suave">${x.dias} dia(s): ${dBR(x.inicio)} a ${dBR(x.fim)}</div>` : ""}</td>
+        <td>${esc(x.motivo)}${(x.avisos || []).length ? ` <span class="pilula alerta" title="${esc(x.avisos.join("\n"))}">⚠</span>` : ""}</td>
+        <td>${x.anulada ? `<span class="pilula">anulada</span><div class="suave">${esc(x.anulada.motivo)}</div>` : ST[x.status][0]}</td>
+        <td style="white-space:nowrap"><button class="btn peq" data-termo="${x.id}">Termo</button>
+          ${!x.anulada && pode("ponto.gerenciar") ? `<button class="btn peq" data-ciencia="${x.id}">Ciência</button> <button class="btn peq perigo" data-anularadv="${x.id}">Anular</button>` : ""}</td></tr>`).join("") || '<tr><td colspan="7" class="suave">Nenhuma advertência registrada.</td></tr>'}
+      </table>`;
+    if ($("#mes")) ligarMes(VISTAS.advertencias);
+    $("#fa2").onchange = (e) => { estado.filtroAdv = e.target.value; VISTAS.advertencias(); };
+    if ($("#novaAdv")) $("#novaAdv").onclick = () => formAdvertencia({ funcId: fid });
+    document.querySelectorAll("[data-sug]").forEach((b) => (b.onclick = () => {
+      const x = sug[Number(b.dataset.sug)];
+      formAdvertencia({ funcId: x.funcId, motivo: x.motivo, dataFato: x.data, referencias: [x.data], descricao: `Em ${dBR(x.data)}, ${x.detalhe}.` });
+    }));
+    document.querySelectorAll("[data-termo]").forEach((b) => (b.onclick = () => termo(a.lista.find((x) => x.id === b.dataset.termo))));
+    document.querySelectorAll("[data-ciencia]").forEach((b) => (b.onclick = () => formCiencia(a.lista.find((x) => x.id === b.dataset.ciencia))));
+    document.querySelectorAll("[data-anularadv]").forEach((b) => (b.onclick = async () => {
+      const motivo = prompt("Motivo para anular a advertência (obrigatório — fica na auditoria):");
+      if (!motivo) return;
+      try { await api(`/api/ponto/advertencias/${b.dataset.anularadv}/anular`, "POST", { motivo }); toast("Advertência anulada"); VISTAS.advertencias(); } catch (e) { toast(e.message, true); }
+    }));
+  };
+
+  async function formAdvertencia(pre = {}) {
+    if (!advCache) advCache = await api("/api/ponto/advertencias");
+    const a = advCache; ENQ = a.enquadramentos;
+    const ativos = estado.pessoas.filter((p) => p.ativo);
+    modal(`<h1>Nova advertência</h1>
+      <form id="fadv"><div class="grade">
+        <label style="grid-column:span 2">Pessoa<select name="funcId">${ativos.map((p) => `<option value="${p.id}" ${p.id === pre.funcId ? "selected" : ""}>${esc(p.nome)}</option>`).join("")}</select></label>
+        <label>Tipo<select name="tipo">${Object.entries(a.tipos).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select></label>
+        <label>Data do fato<input type="date" name="dataFato" required value="${esc(pre.dataFato || hoje())}" max="${hoje()}"></label>
+        <label style="grid-column:span 2">Motivo<select name="motivo">${a.motivos.map((m) => `<option ${m === pre.motivo ? "selected" : ""}>${esc(m)}</option>`).join("")}</select></label>
+        <label style="grid-column:span 2">Enquadramento (opcional)<select name="enquadramento">${Object.entries(a.enquadramentos).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select></label>
+        <label style="grid-column:1/-1">O que aconteceu (vai no termo: o quê, quando, onde, quem presenciou)<textarea name="descricao" rows="4" required minlength="10">${esc(pre.descricao || "")}</textarea></label>
+      </div>
+      <div class="grade" id="camposSusp" style="margin-top:10px">
+        <label>Dias de suspensão (1 a 30)<input type="number" name="dias" min="1" max="30" value="1"></label>
+        <label>Primeiro dia da suspensão<input type="date" name="inicio" value="${esc(U_amanha())}"></label>
+      </div>
+      <div class="nota" id="histAdv"></div>
+      <div class="erro" id="fadvErro"></div>
+      <div class="acoes-modal"><button type="button" class="btn" data-fechar>Cancelar</button><button class="btn primario">Aplicar e abrir o termo</button></div></form>`);
+    const f = $("#fadv");
+    const atualizar = () => {
+      $("#camposSusp").style.display = f.tipo.value === "suspensao" ? "" : "none";
+      const h = a.historico[f.funcId.value] || { total: 0, sugestao: "Sem histórico: comece pela advertência verbal (registrada), salvo falta grave." };
+      const dias = Math.round((new Date(hoje()) - new Date(f.dataFato.value)) / 86400000);
+      $("#histAdv").innerHTML = `<b>Histórico em 12 meses:</b> ${h.total ? `${h.verbal} verbal · ${h.escrita} escrita · ${h.suspensao} suspensão` : "nenhuma advertência"}. ${esc(h.sugestao)}${dias > 30 ? `<br><span class="pilula alerta">o fato foi há ${dias} dias — punição tardia pode ser anulada (falta de imediatidade)</span>` : ""}`;
+    };
+    f.addEventListener("input", atualizar); f.addEventListener("change", atualizar); atualizar();
+    const enviar = async (confirmar) => {
+      const d = Object.fromEntries(new FormData(f));
+      const corpo = { ...d, dias: Number(d.dias), referencias: pre.referencias || [], confirmarMesmoFato: !!confirmar };
+      try {
+        const r = await api("/api/ponto/advertencias", "POST", corpo);
+        fecharModal(); toast("Advertência aplicada"); advCache = null;
+        termo(r.advertencia);
+      } catch (err) {
+        if (/mesmo fato/.test(err.message) && confirm(err.message + "\n\nSó continue se for OUTRO fato no mesmo dia. Continuar?")) return enviar(true);
+        $("#fadvErro").textContent = err.message;
+      }
+    };
+    f.onsubmit = (e) => { e.preventDefault(); enviar(false); };
+  }
+  function U_amanha() { const d = new Date(); d.setDate(d.getDate() + 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
+
+  function formCiencia(x) {
+    modal(`<h1>Ciência da advertência nº ${x.numero}</h1>
+      <form id="fci">
+        <label class="inline"><input type="radio" name="status" value="assinada" ${x.status !== "recusou" ? "checked" : ""}> ${esc(x.nome)} assinou o termo</label>
+        <label class="inline" style="margin-top:6px"><input type="radio" name="status" value="recusou" ${x.status === "recusou" ? "checked" : ""}> Recusou-se a assinar (duas testemunhas assinam no lugar)</label>
+        <label class="inline" style="margin-top:6px"><input type="radio" name="status" value="aguardando" ${x.status === "aguardando" ? "checked" : ""}> Ainda não foi entregue</label>
+        <div class="grade" style="margin-top:12px">
+          <label>Data da ciência<input type="date" name="data" value="${esc(x.cienciaEm || hoje())}"></label>
+          <label>Testemunha 1 (nome completo)<input name="t1" value="${esc((x.testemunhas || [])[0] || "")}"></label>
+          <label>Testemunha 2 (nome completo)<input name="t2" value="${esc((x.testemunhas || [])[1] || "")}"></label>
+        </div>
+        <div class="nota">Guarde o termo assinado em papel (ou digitalizado) junto da ficha do funcionário. A testemunha não pode ser quem aplicou a advertência.</div>
+        <div class="erro" id="fciErro"></div>
+        <div class="acoes-modal"><button type="button" class="btn" data-fechar>Cancelar</button><button class="btn primario">Salvar</button></div></form>`);
+    $("#fci").onsubmit = async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target));
+      try { await api(`/api/ponto/advertencias/${x.id}/ciencia`, "PUT", { status: d.status, data: d.data, testemunhas: [d.t1, d.t2] }); fecharModal(); toast("Ciência registrada"); VISTAS.advertencias(); }
+      catch (err) { $("#fciErro").textContent = err.message; }
+    };
+  }
+
+  function termo(x) {
+    if (!x) return;
+    const c = estado.config;
+    const p = estado.pessoas.find((q) => q.id === x.funcId) || {};
+    const titulo = x.tipo === "suspensao" ? "TERMO DE SUSPENSÃO DISCIPLINAR" : x.tipo === "escrita" ? "TERMO DE ADVERTÊNCIA" : "REGISTRO DE ADVERTÊNCIA VERBAL";
+    const enq = x.enquadramento ? ENQ[x.enquadramento] || "" : "";
+    const linha = (rot) => `<div><div class="linha-assin"></div>${rot}</div>`;
+    const corpo = x.tipo === "suspensao"
+      ? `fica o(a) colaborador(a) <b>SUSPENSO(A)</b> de suas atividades por <b>${x.dias} (${EXTENSO[x.dias] || x.dias}) ${x.dias === 1 ? "dia" : "dias"}</b>, de <b>${dBR(x.inicio)}</b> a <b>${dBR(x.fim)}</b>, devendo retornar ao trabalho em <b>${dBR(addDia(x.fim))}</b>, em razão do fato abaixo. Os dias de suspensão não serão remunerados, com reflexo no descanso semanal remunerado (CLT art. 474; Lei 605/49).`
+      : x.tipo === "escrita"
+        ? `fica o(a) colaborador(a) <b>ADVERTIDO(A) POR ESCRITO</b> em razão do fato abaixo.`
+        : `registra-se que o(a) colaborador(a) foi <b>ADVERTIDO(A) VERBALMENTE</b> em razão do fato abaixo.`;
+    $("#conteudo").innerHTML = `
+      <div class="cab nao-imprime"><a data-acao="ir" data-v="advertencias">← Advertências</a><div class="dir"><button class="btn primario" data-acao="imprimir">Imprimir termo</button></div></div>
+      <div class="cartao termo">
+        <div style="display:flex;justify-content:space-between;gap:20px"><div><b>${esc(c.empresa)}</b><div class="suave">CNPJ ${esc(c.cnpj)}</div></div><div class="suave" style="text-align:right">Nº ${x.numero}</div></div>
+        <h1 style="text-align:center;margin:26px 0 20px">${titulo}</h1>
+        <p><b>Colaborador(a):</b> ${esc(x.nome)} &nbsp;·&nbsp; <b>Matrícula:</b> ${esc(x.matricula || p.matricula || "")} ${x.cargo || p.cargo ? ` &nbsp;·&nbsp; <b>Cargo:</b> ${esc(x.cargo || p.cargo)}` : ""}${p.cpf ? ` &nbsp;·&nbsp; <b>CPF:</b> ${esc(p.cpf)}` : ""}</p>
+        <p>Pelo presente, ${corpo}</p>
+        <p><b>Data do fato:</b> ${dBR(x.dataFato)} &nbsp;·&nbsp; <b>Motivo:</b> ${esc(x.motivo)}</p>
+        <p style="white-space:pre-wrap;border:1px solid var(--linha);border-radius:8px;padding:12px">${esc(x.descricao)}</p>
+        ${enq ? `<p>A conduta, se repetida, pode caracterizar a hipótese do <b>${esc(enq)}</b> da CLT.</p>` : ""}
+        <p>Esclarecemos que a repetição de faltas desta ou de outra natureza poderá acarretar penalidades mais severas, inclusive a dispensa por justa causa, nos termos do art. 482 da CLT. A assinatura deste termo indica <b>apenas ciência</b>, e não concordância com o seu conteúdo.</p>
+        <p style="margin-top:22px">${esc(c.cidade || "")}${c.cidade ? ", " : ""}${porExtenso(x.aplicadaEm)}.</p>
+        <div class="assin">${linha(esc(c.empresa) + "<br>Empregador")}${linha(esc(x.nome) + "<br>Colaborador(a) — ciente em ____/____/______")}</div>
+        <p style="margin-top:26px;font-size:12px">${x.status === "recusou" ? `<b>O(a) colaborador(a) recusou-se a assinar este termo, do qual tomou ciência na presença das testemunhas abaixo.</b>` : "Testemunhas (somente se o colaborador se recusar a assinar):"}</p>
+        <div class="assin" style="margin-top:30px">${linha((x.testemunhas[0] ? esc(x.testemunhas[0]) : "Testemunha 1") + "<br>CPF:")}${linha((x.testemunhas[1] ? esc(x.testemunhas[1]) : "Testemunha 2") + "<br>CPF:")}</div>
+        ${x.anulada ? `<p class="nao-imprime" style="margin-top:20px"><span class="pilula">ANULADA</span> ${esc(x.anulada.motivo)}</p>` : ""}
+      </div>`;
+  }
+  function addDia(d) { const [y, m, dd] = d.split("-").map(Number); const t = new Date(y, m - 1, dd + 1); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`; }
+
+
+
+  /* ---------- crachá como imagem, para mandar pelo celular ----------
+   * Tudo no navegador: o QR já vem do servidor em SVG; vira imagem num canvas
+   * com o nome, e sai em PNG. Para vários, um .zip "sem compressão" (PNG já é
+   * comprimido) montado aqui mesmo — sem biblioteca, o formato é simples. */
+  const nomeArquivoCracha = (x) => `Cracha ponto - ${String(x.nome).replace(/[\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim()}.png`;
+  function salvarArquivo(blob, nome) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = nome; document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 3000);
+  }
+  function carregarSvg(svg) {
+    return new Promise((ok, falha) => {
+      const img = new Image();
+      img.onload = () => ok(img);
+      img.onerror = () => falha(new Error("QR inválido"));
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    });
+  }
+  function quebrar(g, texto, largura) {
+    const palavras = String(texto).split(/\s+/); const linhas = []; let atual = "";
+    for (const p of palavras) { const t = atual ? atual + " " + p : p; if (g.measureText(t).width > largura && atual) { linhas.push(atual); atual = p; } else atual = t; }
+    if (atual) linhas.push(atual);
+    return linhas;
+  }
+  async function imagemDoCracha(x, empresa) {
+    try { await document.fonts.ready; } catch {}
+    const W = 1080, H = 1440, c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    const g = c.getContext("2d");
+    g.fillStyle = "#ffffff"; g.fillRect(0, 0, W, H);
+    g.fillStyle = "#0d2b2e"; g.fillRect(0, 0, W, 150);
+    g.fillStyle = "#00c896"; g.font = "600 44px Poppins, 'Segoe UI', sans-serif"; g.textAlign = "center";
+    g.fillText("Posto de ponto", W / 2, 95);
+    g.fillStyle = "#555"; g.font = "500 30px Manrope, 'Segoe UI', sans-serif";
+    g.fillText(String(empresa || "").toUpperCase(), W / 2, 215);
+    g.fillStyle = "#111"; g.font = "700 64px Poppins, 'Segoe UI', sans-serif";
+    let y = 305;
+    for (const l of quebrar(g, x.nome, W - 120).slice(0, 2)) { g.fillText(l, W / 2, y); y += 74; }
+    g.fillStyle = "#333"; g.font = "500 36px Manrope, 'Segoe UI', sans-serif";
+    g.fillText([x.cargo, x.setor].filter(Boolean).join(" · ") + (x.matricula ? `  ·  matrícula ${x.matricula}` : ""), W / 2, y + 10);
+    const qr = await carregarSvg(x.svg), lado = 780, qy = y + 50;
+    g.imageSmoothingEnabled = false;
+    g.drawImage(qr, (W - lado) / 2, qy, lado, lado);
+    g.fillStyle = "#0a7d5c"; g.font = "600 34px Manrope, 'Segoe UI', sans-serif";
+    g.fillText("Mostre este QR para a câmera do posto", W / 2, qy + lado + 70);
+    g.fillStyle = "#888"; g.font = "400 26px Manrope, 'Segoe UI', sans-serif";
+    g.fillText("Aumente o brilho da tela · Pessoal e intransferível" + (x.versao > 1 ? ` · via ${x.versao}` : ""), W / 2, qy + lado + 120);
+    return await new Promise((ok, falha) => c.toBlob((b) => (b ? ok(b) : falha(new Error("canvas vazio"))), "image/png"));
+  }
+  const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(d) { let c = 0xffffffff; for (let i = 0; i < d.length; i++) c = CRC[(c ^ d[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+  function zipSemCompressao(arquivos) {
+    const enc = new TextEncoder(), partes = [], central = []; let pos = 0;
+    const agora = new Date();
+    const hora = (agora.getHours() << 11) | (agora.getMinutes() << 5) | (agora.getSeconds() >> 1);
+    const data = ((agora.getFullYear() - 1980) << 9) | ((agora.getMonth() + 1) << 5) | agora.getDate();
+    for (const a of arquivos) {
+      const nome = enc.encode(a.nome), crc = crc32(a.dados), n = a.dados.length;
+      const loc = new DataView(new ArrayBuffer(30));
+      loc.setUint32(0, 0x04034b50, true); loc.setUint16(4, 20, true); loc.setUint16(6, 0x0800, true); loc.setUint16(8, 0, true);
+      loc.setUint16(10, hora, true); loc.setUint16(12, data, true); loc.setUint32(14, crc, true); loc.setUint32(18, n, true); loc.setUint32(22, n, true);
+      loc.setUint16(26, nome.length, true); loc.setUint16(28, 0, true);
+      partes.push(new Uint8Array(loc.buffer), nome, a.dados);
+      const cen = new DataView(new ArrayBuffer(46));
+      cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true); cen.setUint16(6, 20, true); cen.setUint16(8, 0x0800, true); cen.setUint16(10, 0, true);
+      cen.setUint16(12, hora, true); cen.setUint16(14, data, true); cen.setUint32(16, crc, true); cen.setUint32(20, n, true); cen.setUint32(24, n, true);
+      cen.setUint16(28, nome.length, true); cen.setUint32(42, pos, true);
+      central.push(new Uint8Array(cen.buffer), nome);
+      pos += 30 + nome.length + n;
+    }
+    const tamCentral = central.reduce((s, p) => s + p.length, 0);
+    const fim = new DataView(new ArrayBuffer(22));
+    fim.setUint32(0, 0x06054b50, true); fim.setUint16(8, arquivos.length, true); fim.setUint16(10, arquivos.length, true);
+    fim.setUint32(12, tamCentral, true); fim.setUint32(16, pos, true);
+    const todas = [...partes, ...central, new Uint8Array(fim.buffer)];
+    const out = new Uint8Array(todas.reduce((s, p) => s + p.length, 0)); let o = 0;
+    for (const p of todas) { out.set(p, o); o += p.length; }
+    return out;
+  }
+
+  /* ------------------------------ CRACHÁS ------------------------------ */
+  VISTAS.crachas = async () => {
+    const r = await api("/api/ponto/crachas");
+    const setores = [...new Set(r.lista.map((x) => x.setor || "Sem setor"))];
+    const filtro = estado.setorCracha || "";
+    const lista = r.lista.filter((x) => !filtro || (x.setor || "Sem setor") === filtro);
+    $("#conteudo").innerHTML = `
+      <div class="cab nao-imprime"><a data-acao="ir" data-v="funcionarios">← Funcionários</a><h1>Crachás do posto de ponto</h1>
+        <select id="fsetor" style="width:auto"><option value="">Todos os setores</option>${setores.map((x) => `<option ${x === filtro ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>
+        <div class="dir"><button class="btn" id="baixarTodos">Baixar ${lista.length} para o celular (.zip)</button><button class="btn primario" data-acao="imprimir">Imprimir ${lista.length} crachá(s)</button></div></div>
+      <div class="nota nao-imprime">Cada um mostra o QR para a câmera do posto e o ponto é batido com a foto. O QR não é o código de acesso: se alguém perder o crachá, clique em <b>Gerar novo</b> — o antigo para de funcionar na hora. Imprima em papel firme (ou cartão PVC) no tamanho 8,6 × 5,4 cm.<br><b>Pelo celular:</b> "Baixar" gera uma imagem do crachá para mandar à pessoa (WhatsApp, e-mail). Ela abre a imagem e mostra a tela para a câmera do posto. Mande só para a própria pessoa — se a imagem circular, clique em Gerar novo.</div>
+      <div class="crachas">${lista.map((x) => `
+        <div class="cracha">
+          <div class="cracha-txt">
+            <div class="cracha-emp">${esc(r.empresa)}</div>
+            <div class="cracha-nome">${esc(x.nome)}</div>
+            <div class="cracha-cargo">${esc(x.cargo || "")}${x.cargo && x.setor ? " · " : ""}${esc(x.setor || "")}</div>
+            <div class="cracha-mat">Matrícula ${esc(x.matricula || "")}</div>
+            <div class="cracha-pe">Posto de ponto · ConectFOOD${x.versao > 1 ? ` · via ${x.versao}` : ""}</div>
+          </div>
+          <div class="cracha-qr">${x.svg}</div>
+          <div class="nao-imprime cracha-novo"><button class="btn peq" data-baixar="${x.id}">Baixar</button> <button class="btn peq" data-novo="${x.id}" data-nome="${esc(x.nome)}">Gerar novo</button></div>
+        </div>`).join("") || '<div class="suave">Ninguém no controle de ponto ainda.</div>'}</div>`;
+    $("#fsetor").onchange = (e) => { estado.setorCracha = e.target.value; VISTAS.crachas(); };
+    document.querySelectorAll("[data-baixar]").forEach((b) => (b.onclick = async () => {
+      const x = lista.find((y) => y.id === b.dataset.baixar);
+      try { salvarArquivo(await imagemDoCracha(x, r.empresa), nomeArquivoCracha(x)); } catch (e) { toast("Não consegui gerar a imagem: " + e.message, true); }
+    }));
+    $("#baixarTodos").onclick = async () => {
+      if (!lista.length) return;
+      const b = $("#baixarTodos"); const rotulo = b.textContent; b.disabled = true;
+      try {
+        const arquivos = [];
+        for (const [i, x] of lista.entries()) {
+          b.textContent = `Gerando ${i + 1} de ${lista.length}…`;
+          arquivos.push({ nome: nomeArquivoCracha(x), dados: new Uint8Array(await (await imagemDoCracha(x, r.empresa)).arrayBuffer()) });
+        }
+        salvarArquivo(new Blob([zipSemCompressao(arquivos)], { type: "application/zip" }), `crachas-ponto${filtro ? "-" + filtro.toLowerCase().replace(/\s+/g, "-") : ""}.zip`);
+        toast(`${arquivos.length} crachá(s) no arquivo .zip`);
+      } catch (e) { toast("Não consegui gerar: " + e.message, true); }
+      b.disabled = false; b.textContent = rotulo;
+    };
+    document.querySelectorAll("[data-novo]").forEach((b) => (b.onclick = async () => {
+      if (!confirm(`Gerar um crachá novo para ${b.dataset.nome}? O crachá atual deixa de funcionar no posto na hora.`)) return;
+      try { await api(`/api/ponto/crachas/${b.dataset.novo}/novo`, "POST", {}); toast("Crachá novo gerado — imprima e entregue"); VISTAS.crachas(); } catch (e) { toast(e.message, true); }
+    }));
+  };
+
+
+  /* ------------------------------ PONTO PELO CELULAR ------------------------------ */
+  VISTAS.celular = async () => {
+    const r = await api("/api/ponto/celular");
+    const ativo = r.ativo;
+    $("#conteudo").innerHTML = `
+      <div class="cab nao-imprime"><h1>Ponto pelo celular</h1><div class="dir">${r.enderecos.length ? '<button class="btn" data-acao="imprimir">Imprimir cartaz</button>' : ""}</div></div>
+      <div class="cartao nao-imprime">
+        <label class="inline" style="font-size:15px"><input type="checkbox" id="ligaCel" ${ativo ? "checked" : ""}> <b>Permitir bater o ponto pelo celular</b> (só para quem estiver no Wi-Fi da loja)</label>
+        <div class="suave" style="margin-top:8px">Opcional para a equipe: o posto da loja continua funcionando. Quem quiser, aponta a câmera do celular para o QR do cartaz, digita o próprio código e tira uma selfie — a marcação entra igual à do posto, marcada como <span class="pilula dest">celular</span>. O sistema só aceita de quem está na rede da loja; de fora (4G, outra rede) não funciona.</div>
+      </div>
+      ${!r.enderecos.length ? '<div class="nota">Não achei o endereço deste servidor na rede da loja. Confira se o computador está conectado no Wi-Fi/cabo da loja.</div>' : ""}
+      ${r.enderecos.length > 1 ? '<div class="nota nao-imprime">Este computador tem mais de um endereço na rede. Use o cartaz do endereço da rede onde estão os celulares (normalmente o que começa com 192.168).</div>' : ""}
+      <div class="nota nao-imprime">O endereço do cartaz é o IP deste computador. <b>Reserve esse IP no roteador</b> (DHCP fixo): se ele mudar, o QR do cartaz para de abrir.</div>
+      ${r.enderecos.map((e) => `
+        <div class="cartaz">
+          <div class="cartaz-emp">${esc(r.empresa)}</div>
+          <div class="cartaz-tit">Bata o ponto pelo celular</div>
+          <div class="cartaz-qr">${e.svg}</div>
+          <ol class="cartaz-passos">
+            <li>Conecte no <b>Wi-Fi da loja</b></li>
+            <li>Aponte a câmera para o QR</li>
+            <li>Digite o seu código e tire a selfie</li>
+          </ol>
+          <div class="cartaz-url">${esc(e.url)}</div>
+          <div class="cartaz-pe">Opcional · o posto de ponto da loja continua disponível · ConectFOOD</div>
+        </div>`).join("")}`;
+    $("#ligaCel").onchange = async (ev) => {
+      try { estado.config = await api("/api/ponto/config", "PUT", { pontoCelular: ev.target.checked }); toast(ev.target.checked ? "Ponto pelo celular ligado" : "Ponto pelo celular desligado"); }
+      catch (e) { toast(e.message, true); ev.target.checked = !ev.target.checked; }
+    };
+  };
+
+  /* ------------------------------ REGRAS ------------------------------ */
+  VISTAS.config = async () => {
+    const c = await api("/api/ponto/config"); estado.config = c;
+    const [aud, integ] = await Promise.all([api("/api/ponto/auditoria?mes=" + estado.mes), api("/api/ponto/integridade")]);
+    const sim = (k, t) => `<label class="inline"><input type="checkbox" name="${k}" ${c[k] ? "checked" : ""}> ${t}</label>`;
+    const so = !pode("ponto.gerenciar");
+    $("#conteudo").innerHTML = `
+      <div class="cab"><h1>Regras e auditoria</h1>${seletorMes()}</div>
+      <form id="fc" class="cartao"><fieldset ${so ? "disabled" : ""} style="border:0;padding:0;margin:0">
+        <h2 style="margin-top:0">Empresa (sai no espelho e no comprovante)</h2>
+        <div class="grade"><label style="grid-column:span 2">Razão social<input name="empresa" value="${esc(c.empresa)}"></label><label>CNPJ<input name="cnpj" value="${esc(c.cnpj)}"></label><label>Cidade (sai no termo)<input name="cidade" value="${esc(c.cidade || "")}"></label>
+          <label style="grid-column:span 2">Setores (separe por vírgula)<input name="setores" value="${esc((c.setores || []).join(", "))}"></label></div>
+        <h2>Regras de ponto (CLT)</h2>
+        <div class="grade">
+          <label>Tolerância por marcação (min)<input type="number" name="toleranciaMarcacao" value="${c.toleranciaMarcacao}"></label>
+          <label>Tolerância diária (min)<input type="number" name="toleranciaDia" value="${c.toleranciaDia}"></label>
+          <label>Atrasos/saídas que tiram a assiduidade<input type="number" name="limiteAtrasosAssiduidade" value="${c.limiteAtrasosAssiduidade}"></label>
+          <label>DSR perdidos por semana com falta<input type="number" name="dsrDiasPorSemanaComFalta" value="${c.dsrDiasPorSemanaComFalta}" min="0" max="2"></label>
+          <label>Adicional noturno (%)<input type="number" name="adicionalNoturnoPct" value="${c.adicionalNoturnoPct}"></label>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
+          ${sim("perdeFeriadoDaSemana", "Falta injustificada também tira o feriado da semana (Lei 605/49)")}
+          ${sim("atrasoDebitaBanco", "Atraso e saída antecipada descontam do banco de horas (desmarcado: desconta em R$)")}
+          ${sim("feriadoVaiProBanco", "Trabalho em feriado vai para o banco (desmarcado: paga 100%)")}
+          ${sim("folgaTrabalhadaVaiProBanco", "Trabalho em dia de folga vai para o banco (desmarcado: paga 100%)")}
+          ${sim("atestadoTiraAssiduidade", "Atestado também tira o prêmio assiduidade (padrão para todos)")}
+        </div>
+        <div class="nota" id="notaDsr"></div>
+        <h2>Gerador de escala</h2>
+        <div class="grade">
+          <label>Folga no domingo a cada (semanas)<input type="number" name="domingoFolgaACadaSemanas" value="${c.domingoFolgaACadaSemanas}" min="1" max="7"></label>
+          <label>Máx. dias seguidos de trabalho<input type="number" name="maxDiasSeguidos" value="${c.maxDiasSeguidos}" min="1" max="6"></label>
+        </div>
+        <div style="margin-top:8px">Movimento por dia (1 = fraco, 3 = forte — as folgas vão para os dias fracos):<div class="grade" style="grid-template-columns:repeat(7,1fr);margin-top:6px">${DIAS.map((d, i) => `<label>${d}<input type="number" name="dem${i}" value="${(c.demandaDia || [])[i] ?? 2}" min="1" max="5"></label>`).join("")}</div></div>
+        <h2>Feriados municipais</h2>
+        <label>Um por linha, MM-DD Nome (ex.: 08-01 Aniversário de Bauru)<textarea name="feriadosMunicipais" rows="3">${esc((c.feriadosMunicipais || []).map((f) => f.data + " " + f.nome).join("\n"))}</textarea></label>
+        <label>Feriados avulsos (AAAA-MM-DD Nome)<textarea name="feriadosExtras" rows="2">${esc((c.feriadosExtras || []).map((f) => f.data + " " + f.nome).join("\n"))}</textarea></label>
+        ${sim("corpusChristiFeriado", "Corpus Christi é feriado no município")}
+        ${so ? "" : '<div class="acoes-modal"><button class="btn primario">Salvar regras</button></div>'}
+      </fieldset></form>
+      <h2>Integridade das marcações</h2>
+      <div class="cartao">${integ.ok ? `<span class="pilula ok">OK</span> ${integ.total} marcações conferidas — a corrente de hash está íntegra.` : `<span class="pilula erro">ATENÇÃO</span> marcações com divergência (NSR): ${integ.problemas.join(", ")}. Os arquivos foram alterados fora do sistema.`}</div>
+      <h2>Auditoria · ${esc(estado.mes)}</h2>
+      <table><tr><th>Quando</th><th>Quem</th><th>Ação</th><th>Detalhe</th></tr>${aud.slice(0, 300).map((a) => `<tr><td>${new Date(a.em).toLocaleString("pt-BR")}</td><td>${esc(a.usuario)}</td><td>${esc(a.acao)}</td><td class="suave">${esc(a.detalhe)}</td></tr>`).join("") || '<tr><td colspan="4" class="suave">Nada neste mês.</td></tr>'}</table>`;
+    ligarMes(VISTAS.config);
+    const fc = $("#fc");
+    const notaDsr = () => { $("#notaDsr").innerHTML = Number(fc.dsrDiasPorSemanaComFalta.value) > 1 ? "<b>Atenção:</b> pela CLT (Lei 605/49) a falta injustificada tira <b>1</b> DSR da semana. Na 5x2, a segunda folga é compensação do sábado, não DSR — descontar as duas pode ser visto como desconto indevido. Confirme com a contabilidade/CCT antes de usar 2." : "Padrão legal: falta injustificada tira 1 DSR da semana (+ o feriado da semana, se houver)."; };
+    fc.dsrDiasPorSemanaComFalta.addEventListener("input", notaDsr); notaDsr();
+    const linhas = (t, re) => t.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const m = l.match(re); return m ? { data: m[1], nome: m[2].trim() } : null; }).filter(Boolean);
+    fc.onsubmit = async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(fc));
+      const corpo = {
+        empresa: d.empresa, cnpj: d.cnpj, cidade: d.cidade, setores: d.setores.split(",").map((s) => s.trim()).filter(Boolean),
+        toleranciaMarcacao: d.toleranciaMarcacao, toleranciaDia: d.toleranciaDia, limiteAtrasosAssiduidade: d.limiteAtrasosAssiduidade,
+        dsrDiasPorSemanaComFalta: d.dsrDiasPorSemanaComFalta, adicionalNoturnoPct: d.adicionalNoturnoPct,
+        domingoFolgaACadaSemanas: d.domingoFolgaACadaSemanas, maxDiasSeguidos: d.maxDiasSeguidos,
+        demandaDia: DIAS.map((_, i) => Number(d["dem" + i]) || 1),
+        feriadosMunicipais: linhas(d.feriadosMunicipais, /^(\d{2}-\d{2})\s+(.+)$/),
+        feriadosExtras: linhas(d.feriadosExtras, /^(\d{4}-\d{2}-\d{2})\s+(.+)$/),
+      };
+      for (const k of ["perdeFeriadoDaSemana", "atrasoDebitaBanco", "feriadoVaiProBanco", "folgaTrabalhadaVaiProBanco", "atestadoTiraAssiduidade", "corpusChristiFeriado"]) corpo[k] = !!fc[k].checked;
+      try { estado.config = await api("/api/ponto/config", "PUT", corpo); toast("Regras salvas"); } catch (err) { toast(err.message, true); }
+    };
+  };
+
+  /* ------------------------------ início ------------------------------ */
+  (async function iniciar() {
+    if (!token()) { location.href = "/"; return; }
+    try {
+      const s = await api("/api/sessao");
+      estado.usuario = s.user;
+      $("#quem").textContent = s.user.nome;
+      if (!pode("ponto.ver")) { $("#conteudo").innerHTML = '<div class="nota">Seu perfil não tem acesso ao Time.go. Peça ao administrador a permissão "Ver ponto" na tela Perfis de acesso do ConectFOOD.</div>'; return; }
+      estado.config = await api("/api/ponto/config");
+      ir(location.hash.slice(1) || "painel");
+    } catch (e) { toast(e.message, true); }
+  })();
+})();

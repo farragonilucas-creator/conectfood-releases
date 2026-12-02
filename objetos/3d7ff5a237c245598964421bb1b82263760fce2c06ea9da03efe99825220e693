@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="escuro">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Spec.go · Fichas técnicas</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <!--
+      SPEC.GO — fichas técnicas, página própria do ConectFOOD (não uma aba
+      dentro do Tag.go — ver MODULOS_EXTERNOS em ../js/main.js).
+
+      A ESTRUTURA É A DO "Rito — Caderno Técnico Digital", um sistema de
+      fichas técnicas já em produção noutra casa, que o usuário pediu para
+      trazer pra dentro do ConectFOOD com o nome Spec.go: topo com abas
+      (em vez do menu lateral de uma versão anterior), categorias/etapa/
+      tipo/origem, fotos, passo a passo numerado, arrastar para reordenar,
+      seleção múltipla com impressão/exclusão em lote, impressão em PDF
+      (2 fichas por página, SEM custo nem preço — a ficha impressa é
+      documento de cozinha, não de gestão) e precificação por markup.
+
+      TRÊS PARTES DO RITO NÃO FORAM TRAZIDAS, DE PROPÓSITO:
+
+        1. Aba "Acessos" (cadastro de usuário + PIN próprio do Rito) — o
+           ConectFOOD já tem login e permissões reais (fichas.ver /
+           fichas.editar, ver src/permissoes.js). Duplicar login aqui
+           criaria duas verdades sobre quem pode o quê.
+        2. Aba "Estoque/Insumos" — no Rito ela nasce dos nomes digitados
+           nas fichas; aqui o ingrediente já É um produto real do
+           cadastro do Tag.go (api.get("/api/products")), que tem a
+           própria tela. Uma segunda lista de insumos aqui duplicaria
+           aquele cadastro.
+        3. A planilha de pesquisa de preço de insumo (exportar/
+           reimportar Excel para precificar) — o Rito usa isso porque não
+           tem custo real; aqui o custo JÁ vem do custoMedio verdadeiro do
+           Tag.go (ver servico/custoFicha.js), então não existe preço de
+           insumo para pesquisar. O que sobrou da precificação do Rito é
+           só o fator de markup + preço praticado (aba "Precificação"
+           abaixo), por pedido explícito: "custo real + markup/preço
+           sugerido".
+
+      O custo (e agora a precificação) continuam vindo do servidor a cada
+      leitura — GET /api/fichas/:id devolve `custo`, `custoPorPorcao` e
+      `precificacao` já calculados. Nada disso é calculado aqui e salvo:
+      "a conta que vale é a do servidor".
+    -->
+    <link rel="stylesheet" href="../tema.css" />
+    <link rel="stylesheet" href="estilo.css" />
+  </head>
+  <body>
+    <header class="topo">
+      <div class="topo-linha1">
+        <div class="marca-bloco">
+          <span class="marca">Spec<span class="marca-acento">.go</span></span>
+          <span class="marca-sub">Fichas técnicas do ConectFOOD</span>
+        </div>
+        <div class="topo-acoes">
+          <span class="topo-usuario" id="nomeUsuario"></span>
+          <button type="button" id="botaoVoltarPlataforma">⬡ ConectFOOD</button>
+          <button type="button" id="botaoSair">Sair</button>
+        </div>
+      </div>
+      <nav class="abas" id="navAbas" aria-label="Navegação do Spec.go">
+        <button type="button" class="aba ativa" data-view="fichas">Fichas técnicas</button>
+        <button type="button" class="aba" data-view="precificacao">Precificação</button>
+      </nav>
+    </header>
+
+    <div class="conteudo">
+      <div id="avisoPermissao" class="aviso" hidden></div>
+
+      <!-- ===================== VIEW: LISTA DE FICHAS ===================== -->
+      <section class="view ativa" id="view-fichas">
+        <div class="barra-fichas">
+          <div>
+            <h1>Fichas técnicas</h1>
+            <div class="contagem-fichas" id="contagemFichas"></div>
+          </div>
+          <div class="barra-acoes">
+            <button type="button" class="botao" id="botaoImprimirTodas">🖨️ Imprimir todas (2/página)</button>
+            <button type="button" class="botao botao-primario" id="botaoNovaFicha" hidden>+ Nova ficha técnica</button>
+          </div>
+        </div>
+
+        <div class="filtro-cardapio" id="filtroTipo">
+          <button type="button" class="ativo" data-tipo="">Todos</button>
+        </div>
+
+        <div class="filtro-linha">
+          <input type="search" id="filtroBusca" placeholder="Buscar ficha pelo nome..." />
+          <input type="text" id="filtroCategoria" list="listaCategorias" placeholder="Categoria" />
+          <input type="text" id="filtroEtapa" list="listaEtapas" placeholder="Etapa" />
+          <button type="button" class="botao botao-pequeno" id="botaoLimparFiltros">Limpar filtros</button>
+        </div>
+
+        <p class="dica-arraste">
+          📌 Arraste os cartões pelo <strong>⠿</strong> para reordenar — essa ordem é usada na impressão e na
+          listagem. Marque a caixinha do cartão para selecionar várias fichas de uma vez.
+        </p>
+
+        <div class="barra-selecao" id="barraSelecao">
+          <span id="contagemSelecao">0 selecionada(s)</span>
+          <span class="espaco"></span>
+          <button type="button" class="botao botao-pequeno" id="botaoImprimirSelecionadas">🖨️ Imprimir selecionadas</button>
+          <button type="button" class="botao botao-pequeno botao-perigo" id="botaoExcluirSelecionadas">🗑️ Excluir selecionadas</button>
+          <button type="button" class="botao botao-pequeno" id="botaoLimparSelecao">Limpar seleção</button>
+        </div>
+
+        <main class="grade-fichas" id="gradeFichas" aria-live="polite"></main>
+      </section>
+
+      <!-- ===================== VIEW: FORMULÁRIO DE FICHA ===================== -->
+      <section class="view" id="view-form">
+        <div class="form-topo">
+          <h1 id="tituloForm">Nova ficha técnica</h1>
+          <button type="button" class="botao" id="botaoCancelarForm">← Voltar para a lista</button>
+        </div>
+
+        <form id="formFicha" class="form-corpo">
+          <div class="bloco">
+            <h3>Identificação</h3>
+            <div class="campos">
+              <label class="campo-solo" style="grid-column: 1 / -1">
+                Nome da ficha
+                <input type="text" id="campoNome" required placeholder="Ex: Bolo de cenoura" />
+              </label>
+              <label>
+                Cardápio
+                <input type="text" id="campoCardapio" list="listaCardapios" placeholder="Ex: Comida" />
+              </label>
+              <label>
+                Categoria
+                <input type="text" id="campoCategoria" list="listaCategorias" placeholder="Ex: Sobremesas" />
+              </label>
+              <label>
+                Etapa de preparo
+                <input type="text" id="campoEtapa" list="listaEtapas" placeholder="Ex: Preparo/Cocção" />
+              </label>
+              <label>
+                Tipo
+                <input type="text" id="campoTipo" list="listaTipos" placeholder="Ex: Prato Principal" />
+              </label>
+              <label>
+                Origem
+                <input type="text" id="campoOrigem" placeholder="Ex: Receita da casa" />
+              </label>
+              <label class="campo-check">
+                <input type="checkbox" id="campoEhBase" />
+                É uma base/pré-preparo (vira insumo disponível para outras fichas)
+              </label>
+            </div>
+          </div>
+
+          <div class="bloco" id="blocoVinculoProduto">
+            <h3>Vincular ao estoque (Tag.go)</h3>
+            <p class="dica-arraste" id="vinculoDicaNova" hidden>
+              Salve a ficha primeiro — o vínculo com o estoque só é possível depois que ela existe.
+            </p>
+            <div id="vinculoAtual" hidden>
+              <div class="resumo-custo" id="vinculoResumo"></div>
+              <button type="button" class="botao botao-pequeno botao-perigo" id="botaoDesvincularProduto">
+                Desvincular
+              </button>
+            </div>
+            <div id="vinculoNovo" hidden>
+              <p style="font-size:0.85rem; color:var(--muted2); margin-top:0;">
+                Ligue esta ficha a um produto do Tag.go pra poder imprimir etiqueta e controlar estoque do que ela
+                produz (lote feito na cozinha entra como qualquer insumo recebido, pelo cadastro de Produtos ou
+                Recebimento).
+              </p>
+              <div class="campos">
+                <label style="grid-column: 1 / -1">
+                  Ligar a um produto que já existe
+                  <select id="campoProdutoExistente">
+                    <option value="">— selecione —</option>
+                  </select>
+                </label>
+              </div>
+              <div style="display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap;">
+                <button type="button" class="botao botao-pequeno" id="botaoLigarProdutoExistente">
+                  Vincular a este produto
+                </button>
+                <span style="color:var(--muted2); font-size:0.85rem;">ou</span>
+                <button type="button" class="botao botao-pequeno" id="botaoCriarProduto">
+                  + criar produto novo a partir desta ficha
+                </button>
+              </div>
+              <p class="nota-limitacao" id="notaSemAcessoProduto" hidden>
+                Seu perfil não vê o catálogo de produtos do Tag.go — peça para alguém com acesso vincular esta ficha.
+              </p>
+            </div>
+          </div>
+
+          <div class="bloco">
+            <h3>Rendimento, tempo e conservação</h3>
+            <div class="campos">
+              <label>
+                Porções
+                <input type="number" id="campoPorcoes" min="0" step="any" />
+              </label>
+              <label>
+                Peso total pronto (g)
+                <input type="number" id="campoPesoTotal" min="0" step="any" />
+              </label>
+              <label>
+                Peso/vol. por porção
+                <input type="number" id="campoPesoPorcao" min="0" step="any" />
+              </label>
+              <label>
+                Unidade da porção
+                <input type="text" id="campoUnidadePorcao" list="listaUnidades" placeholder="Ex: g" />
+              </label>
+              <label>
+                Tempo de preparo (min)
+                <input type="number" id="campoTempo" min="0" step="1" />
+              </label>
+              <label>
+                Validade
+                <input type="text" id="campoValidade" placeholder="Ex: 5 dias refrigerado" />
+              </label>
+              <label style="grid-column: 1 / -1">
+                Armazenamento
+                <input type="text" id="campoArmazenamento" placeholder="Ex: Pote fechado, geladeira" />
+              </label>
+            </div>
+          </div>
+
+          <div class="bloco">
+            <div class="secao-ingredientes-cabecalho" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <h3 style="margin:0">Ingredientes</h3>
+              <button type="button" class="botao botao-pequeno" id="botaoAddIngrediente">+ ingrediente</button>
+            </div>
+            <div id="linhasIngredientes"></div>
+            <p class="nota-limitacao" id="notaSemProdutos" hidden>
+              Seu perfil não vê o catálogo de produtos do Tag.go — o custo desta ficha pode ficar incompleto até
+              alguém com acesso ao catálogo revisar os ingredientes.
+            </p>
+          </div>
+
+          <div class="bloco">
+            <div class="secao-ingredientes-cabecalho" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <h3 style="margin:0">Modo de preparo</h3>
+              <button type="button" class="botao botao-pequeno" id="botaoAddPasso">+ passo</button>
+            </div>
+            <div id="linhasPassos"></div>
+          </div>
+
+          <div class="bloco">
+            <h3>Fotos</h3>
+            <div class="fotos">
+              <div class="foto-caixa" id="caixaFotoPrato" data-input="inputFotoPrato">
+                <span>📷<br />foto do prato pronto</span>
+              </div>
+              <div class="foto-caixa" id="caixaFotoFicha" data-input="inputFotoFicha">
+                <span>📝<br />foto da ficha manuscrita</span>
+              </div>
+            </div>
+            <input type="file" id="inputFotoPrato" accept="image/*" hidden />
+            <input type="file" id="inputFotoFicha" accept="image/*" hidden />
+          </div>
+
+          <div class="bloco">
+            <h3>Precificação</h3>
+            <div id="resumoCusto" class="resumo-custo"></div>
+            <div class="precificacao-grid">
+              <label>
+                Fator de markup desta ficha (vazio = usa o padrão)
+                <input type="number" id="campoFatorOverride" min="0" step="0.1" placeholder="Ex: 3" />
+              </label>
+              <label>
+                Preço sugerido
+                <output id="saidaPrecoSugerido">—</output>
+              </label>
+              <label>
+                Preço de venda praticado
+                <input type="number" id="campoPrecoVenda" min="0" step="0.01" />
+              </label>
+              <label>
+                Markup real (venda ÷ custo)
+                <output id="saidaMarkupReal">—</output>
+              </label>
+            </div>
+          </div>
+
+          <div class="bloco">
+            <h3>Observações</h3>
+            <textarea id="campoObs" rows="2" placeholder="Alergênicos, variações, dicas de cozinha..."></textarea>
+            <div class="historico" id="historicoFicha" hidden></div>
+          </div>
+
+          <div class="form-rodape">
+            <span class="erro-form" id="erroFormFicha"></span>
+            <div style="display:flex; gap:8px;">
+              <button type="button" class="botao" id="botaoCancelarForm2">Cancelar</button>
+              <button type="submit" class="botao botao-primario">Salvar ficha</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ===================== VIEW: PRECIFICAÇÃO (CONFIG GLOBAL) ===================== -->
+      <section class="view" id="view-precificacao">
+        <h1 style="margin-bottom:14px;">Precificação</h1>
+        <div class="config-markup">
+          <p style="font-size:0.85rem; color:var(--muted2); margin-top:0;">
+            O custo de cada ficha já vem de verdade do Tag.go (custo médio real do insumo). O fator abaixo só diz
+            quanto multiplicar esse custo para sugerir um preço de venda — cada ficha pode usar um fator próprio em
+            vez deste, no formulário de edição.
+          </p>
+          <label>
+            Fator de markup padrão
+            <input type="number" id="campoFatorPadrao" min="0.1" step="0.1" />
+          </label>
+          <button type="button" class="botao botao-primario" id="botaoSalvarFatorPadrao">Salvar</button>
+        </div>
+      </section>
+    </div>
+
+    <datalist id="listaCardapios">
+      <option value="Comida"></option>
+      <option value="Bebidas"></option>
+      <option value="Confeitaria"></option>
+    </datalist>
+    <datalist id="listaCategorias">
+      <option value="Vitrine"></option>
+      <option value="Entradas"></option>
+      <option value="Pratos Principais"></option>
+      <option value="Sobremesas"></option>
+      <option value="Cafés"></option>
+      <option value="Sucos"></option>
+      <option value="Drinks"></option>
+      <option value="Bases/Pré-preparos"></option>
+    </datalist>
+    <datalist id="listaEtapas">
+      <option value="Pré-preparo"></option>
+      <option value="Preparo/Cocção"></option>
+      <option value="Montagem e Finalização"></option>
+    </datalist>
+    <datalist id="listaTipos">
+      <option value="Prato Principal"></option>
+      <option value="Molho"></option>
+      <option value="Base/Insumo Preparado"></option>
+      <option value="Guarnição"></option>
+      <option value="Bebida"></option>
+      <option value="Sobremesa"></option>
+      <option value="Entrada"></option>
+    </datalist>
+    <datalist id="listaUnidades">
+      <option value="kg"></option>
+      <option value="g"></option>
+      <option value="L"></option>
+      <option value="ml"></option>
+      <option value="porção"></option>
+      <option value="fatia"></option>
+      <option value="dose"></option>
+    </datalist>
+
+    <div id="areaImpressao"></div>
+    <div id="toast"></div>
+    <script type="module" src="js/main.js"></script>
+  </body>
+</html>

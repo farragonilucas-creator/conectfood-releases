@@ -1,0 +1,846 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  PESSOAS.GO — o motor do ponto, da escala e do fechamento
+ * ============================================================
+ *
+ * A PESSOA É A DO CONECTFOOD. Nome, matrícula, ativo e o código de acesso
+ * moram no cadastro da plataforma (`usar().funcionarios`). Este módulo guarda
+ * só o que é de RH: salário, jornada, turno, escala, benefícios — a "ficha",
+ * pendurada no mesmo id. Uma pessoa só, uma lista só: quem é desligado na
+ * plataforma para de bater ponto no mesmo instante.
+ *
+ * OS DADOS MORAM EM DATA_DIR/ponto, em arquivos, como os do Fin.go. As fotos
+ * do posto são arquivos de imagem de qualquer jeito, e o resto vai junto para
+ * o backup ser uma pasta só.
+ *
+ * MARCAÇÃO NÃO SE APAGA NEM SE EDITA. Cada uma ganha NSR sequencial e entra
+ * numa corrente de hash (sha256 do hash anterior + a marcação). Corrigir é
+ * INCLUIR uma marcação com motivo ou DESCONSIDERAR uma com motivo — as duas
+ * coisas ficam na auditoria. É o que torna o espelho de ponto defensável.
+ */
+
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const U = require("./util");
+const { gerarEscala, validarEscala } = require("./escala");
+const { apurarMes, PADRAO, OCORRENCIAS } = require("./apuracao");
+const { feriadosDoMes } = require("./feriados");
+
+const NOME_TIPO = { entrada: "Entrada", pausa_inicio: "Início de pausa", pausa_fim: "Fim de pausa", saida: "Saída" };
+const PROXIMAS = { fora: ["entrada"], trabalhando: ["pausa_inicio", "saida"], pausa: ["pausa_fim"] };
+
+const CONFIG_PADRAO = {
+  empresa: "RITO Cafeteria e Restaurante Ltda",
+  cnpj: "68.769.490/0001-29",
+  cidade: "Bauru/SP",
+  setores: ["Bar", "Cozinha", "Salão", "Caixa", "Confeitaria"],
+  domingoFolgaACadaSemanas: 3,
+  maxDiasSeguidos: 6,
+  demandaDia: [3, 1, 1, 1, 2, 3, 3],
+  feriadosMunicipais: [{ data: "08-01", nome: "Aniversário de Bauru (conferir)" }],
+  feriadosExtras: [],
+  corpusChristiFeriado: false,
+  /**
+   * PONTO PELO CELULAR, no Wi-Fi da casa. Nasce desligado: é benefício que a
+   * empresa decide oferecer, não um jeito novo de bater ponto que aparece
+   * sozinho. Ver src/routes/ponto.js (o servidor só aceita de IP da rede local).
+   */
+  pontoCelular: false,
+  ...PADRAO,
+};
+
+const FICHA_PADRAO = {
+  participa: true,
+  cargo: "",
+  setor: "",
+  cpf: "",
+  admissao: "",
+  desligamento: "",
+  salario: 0,
+  jornadaSemanal: 44,
+  modeloEscala: "5x2",
+  tipoFolga: "rotativa",
+  folgasFixas: [],
+  inicio12x36: "",
+  turno: { entrada: "08:00", saida: "17:48", intervaloMin: 60 },
+  saldoInicialBanco: "00:00",
+  inicioBanco: "",
+  beneficios: [],
+};
+
+let DIR = null;
+let BANCO = null;
+const cache = {};
+let versao = 0;
+let ultimoBackupDiario = null;
+
+/* ---------------------------- armazenamento ----------------------------
+ *
+ * O PONTO VIVE NUM BANCO SQLITE (ponto.db), não em arquivos soltos.
+ *
+ * Cada documento (config, escalas, registros do mês, auditoria...) é uma linha da
+ * tabela `docs`, gravada numa transação com durabilidade total (WAL + synchronous=FULL):
+ * se a luz cair no meio, ou a gravação inteira entra ou não entra nada. Arquivo JSON
+ * solto não tinha isso — uma escrita interrompida podia deixar o registro pela metade.
+ *
+ * Os JSON antigos da pasta são importados uma vez (e renomeados com .importado, nunca
+ * apagados). A cada dia é feita uma cópia do banco, compactada (.db.gz).
+ */
+
+const DOCS_SQL = `
+  CREATE TABLE IF NOT EXISTS docs (
+    nome TEXT PRIMARY KEY,
+    valor TEXT NOT NULL,
+    versao INTEGER NOT NULL,
+    atualizadoEm TEXT NOT NULL
+  )`;
+
+function abrirBanco(dir) {
+  // Carregado só aqui: o motor do Time.go é a única parte do sistema que usa SQLite.
+  const { DatabaseSync } = require("node:sqlite");
+  const banco = new DatabaseSync(path.join(dir, "ponto.db"));
+  banco.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
+  banco.exec(DOCS_SQL);
+  return banco;
+}
+
+/** Lê os JSON antigos da pasta para dentro do banco, uma única vez, e não apaga nada. */
+function importarJsonAntigos(dir) {
+  const achados = [];
+  const andar = (sub) => {
+    const abs = path.join(dir, sub);
+    if (!fs.existsSync(abs)) return;
+    for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
+      const rel = sub ? path.join(sub, e.name) : e.name;
+      if (e.isDirectory()) {
+        if (e.name !== "backups" && e.name !== "fotos") andar(rel);
+      } else if (e.name.endsWith(".json") && !e.name.endsWith(".importado")) {
+        achados.push(rel);
+      }
+    }
+  };
+  andar("");
+  for (const rel of achados) {
+    const nome = rel.replace(/\\/g, "/").replace(/\.json$/, "");
+    const jaTem = BANCO.prepare("SELECT 1 FROM docs WHERE nome = ?").get(nome);
+    if (jaTem) continue;
+    const f = path.join(dir, rel);
+    let valor;
+    try {
+      valor = JSON.parse(fs.readFileSync(f, "utf8"));
+    } catch {
+      throw new Error(`Arquivo do ponto corrompido: ${f}. Restaure a cópia em ponto/backups.`);
+    }
+    BANCO.prepare("INSERT INTO docs(nome,valor,versao,atualizadoEm) VALUES(?,?,?,?)").run(
+      nome, JSON.stringify(valor), 0, new Date().toISOString()
+    );
+    fs.renameSync(f, f + ".importado");
+  }
+}
+
+/** Uma cópia do banco por dia, compactada. Não derruba a gravação se falhar. */
+function backupDiario() {
+  const hoje = U.dataStr();
+  if (ultimoBackupDiario === hoje) return;
+  try {
+    const destDir = path.join(pasta(), "backups");
+    fs.mkdirSync(destDir, { recursive: true });
+    const tmp = path.join(destDir, `ponto-${hoje}.db.tmp`);
+    if (fs.existsSync(tmp)) fs.rmSync(tmp);
+    BANCO.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+    const zlib = require("zlib");
+    const gz = zlib.gzipSync(fs.readFileSync(tmp), { level: 9 });
+    fs.writeFileSync(path.join(destDir, `ponto-${hoje}.db.gz`), gz);
+    fs.rmSync(tmp);
+    ultimoBackupDiario = hoje;
+  } catch {
+    /* backup nunca derruba a gravação */
+  }
+}
+
+function configurar(dir) {
+  DIR = dir;
+  fs.mkdirSync(dir, { recursive: true });
+  if (BANCO) {
+    try { BANCO.close(); } catch { /* já fechado */ }
+  }
+  BANCO = abrirBanco(dir);
+  for (const k of Object.keys(cache)) delete cache[k];
+  importarJsonAntigos(dir);
+  backupDiario();
+  return dir;
+}
+function pasta() {
+  if (!DIR) throw new Error("Time.go: motor sem pasta configurada");
+  return DIR;
+}
+function ler(nome, padrao) {
+  if (cache[nome] !== undefined) return cache[nome];
+  if (!BANCO) throw new Error("Time.go: motor sem banco configurado");
+  const linha = BANCO.prepare("SELECT valor FROM docs WHERE nome = ?").get(nome);
+  let v = padrao;
+  if (linha) {
+    try {
+      v = JSON.parse(linha.valor);
+    } catch {
+      throw new Error(`Registro do ponto corrompido (${nome}). Restaure a cópia em ponto/backups.`);
+    }
+  }
+  cache[nome] = v;
+  return v;
+}
+function gravar(nome, valor) {
+  if (!BANCO) throw new Error("Time.go: motor sem banco configurado");
+  const texto = JSON.stringify(valor);
+  // Transação explícita: ou o documento inteiro entra, ou nada entra.
+  BANCO.exec("BEGIN IMMEDIATE");
+  try {
+    versao++;
+    BANCO.prepare(
+      `INSERT INTO docs(nome,valor,versao,atualizadoEm) VALUES(?,?,?,?)
+       ON CONFLICT(nome) DO UPDATE SET valor=excluded.valor, versao=excluded.versao, atualizadoEm=excluded.atualizadoEm`
+    ).run(nome, texto, versao, new Date().toISOString());
+    BANCO.exec("COMMIT");
+  } catch (e) {
+    BANCO.exec("ROLLBACK");
+    throw e;
+  }
+  cache[nome] = valor;
+  backupDiario();
+}
+
+const config = () => ({ ...CONFIG_PADRAO, ...ler("config", {}) });
+const fichas = () => ler("fichas", {});
+const escalas = () => ler("escalas", {});
+const anulacoes = () => ler("anulacoes", {});
+const registrosDoMes = (ym) => ler("registros/" + ym, []);
+const ocorrenciasTodas = () => ler("ocorrencias", []);
+
+function auditar(quem, acao, detalhe) {
+  const nome = "auditoria/" + U.dataStr().slice(0, 7);
+  const l = ler(nome, []);
+  l.push({ em: new Date().toISOString(), usuario: quem, acao, detalhe });
+  gravar(nome, l);
+}
+
+/* ---------------------------- pessoas ---------------------------- */
+
+/** Junta a pessoa da plataforma com a ficha de RH dela. */
+function comFicha(p) {
+  const f = fichas()[p.id] || null;
+  return {
+    id: p.id,
+    nome: p.nome,
+    matricula: p.matricula || "",
+    criadoEm: p.criadoEm || "",
+    ativo: p.ativo !== false,
+    temFicha: !!f,
+    ...FICHA_PADRAO,
+    ...(f || {}),
+    turno: { ...FICHA_PADRAO.turno, ...((f && f.turno) || {}) },
+  };
+}
+
+function salvarFicha(id, corpo, quem) {
+  const todas = { ...fichas() };
+  const atual = todas[id] || {};
+  const limpo = { ...FICHA_PADRAO, ...atual };
+  const campos = Object.keys(FICHA_PADRAO);
+  for (const k of campos) if (k in corpo) limpo[k] = corpo[k];
+  limpo.salario = Number(limpo.salario) || 0;
+  limpo.jornadaSemanal = Math.min(44, Math.max(1, Number(limpo.jornadaSemanal) || 44));
+  if (!["5x2", "6x1", "12x36"].includes(limpo.modeloEscala)) limpo.modeloEscala = "5x2";
+  limpo.folgasFixas = (Array.isArray(limpo.folgasFixas) ? limpo.folgasFixas : []).map(Number).filter((n) => n >= 0 && n <= 6);
+  limpo.turno = {
+    entrada: /^\d{2}:\d{2}$/.test(limpo.turno?.entrada) ? limpo.turno.entrada : "08:00",
+    saida: /^\d{2}:\d{2}$/.test(limpo.turno?.saida) ? limpo.turno.saida : "17:48",
+    intervaloMin: Math.max(0, Number(limpo.turno?.intervaloMin ?? 60) || 0),
+  };
+  limpo.beneficios = (Array.isArray(limpo.beneficios) ? limpo.beneficios : [])
+    .filter((b) => b && String(b.nome || "").trim())
+    .map((b) => ({
+      nome: String(b.nome).trim().slice(0, 60),
+      valor: Number(b.valor) || 0,
+      regra: ["assiduidade", "proporcional", "fixo"].includes(b.regra) ? b.regra : "fixo",
+      descontoVT: !!b.descontoVT,
+      perdeComAtestado: !!b.perdeComAtestado,
+    }));
+  limpo.atualizadoEm = new Date().toISOString();
+  todas[id] = limpo;
+  gravar("fichas", todas);
+  auditar(quem, atual.atualizadoEm ? "editou ficha" : "criou ficha", `${id} salário ${limpo.salario} turno ${limpo.turno.entrada}-${limpo.turno.saida}`);
+  return limpo;
+}
+
+/* ---------------------------- marcações ---------------------------- */
+
+function registrosValidos(ym) {
+  const an = anulacoes();
+  return registrosDoMes(ym).filter((r) => !an[r.nsr]);
+}
+
+function estadoDe(fid) {
+  const hoje = U.dataStr();
+  const ym = hoje.slice(0, 7);
+  const regs = [...registrosValidos(U.mesAnterior(ym)), ...registrosValidos(ym)]
+    .filter((r) => r.funcId === fid)
+    .sort((a, b) => (a.data + a.hora).localeCompare(b.data + b.hora));
+  const ult = regs[regs.length - 1];
+  const agoraMin = U.tsMin(hoje, U.horaStr().slice(0, 5));
+  if (!ult || ult.tipo === "saida" || agoraMin - U.tsMin(ult.data, ult.hora.slice(0, 5)) > 16 * 60) {
+    return { estado: "fora", dataRef: hoje, ultimo: ult || null, hoje: regs.filter((r) => r.dataRef === hoje) };
+  }
+  return {
+    estado: ult.tipo === "pausa_inicio" ? "pausa" : "trabalhando",
+    dataRef: ult.dataRef,
+    ultimo: ult,
+    hoje: regs.filter((r) => r.dataRef === ult.dataRef),
+  };
+}
+
+function gravarRegistro({ pessoa, tipo, data, hora, dataRef, foto, fotoSha, origem, ajuste, ip }) {
+  const seq = ler("sequencia", { nsr: 0, hash: "0".repeat(64) });
+  const nsr = seq.nsr + 1;
+  const corpo = { nsr, funcId: pessoa.id, matricula: pessoa.matricula || "", cpf: pessoa.cpf || "", data, hora, dataRef, tipo, origem, foto: foto || null, fotoSha: fotoSha || null };
+  const hash = crypto.createHash("sha256").update(seq.hash + JSON.stringify(corpo)).digest("hex");
+  const reg = { ...corpo, ip: ip || "", ajuste: ajuste || null, registradoEm: new Date().toISOString(), hashAnterior: seq.hash, hash };
+  const ym = dataRef.slice(0, 7);
+  const l = registrosDoMes(ym).slice();
+  l.push(reg);
+  gravar("registros/" + ym, l);
+  gravar("sequencia", { nsr, hash });
+  return reg;
+}
+
+/** Posto: grava a marcação com foto. Devolve { erro, status } ou { comprovante }. */
+function baterPonto(pessoa, tipo, fotoDataUrl, ip, origem = "posto") {
+  const st = estadoDe(pessoa.id);
+  if (!PROXIMAS[st.estado].includes(tipo)) {
+    return { status: 409, erro: `Marcação inválida agora. Próxima esperada: ${PROXIMAS[st.estado].map((t) => NOME_TIPO[t]).join(" ou ")}` };
+  }
+  if (st.ultimo && Date.now() - new Date(st.ultimo.data + "T" + st.ultimo.hora).getTime() < 60e3) {
+    return { status: 409, erro: "Você acabou de registrar. Aguarde 1 minuto." };
+  }
+  if (typeof fotoDataUrl !== "string" || !fotoDataUrl.startsWith("data:image/jpeg;base64,")) {
+    return { status: 400, erro: "A foto é obrigatória. Verifique a câmera." };
+  }
+  const buf = Buffer.from(fotoDataUrl.slice(23), "base64");
+  if (buf.length < 3000 || buf[0] !== 0xff || buf[1] !== 0xd8) return { status: 400, erro: "Foto inválida. Tente novamente." };
+  const d = new Date();
+  const data = U.dataStr(d), hora = U.horaStr(d), ym = data.slice(0, 7);
+  const rel = `${ym}/${data}_${hora.replace(/:/g, "")}_${pessoa.matricula || pessoa.id}_${tipo}.jpg`;
+  fs.mkdirSync(path.join(pasta(), "fotos", ym), { recursive: true });
+  fs.writeFileSync(path.join(pasta(), "fotos", rel), buf);
+  const fotoSha = crypto.createHash("sha256").update(buf).digest("hex");
+  const reg = gravarRegistro({ pessoa, tipo, data, hora, dataRef: tipo === "entrada" ? data : st.dataRef, foto: rel, fotoSha, origem: origem === "celular" ? "celular" : "posto", ip });
+  const c = config();
+  return {
+    comprovante: {
+      empresa: c.empresa, cnpj: c.cnpj, nome: pessoa.nome, matricula: pessoa.matricula || "",
+      tipo: NOME_TIPO[tipo], data: data.split("-").reverse().join("/"), hora, nsr: reg.nsr, hash: reg.hash.slice(0, 16),
+    },
+  };
+}
+
+function caminhoFoto(rel) {
+  const base = path.join(pasta(), "fotos");
+  const f = path.normalize(path.join(base, String(rel || "")));
+  if (!f.startsWith(base + path.sep) || !fs.existsSync(f)) return null;
+  return f;
+}
+
+function incluirMarcacao({ pessoa, data, hora, tipo, motivo, dataRef, quem, ip }) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data || "") || !/^\d{2}:\d{2}$/.test(hora || "")) return { status: 400, erro: "Data/hora inválida" };
+  if (!NOME_TIPO[tipo]) return { status: 400, erro: "Tipo inválido" };
+  if (!motivo || String(motivo).trim().length < 5) return { status: 400, erro: "Informe o motivo do ajuste (obrigatório)" };
+  const ref = /^\d{4}-\d{2}-\d{2}$/.test(dataRef || "") ? dataRef : data;
+  const reg = gravarRegistro({ pessoa, tipo, data, hora: hora + ":00", dataRef: ref, origem: "ajuste", ajuste: { motivo: String(motivo).trim(), por: quem, em: new Date().toISOString() }, ip });
+  auditar(quem, "incluiu marcação", `NSR ${reg.nsr} ${pessoa.nome} ${data} ${hora} ${NOME_TIPO[tipo]} — ${motivo}`);
+  return { registro: reg };
+}
+
+/* ------------------- ajuste de horário com aceite ------------------- *
+ *
+ * O gerente NÃO altera o horário de ninguém. Ele propõe; a marcação só entra no
+ * espelho quando a própria pessoa aceita no posto, com a foto — igual a uma batida.
+ * Sem o aceite, não existe registro: o ajuste fica pendente, à vista de todos. Isso
+ * protege a empresa de "vocês mudaram meu horário" — o aceite com foto é a prova.
+ */
+const ajustesLista = () => ler("ajustes", []);
+const idNovo = () => crypto.randomBytes(8).toString("hex");
+
+function propoeAjuste({ pessoa, data, hora, tipo, motivo, dataRef, quem, ip }) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data || "") || !/^\d{2}:\d{2}$/.test(hora || "")) return { status: 400, erro: "Data/hora inválida" };
+  if (!NOME_TIPO[tipo]) return { status: 400, erro: "Tipo inválido" };
+  if (!motivo || String(motivo).trim().length < 5) return { status: 400, erro: "Informe o motivo do ajuste (obrigatório)" };
+  const ref = /^\d{4}-\d{2}-\d{2}$/.test(dataRef || "") ? dataRef : data;
+  const aj = {
+    id: idNovo(), funcId: pessoa.id, nome: pessoa.nome, data, hora: hora + ":00", tipo, dataRef: ref,
+    motivo: String(motivo).trim(), propostoPor: quem, propostoEm: new Date().toISOString(), ipProposta: ip || "", status: "pendente",
+  };
+  gravar("ajustes", [...ajustesLista(), aj]);
+  auditar(quem, "propôs ajuste de marcação (aguarda aceite)", `${pessoa.nome} ${data} ${hora} ${NOME_TIPO[tipo]} — ${aj.motivo}`);
+  return { ajuste: aj };
+}
+
+/** Pendentes de uma pessoa: é o que o posto mostra quando ela se identifica. */
+function ajustesPendentesDe(funcId) {
+  return ajustesLista().filter((a) => a.funcId === funcId && a.status === "pendente");
+}
+
+/** Para a tela do administrador: todos, ou só de uma pessoa. */
+function listarAjustes({ funcId } = {}) {
+  return ajustesLista()
+    .filter((a) => !funcId || a.funcId === funcId)
+    .slice()
+    .reverse();
+}
+
+function cancelarAjuste(id, quem) {
+  const lista = ajustesLista();
+  const i = lista.findIndex((a) => a.id === id && a.status === "pendente");
+  if (i < 0) return { status: 404, erro: "Ajuste não encontrado ou já tratado" };
+  lista[i] = { ...lista[i], status: "cancelado", canceladoPor: quem, canceladoEm: new Date().toISOString() };
+  gravar("ajustes", lista);
+  auditar(quem, "cancelou ajuste de marcação pendente", `${lista[i].nome} ${lista[i].data} ${lista[i].hora}`);
+  return { ok: true };
+}
+
+/** A pessoa aceita no posto: a foto é salva igual a uma batida e só então vira registro. */
+function aceitarAjuste(id, pessoa, fotoDataUrl, ip) {
+  const lista = ajustesLista();
+  const i = lista.findIndex((a) => a.id === id && a.status === "pendente");
+  if (i < 0) return { status: 404, erro: "Ajuste não encontrado ou já tratado" };
+  if (lista[i].funcId !== pessoa.id) return { status: 403, erro: "Este ajuste não é seu" };
+  if (typeof fotoDataUrl !== "string" || !fotoDataUrl.startsWith("data:image/jpeg;base64,")) {
+    return { status: 400, erro: "A foto é obrigatória para aceitar. Verifique a câmera." };
+  }
+  const buf = Buffer.from(fotoDataUrl.slice(23), "base64");
+  if (buf.length < 3000 || buf[0] !== 0xff || buf[1] !== 0xd8) return { status: 400, erro: "Foto inválida. Tente novamente." };
+
+  const aj = lista[i];
+  const agoraD = new Date();
+  const ym = aj.data.slice(0, 7);
+  const rel = `${ym}/aceite_${aj.data}_${aj.hora.slice(0, 5).replace(":", "")}_${pessoa.matricula || pessoa.id}_${id}.jpg`;
+  fs.mkdirSync(path.join(pasta(), "fotos", ym), { recursive: true });
+  fs.writeFileSync(path.join(pasta(), "fotos", rel), buf);
+  const fotoSha = crypto.createHash("sha256").update(buf).digest("hex");
+
+  const aceitoEm = agoraD.toISOString();
+  const reg = gravarRegistro({
+    pessoa, tipo: aj.tipo, data: aj.data, hora: aj.hora, dataRef: aj.dataRef, foto: rel, fotoSha, origem: "ajuste", ip,
+    ajuste: { motivo: aj.motivo, por: aj.propostoPor, em: aj.propostoEm, aceitoPor: pessoa.nome, aceitoEm, fotoAceite: rel },
+  });
+  lista[i] = { ...aj, status: "aceito", aceitoEm, nsr: reg.nsr };
+  gravar("ajustes", lista);
+  auditar(pessoa.nome, "aceitou ajuste de marcação com foto", `NSR ${reg.nsr} ${aj.data} ${aj.hora} ${NOME_TIPO[aj.tipo]} — proposto por ${aj.propostoPor}`);
+
+  const c = config();
+  return {
+    comprovante: {
+      empresa: c.empresa, cnpj: c.cnpj, nome: pessoa.nome, matricula: pessoa.matricula || "",
+      tipo: NOME_TIPO[aj.tipo], data: aj.data.split("-").reverse().join("/"), hora: aj.hora, nsr: reg.nsr, hash: reg.hash.slice(0, 16),
+    },
+  };
+}
+
+function desconsiderar(nsr, motivo, quem) {
+  if (!motivo || String(motivo).trim().length < 5) return { status: 400, erro: "Informe o motivo (obrigatório)" };
+  const an = { ...anulacoes() };
+  if (an[nsr]) return { status: 400, erro: "Essa marcação já foi desconsiderada" };
+  an[nsr] = { motivo: String(motivo).trim(), por: quem, em: new Date().toISOString() };
+  gravar("anulacoes", an);
+  auditar(quem, "desconsiderou marcação", `NSR ${nsr} — ${motivo}`);
+  return { ok: true };
+}
+
+function listarRegistros(mes, { funcId, data } = {}) {
+  const an = anulacoes();
+  let l = registrosDoMes(mes);
+  if (funcId) l = l.filter((r) => r.funcId === funcId);
+  if (data) l = l.filter((r) => r.dataRef === data);
+  return l.map((r) => ({ ...r, tipoNome: NOME_TIPO[r.tipo], anulado: an[r.nsr] || null })).sort((a, b) => (b.data + b.hora).localeCompare(a.data + a.hora));
+}
+
+function integridade() {
+  const meses = BANCO.prepare("SELECT nome FROM docs WHERE nome LIKE 'registros/%'").all()
+    .map((l) => l.nome.slice("registros/".length))
+    .filter((m) => /^\d{4}-\d{2}$/.test(m));
+  const todos = meses.flatMap((m) => registrosDoMes(m)).sort((a, b) => a.nsr - b.nsr);
+  let ant = "0".repeat(64);
+  const problemas = [];
+  for (const r of todos) {
+    const corpo = { nsr: r.nsr, funcId: r.funcId, matricula: r.matricula, cpf: r.cpf, data: r.data, hora: r.hora, dataRef: r.dataRef, tipo: r.tipo, origem: r.origem, foto: r.foto, fotoSha: r.fotoSha };
+    const h = crypto.createHash("sha256").update(ant + JSON.stringify(corpo)).digest("hex");
+    if (r.hashAnterior !== ant || r.hash !== h) problemas.push(r.nsr);
+    ant = r.hash;
+  }
+  return { total: todos.length, ok: problemas.length === 0, problemas };
+}
+
+/* ---------------------------- ocorrências ---------------------------- */
+
+function ocorrenciasDe(fid) {
+  return ocorrenciasTodas().filter((o) => o.funcId === fid && !o.removida);
+}
+function emFerias(fid, d) {
+  return ocorrenciasDe(fid).some((o) => o.tipo === "ferias" && d >= o.dataIni && d <= (o.dataFim || o.dataIni));
+}
+function lancarOcorrencia(o, quem) {
+  if (!OCORRENCIAS[o.tipo]) return { status: 400, erro: "Tipo inválido" };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(o.dataIni || "")) return { status: 400, erro: "Data inicial inválida" };
+  if (o.dataFim && o.dataFim < o.dataIni) return { status: 400, erro: "Data final antes da inicial" };
+  const nova = { id: crypto.randomBytes(8).toString("hex"), funcId: o.funcId, tipo: o.tipo, dataIni: o.dataIni, dataFim: o.dataFim || o.dataIni, obs: String(o.obs || "").slice(0, 300), por: quem, em: new Date().toISOString() };
+  gravar("ocorrencias", [...ocorrenciasTodas(), nova]);
+  auditar(quem, "lançou ocorrência", `${OCORRENCIAS[o.tipo]} ${o.funcId} ${nova.dataIni}→${nova.dataFim}`);
+  return { ocorrencia: nova };
+}
+function removerOcorrencia(id, quem) {
+  const l = ocorrenciasTodas().map((o) => ({ ...o }));
+  const o = l.find((x) => x.id === id);
+  if (!o) return { status: 404, erro: "Ocorrência não encontrada" };
+  o.removida = { por: quem, em: new Date().toISOString() };
+  gravar("ocorrencias", l);
+  auditar(quem, "removeu ocorrência", `${o.tipo} ${o.funcId} ${o.dataIni}`);
+  return { ok: true };
+}
+function listarOcorrencias(mes) {
+  let l = ocorrenciasTodas().filter((o) => !o.removida);
+  if (mes) l = l.filter((o) => o.dataIni.slice(0, 7) <= mes && (o.dataFim || o.dataIni).slice(0, 7) >= mes);
+  return l;
+}
+
+/* ---------------------------- escala ---------------------------- */
+
+function verEscala(mes, pessoas) {
+  const e = escalas();
+  const em = e[mes] || {}, pm = e[U.mesAnterior(mes)] || {};
+  const c = config();
+  const alertas = {};
+  for (const p of pessoas) alertas[p.id] = em[p.id] ? validarEscala(p, em[p.id], pm[p.id], c) : [];
+  const fer = feriadosDoMes(mes, c);
+  const dias = U.diasDoMes(mes);
+  return { mes, dias, escala: em, alertas, feriados: Object.fromEntries(dias.filter((d) => fer[d]).map((d) => [d, fer[d]])) };
+}
+function gerar(mes, pessoas, quem) {
+  const todas = { ...escalas() };
+  const nova = gerarEscala({ mes, funcionarios: pessoas, escalas: todas, ferias: emFerias, config: config() });
+  todas[mes] = { ...(todas[mes] || {}), ...nova };
+  gravar("escalas", todas);
+  auditar(quem, "gerou escala", `${mes} — ${pessoas.length} pessoa(s)`);
+}
+/** Apaga a escala do mês inteiro, de todas as pessoas. Quem chama confere a senha de administrador. */
+function limparEscala(mes, quem) {
+  const todas = JSON.parse(JSON.stringify(escalas()));
+  const pessoasComDias = Object.keys(todas[mes] || {}).length;
+  delete todas[mes];
+  gravar("escalas", todas);
+  auditar(quem, "limpou escala", `${mes} — ${pessoasComDias} pessoa(s) com dias marcados`);
+  return { ok: true, pessoas: pessoasComDias };
+}
+function mudarDia({ mes, funcId, data, valor }, quem) {
+  if (!["T", "F", "FE", ""].includes(valor)) return { status: 400, erro: "Valor inválido" };
+  const todas = JSON.parse(JSON.stringify(escalas()));
+  todas[mes] ||= {};
+  todas[mes][funcId] ||= {};
+  if (valor) todas[mes][funcId][data] = valor;
+  else delete todas[mes][funcId][data];
+  gravar("escalas", todas);
+  auditar(quem, "alterou escala", `${funcId} ${data} → ${valor || "(vazio)"}`);
+  return { ok: true };
+}
+
+/* ---------------------------- apuração ---------------------------- */
+
+const cacheBanco = new Map();
+
+function paraMotor(p) {
+  // sem admissão informada, não se cobra falta de antes do cadastro
+  return { ...p, admissao: p.admissao || (p.criadoEm || "").slice(0, 10) };
+}
+
+function apurarSimples(p, mes, saldoAnterior) {
+  const c = config();
+  return apurarMes({
+    func: p, mes, escalaMes: (escalas()[mes] || {})[p.id] || {},
+    registros: [...registrosValidos(U.mesAnterior(mes)), ...registrosValidos(mes)].filter((r) => r.funcId === p.id),
+    ocorrencias: ocorrenciasDe(p.id), feriados: feriadosDoMes(mes, c), config: c, saldoAnterior, ate: U.dataStr(),
+  });
+}
+
+function saldoBancoAntes(p, mes) {
+  const chave = `${p.id}|${mes}|${versao}`;
+  if (cacheBanco.has(chave)) return cacheBanco.get(chave);
+  const ini = String(p.saldoInicialBanco || "00:00").trim();
+  let saldo = (ini.startsWith("-") ? -1 : 1) * (U.hm2min(ini.replace("-", "")) || 0);
+  let m = (p.inicioBanco || p.admissao || "").slice(0, 7), guarda = 0;
+  if (!/^\d{4}-\d{2}$/.test(m)) m = mes;
+  while (m < mes && guarda++ < 60) {
+    saldo += apurarSimples(p, m, 0).banco.saldoMes;
+    m = U.proximoMes(m);
+  }
+  if (cacheBanco.size > 2000) cacheBanco.clear();
+  cacheBanco.set(chave, saldo);
+  return saldo;
+}
+
+function apurar(pessoa, mes) {
+  const p = paraMotor(pessoa);
+  return apurarSimples(p, mes, saldoBancoAntes(p, mes));
+}
+
+function salvarConfig(c, quem) {
+  const limpo = { ...c };
+  const nums = ["toleranciaMarcacao", "toleranciaDia", "limiteAtrasosAssiduidade", "dsrDiasPorSemanaComFalta", "domingoFolgaACadaSemanas", "maxDiasSeguidos", "adicionalNoturnoPct"];
+  for (const k of nums) if (k in limpo) limpo[k] = Number(limpo[k]);
+  const permitidas = new Set(Object.keys(CONFIG_PADRAO));
+  for (const k of Object.keys(limpo)) if (!permitidas.has(k)) delete limpo[k];
+  gravar("config", { ...ler("config", {}), ...limpo });
+  auditar(quem, "alterou configurações do ponto", Object.keys(limpo).join(", "));
+  return config();
+}
+
+
+/* ---------------------------- advertências ---------------------------- */
+
+/**
+ * ADVERTÊNCIAS E SUSPENSÕES.
+ *
+ * A CLT não tem uma lista fechada de punições, mas a Justiça do Trabalho cobra
+ * quatro coisas antes de aceitar uma — e é nelas que a empresa perde processo:
+ *
+ *   GRADAÇÃO     verbal → escrita → suspensão → justa causa. Pular etapa para
+ *                falta leve vira "punição desproporcional".
+ *   IMEDIATIDADE aplicar logo depois de saber do fato. Punir semanas depois é
+ *                lido como "perdão tácito". Por isso o aviso acima de 30 dias.
+ *   UMA PUNIÇÃO  o mesmo fato não pode ser punido duas vezes (non bis in idem).
+ *   PROVA        termo assinado; se a pessoa recusar, duas testemunhas assinam.
+ *
+ * SUSPENSÃO: no máximo 30 dias seguidos (art. 474 — passar disso é rescisão
+ * injusta). Os dias viram uma ocorrência `suspensao`, e o fechamento os trata
+ * como dia não pago que tira o DSR da semana e a assiduidade.
+ *
+ * Nada se apaga: anular exige motivo, fica na auditoria e devolve os dias de
+ * suspensão.
+ */
+const TIPOS_ADVERTENCIA = {
+  verbal: "Advertência verbal (registrada)",
+  escrita: "Advertência escrita",
+  suspensao: "Suspensão disciplinar",
+};
+const MOTIVOS_ADVERTENCIA = [
+  "Atraso",
+  "Falta injustificada",
+  "Saída antecipada sem autorização",
+  "Não registrou o ponto",
+  "Uso de celular durante o serviço",
+  "Uniforme ou higiene fora da norma",
+  "Descumprimento de procedimento (boas práticas / segurança)",
+  "Mau atendimento ao cliente",
+  "Insubordinação",
+  "Desrespeito a colega ou superior",
+  "Outro",
+];
+const ENQUADRAMENTOS = {
+  "": "—",
+  b: "art. 482, b — incontinência de conduta ou mau procedimento",
+  e: "art. 482, e — desídia no desempenho das funções",
+  h: "art. 482, h — ato de indisciplina ou de insubordinação",
+  j: "art. 482, j — ato lesivo da honra ou da boa fama no serviço",
+};
+
+const advertenciasTodas = () => ler("advertencias", []);
+
+function listarAdvertencias({ funcId, mes } = {}) {
+  let l = advertenciasTodas();
+  if (funcId) l = l.filter((a) => a.funcId === funcId);
+  if (mes) l = l.filter((a) => (a.dataFato || "").slice(0, 7) === mes || (a.aplicadaEm || "").slice(0, 7) === mes);
+  return l.slice().sort((a, b) => (b.dataFato + b.criadoEm).localeCompare(a.dataFato + a.criadoEm));
+}
+
+/** Histórico dos últimos 12 meses e o próximo passo da gradação. */
+function historicoAdvertencias(funcId, ate = U.dataStr()) {
+  const desde = U.addDias(ate, -365);
+  const validas = advertenciasTodas().filter((a) => a.funcId === funcId && !a.anulada && a.dataFato >= desde && a.dataFato <= ate);
+  const conta = { verbal: 0, escrita: 0, suspensao: 0, diasSuspensao: 0 };
+  for (const a of validas) {
+    conta[a.tipo]++;
+    if (a.tipo === "suspensao") conta.diasSuspensao += a.dias || 0;
+  }
+  let sugestao;
+  if (conta.suspensao >= 2) sugestao = "Já houve 2 ou mais suspensões em 12 meses: avalie com o advogado (justa causa exige falta grave e histórico bem documentado).";
+  else if (conta.suspensao === 1) sugestao = "Próximo passo: suspensão mais longa (ex.: 3 dias).";
+  else if (conta.escrita >= 2) sugestao = "Próximo passo: suspensão de 1 dia.";
+  else if (conta.escrita === 1 || conta.verbal >= 2) sugestao = "Próximo passo: advertência escrita.";
+  else if (conta.verbal === 1) sugestao = "Próximo passo: advertência escrita.";
+  else sugestao = "Sem histórico: comece pela advertência verbal (registrada), salvo falta grave.";
+  return { ...conta, total: validas.length, sugestao };
+}
+
+function criarAdvertencia(d, pessoa, quem) {
+  const tipo = String(d.tipo || "");
+  if (!TIPOS_ADVERTENCIA[tipo]) return { status: 400, erro: "Escolha o tipo: verbal, escrita ou suspensão" };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d.dataFato || "")) return { status: 400, erro: "Informe a data do fato" };
+  const hoje = U.dataStr();
+  if (d.dataFato > hoje) return { status: 400, erro: "A data do fato não pode ser no futuro" };
+  const motivo = String(d.motivo || "").trim().slice(0, 120);
+  if (!motivo) return { status: 400, erro: "Escolha o motivo" };
+  const descricao = String(d.descricao || "").trim();
+  if (descricao.length < 10) return { status: 400, erro: "Descreva o que aconteceu (o termo precisa do fato concreto: o quê, quando, onde)" };
+  const nova = {
+    id: crypto.randomBytes(8).toString("hex"),
+    numero: advertenciasTodas().reduce((m, a) => Math.max(m, a.numero || 0), 0) + 1,
+    funcId: pessoa.id,
+    nome: pessoa.nome,
+    matricula: pessoa.matricula || "",
+    cargo: pessoa.cargo || "",
+    tipo,
+    motivo,
+    descricao: descricao.slice(0, 2000),
+    enquadramento: ENQUADRAMENTOS[d.enquadramento] !== undefined ? d.enquadramento : "",
+    dataFato: d.dataFato,
+    aplicadaEm: hoje,
+    referencias: Array.isArray(d.referencias) ? d.referencias.filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)).slice(0, 31) : [],
+    status: "aguardando",
+    testemunhas: [],
+    criadoPor: quem,
+    criadoEm: new Date().toISOString(),
+  };
+  if (tipo === "suspensao") {
+    const dias = Math.round(Number(d.dias));
+    if (!(dias >= 1)) return { status: 400, erro: "Informe quantos dias de suspensão" };
+    if (dias > 30) return { status: 400, erro: "Suspensão de mais de 30 dias seguidos é rescisão injusta (CLT art. 474). Máximo: 30." };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d.inicio || "")) return { status: 400, erro: "Informe o primeiro dia da suspensão" };
+    if (d.inicio < d.dataFato) return { status: 400, erro: "A suspensão não pode começar antes do fato" };
+    nova.dias = dias;
+    nova.inicio = d.inicio;
+    nova.fim = U.addDias(d.inicio, dias - 1);
+    const choque = advertenciasTodas().find((a) => !a.anulada && a.funcId === pessoa.id && a.tipo === "suspensao" && a.inicio <= nova.fim && a.fim >= nova.inicio);
+    if (choque) {
+      const br = (x) => x.split("-").reverse().join("/");
+      return { status: 400, erro: `${pessoa.nome} já está suspenso(a) de ${br(choque.inicio)} a ${br(choque.fim)} (advertência nº ${choque.numero}). Escolha outros dias.` };
+    }
+  }
+  // o mesmo fato não se pune duas vezes
+  const repetida = advertenciasTodas().find((a) => !a.anulada && a.funcId === pessoa.id && a.dataFato === nova.dataFato && a.motivo === nova.motivo);
+  if (repetida && !d.confirmarMesmoFato) {
+    return { status: 409, erro: `Já existe a advertência nº ${repetida.numero} para ${pessoa.nome} pelo mesmo motivo em ${nova.dataFato.split("-").reverse().join("/")}. O mesmo fato não pode ser punido duas vezes.` };
+  }
+  const dias = Math.round((new Date(hoje) - new Date(nova.dataFato)) / 86400000);
+  nova.avisos = [];
+  if (dias > 30) nova.avisos.push(`Aplicada ${dias} dias depois do fato: sem imediatidade, a punição pode ser anulada como perdão tácito.`);
+
+  if (tipo === "suspensao") {
+    const oc = lancarOcorrencia({ funcId: pessoa.id, tipo: "suspensao", dataIni: nova.inicio, dataFim: nova.fim, obs: `Advertência nº ${nova.numero} — ${motivo}` }, quem);
+    if (oc.erro) return oc;
+    nova.ocorrenciaId = oc.ocorrencia.id;
+  }
+  gravar("advertencias", [...advertenciasTodas(), nova]);
+  auditar(quem, "aplicou advertência", `nº ${nova.numero} ${TIPOS_ADVERTENCIA[tipo]} — ${pessoa.nome} — ${motivo} (${nova.dataFato})${nova.dias ? ` ${nova.dias} dia(s)` : ""}`);
+  return { advertencia: nova };
+}
+
+function registrarCiencia(id, d, quem) {
+  const l = advertenciasTodas().map((a) => ({ ...a }));
+  const a = l.find((x) => x.id === id);
+  if (!a) return { status: 404, erro: "Advertência não encontrada" };
+  if (a.anulada) return { status: 400, erro: "Essa advertência foi anulada" };
+  if (d.status === "assinada") {
+    a.status = "assinada";
+    a.testemunhas = [];
+  } else if (d.status === "recusou") {
+    const t = (Array.isArray(d.testemunhas) ? d.testemunhas : []).map((x) => String(x || "").trim()).filter(Boolean);
+    if (t.length < 2) return { status: 400, erro: "Recusa de assinatura precisa de duas testemunhas (nome completo)" };
+    a.status = "recusou";
+    a.testemunhas = t.slice(0, 2);
+  } else if (d.status === "aguardando") {
+    a.status = "aguardando";
+    a.testemunhas = [];
+  } else return { status: 400, erro: "Situação inválida" };
+  a.cienciaEm = /^\d{4}-\d{2}-\d{2}$/.test(d.data || "") ? d.data : U.dataStr();
+  a.cienciaRegistradaPor = quem;
+  gravar("advertencias", l);
+  auditar(quem, "registrou ciência de advertência", `nº ${a.numero} ${a.nome}: ${a.status}${a.testemunhas.length ? " — testemunhas " + a.testemunhas.join(", ") : ""}`);
+  return { advertencia: a };
+}
+
+function anularAdvertencia(id, motivo, quem) {
+  if (!motivo || String(motivo).trim().length < 5) return { status: 400, erro: "Informe o motivo da anulação (obrigatório)" };
+  const l = advertenciasTodas().map((a) => ({ ...a }));
+  const a = l.find((x) => x.id === id);
+  if (!a) return { status: 404, erro: "Advertência não encontrada" };
+  if (a.anulada) return { status: 400, erro: "Já está anulada" };
+  a.anulada = { motivo: String(motivo).trim(), por: quem, em: new Date().toISOString() };
+  if (a.ocorrenciaId) removerOcorrencia(a.ocorrenciaId, quem);
+  gravar("advertencias", l);
+  auditar(quem, "anulou advertência", `nº ${a.numero} ${a.nome} — ${motivo}`);
+  return { ok: true };
+}
+
+/** Faltas e atrasos do mês que ainda não têm advertência. */
+function sugestoesAdvertencia(pessoasComFicha, mes) {
+  const feitas = new Set(advertenciasTodas().filter((a) => !a.anulada).flatMap((a) => [a.dataFato, ...(a.referencias || [])].map((d) => a.funcId + "|" + d)));
+  const out = [];
+  for (const p of pessoasComFicha) {
+    const r = apurar(p, mes);
+    for (const d of r.dias) {
+      const chave = p.id + "|" + d.data;
+      if (feitas.has(chave)) continue;
+      if (d.status === "FALTA") out.push({ funcId: p.id, nome: p.nome, data: d.data, motivo: "Falta injustificada", detalhe: "não compareceu e não há atestado" });
+      else if (d.atraso) out.push({ funcId: p.id, nome: p.nome, data: d.data, motivo: "Atraso", detalhe: `chegou ${d.atraso} min atrasado` });
+      else if (d.saidaAntecipada) out.push({ funcId: p.id, nome: p.nome, data: d.data, motivo: "Saída antecipada sem autorização", detalhe: `saiu ${d.saidaAntecipada} min antes` });
+      else if (d.alertas.some((x) => x.startsWith("Marcação incompleta"))) out.push({ funcId: p.id, nome: p.nome, data: d.data, motivo: "Não registrou o ponto", detalhe: "marcação incompleta" });
+    }
+  }
+  return out.sort((a, b) => b.data.localeCompare(a.data));
+}
+
+/* ---------------------------- crachás (QR) ---------------------------- */
+
+/**
+ * CRACHÁ COM QR PARA O POSTO DE PONTO.
+ *
+ * O QR NÃO carrega o código de acesso da pessoa: ele carrega um segredo
+ * próprio do crachá (`CFPONTO1:` + 20 hexa). Assim, crachá perdido se resolve
+ * gerando outro — o antigo para de funcionar na hora — sem trocar o login de
+ * ninguém. E quem fotografa o crachá de um colega não ganha acesso ao sistema:
+ * no máximo bate um ponto que sai com a FOTO de quem estava na frente da câmera.
+ */
+const PREFIXO_CRACHA = "CFPONTO1";
+const crachas = () => ler("crachas", {});
+
+function tokenDoCracha(funcId, { novo = false, quem = "" } = {}) {
+  const todos = { ...crachas() };
+  if (!todos[funcId] || novo) {
+    todos[funcId] = { token: crypto.randomBytes(10).toString("hex"), criadoEm: new Date().toISOString(), versao: ((todos[funcId] || {}).versao || 0) + 1 };
+    gravar("crachas", todos);
+    if (novo) auditar(quem, "gerou novo crachá", `${funcId} — o crachá anterior deixou de valer`);
+  }
+  return todos[funcId];
+}
+const conteudoDoCracha = (funcId) => `${PREFIXO_CRACHA}:${tokenDoCracha(funcId).token}`;
+
+/** Aceita o que o leitor entregar: com ou sem prefixo, e com o separador trocado (teclado ABNT). */
+function funcIdDoCracha(lido) {
+  const m = String(lido || "").trim().match(/^(?:CFPONTO1.?)?([0-9a-f]{20})$/i);
+  if (!m) return null;
+  const token = m[1].toLowerCase();
+  const achado = Object.entries(crachas()).find(([, c]) => c.token === token);
+  return achado ? achado[0] : null;
+}
+
+const auditoria = (mes) => ler("auditoria/" + mes, []).slice().reverse();
+
+module.exports = {
+  configurar, config, salvarConfig, comFicha, salvarFicha, fichas,
+  estadoDe, baterPonto, caminhoFoto, incluirMarcacao, propoeAjuste, ajustesPendentesDe, listarAjustes, cancelarAjuste, aceitarAjuste, desconsiderar, listarRegistros, integridade,
+  lancarOcorrencia, removerOcorrencia, listarOcorrencias, ocorrenciasDe,
+  verEscala, gerar, limparEscala, mudarDia, apurar, auditoria,
+  listarAdvertencias, historicoAdvertencias, criarAdvertencia, registrarCiencia, anularAdvertencia, sugestoesAdvertencia,
+  TIPOS_ADVERTENCIA, MOTIVOS_ADVERTENCIA, ENQUADRAMENTOS,
+  tokenDoCracha, conteudoDoCracha, funcIdDoCracha,
+  NOME_TIPO, PROXIMAS, OCORRENCIAS, FICHA_PADRAO,
+};

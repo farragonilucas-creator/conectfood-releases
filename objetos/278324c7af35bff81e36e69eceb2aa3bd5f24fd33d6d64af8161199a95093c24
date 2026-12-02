@@ -1,0 +1,160 @@
+"use strict";
+
+/**
+ * POSTO DE SAÍDA — o tablet na porta da câmara.
+ *
+ * A tela de Saída que já existe é uma aba do sistema: a pessoa entra com o
+ * código dela, navega até a aba e bipa. Na prática isso não acontece. Quem está
+ * carregando caixa não para para fazer login, e um controle que depende disso é
+ * burlado no primeiro dia corrido — o que é pior que não ter controle nenhum,
+ * porque dá a impressão de que os números estão certos.
+ *
+ * O posto resolve isso separando duas identidades que sempre foram tratadas como
+ * uma só:
+ *
+ *   O APARELHO  se identifica por uma CHAVE, uma vez, e nunca mais. Fica ligado,
+ *               logado, na tela de saída, para sempre. Sem sessão que expira,
+ *               sem alguém para digitar código às seis da manhã.
+ *
+ *   A PESSOA    se identifica por uma MATRÍCULA de 3 dígitos, na hora de pegar.
+ *               Digita, bipa o que vai levar, pronto. Passou um minuto parado, a
+ *               tela volta a perguntar quem é — senão o próximo item entra no
+ *               nome de quem passou antes.
+ *
+ * A matrícula NÃO é senha e não precisa ser secreta. É crachá. Ela não abre nada:
+ * o posto só sabe fazer uma coisa, dar baixa. Se alguém digitar o número de
+ * outro, o estrago é uma baixa mal atribuída — não acesso ao sistema. É por isso
+ * que ela pode ter 3 dígitos e ser digitada à vista de todos, enquanto o código
+ * de entrada tem de 4 a 8 e não pode.
+ *
+ * (Os dois nunca se confundem: matrícula tem exatamente 3 dígitos, código de
+ * entrada tem no mínimo 4. Um não vira o outro por acidente.)
+ */
+
+const { num, texto } = require("./util");
+
+/* ------------------------------ Matrícula ------------------------------ */
+
+/**
+ * Matrícula nova: 6 dígitos, gerada pelo sistema. Matrícula antiga (3 dígitos,
+ * de 101 a 999) continua valendo para quem já tem uma — só não se gera mais.
+ */
+const MATRICULA_NOVA = /^\d{6}$/;
+const MATRICULA_ANTIGA = /^\d{3}$/;
+const PRIMEIRA_MATRICULA = 100001;
+const ULTIMA_MATRICULA = 999999;
+const PRIMEIRA_ANTIGA = 101;
+const ULTIMA_ANTIGA = 999;
+
+/**
+ * A FAIXA TAMBÉM VALE, e não só o formato.
+ *
+ * Isto conferia apenas "três dígitos", enquanto a mensagem de erro dizia "de
+ * 101 a 999" e o gerador automático nunca produzia nada fora dessa faixa. O
+ * resultado era o sistema aceitar 099 ou 000 depois de anunciar que não
+ * aceitaria — a mesma classe de defeito do seletor de cargo que não
+ * selecionava nada: o sistema diz uma coisa e faz outra.
+ *
+ * Só afeta o que entra daqui para a frente; quem já tem um número fora da
+ * faixa continua sendo encontrado normalmente, porque a busca compara texto.
+ */
+function matriculaValida(valor) {
+  const limpo = String(valor || "").trim();
+  if (!MATRICULA_NOVA.test(limpo)) return false;
+  const n = Number(limpo);
+  return n >= PRIMEIRA_MATRICULA && n <= ULTIMA_MATRICULA;
+}
+
+/** Aceita a matrícula nova E a antiga de 3 dígitos, para achar quem já tem uma. */
+function matriculaEncontravel(valor) {
+  const limpo = String(valor || "").trim();
+  if (MATRICULA_NOVA.test(limpo)) return matriculaValida(limpo);
+  if (!MATRICULA_ANTIGA.test(limpo)) return false;
+  const n = Number(limpo);
+  return n >= PRIMEIRA_ANTIGA && n <= ULTIMA_ANTIGA;
+}
+
+/**
+ * A próxima matrícula livre.
+ *
+ * Existe para o cadastro não virar mais uma decisão. Ninguém quer escolher
+ * número de crachá; quer cadastrar a pessoa e seguir. Quem faz questão de um
+ * número específico ainda pode digitar.
+ */
+function proximaMatricula(funcionarios = []) {
+  const usadas = new Set(funcionarios.map((f) => texto(f.matricula)));
+  for (let n = PRIMEIRA_MATRICULA; n <= ULTIMA_MATRICULA; n += 1) {
+    const candidata = String(n);
+    if (!usadas.has(candidata)) return candidata;
+  }
+  return null;
+}
+
+/**
+ * Quem é esta matrícula.
+ *
+ * Só gente ATIVA. Desativar alguém tem que tirar o crachá dela do posto na
+ * mesma hora — senão a saída continuaria sendo registrada no nome de quem já
+ * não trabalha ali, e o registro deixaria de valer como prova de nada.
+ */
+function acharPorMatricula(funcionarios = [], valor) {
+  const procurada = texto(valor);
+  if (!matriculaEncontravel(procurada)) return null;
+  return (
+    funcionarios.find((f) => f.ativo !== false && texto(f.matricula) === procurada) || null
+  );
+}
+
+/* --------------------------- Hora da bipada --------------------------- */
+
+/**
+ * Quando o tablet ficou sem internet, a bipada aconteceu às 14h32 e só chega ao
+ * servidor às 15h10. O registro tem que dizer 14h32 — a hora do serviço, não a
+ * hora em que a rede voltou. Senão o relatório de saída fica com um pico falso
+ * na hora em que o wi-fi voltou, e some o movimento real.
+ *
+ * Mas a hora vem de um aparelho, e relógio de aparelho erra (e pode ser mexido).
+ * Então ela é ACEITA COM LIMITE:
+ *
+ *   - no futuro, nunca. Relógio adiantado gravaria saída que ainda não houve.
+ *   - muito velha, nunca. Um tablet esquecido ligado com fila de semanas
+ *     despejaria movimento antigo em cima de um período já fechado e conferido.
+ *
+ * Fora do limite, vale a hora do servidor. É melhor um horário aproximado e
+ * honesto do que um horário exato e impossível.
+ */
+const HORAS_DE_ATRASO_ACEITAS = 24;
+
+function horaDaBipada(informada, agoraISO) {
+  const agoraMs = new Date(agoraISO).getTime();
+  const quando = texto(informada);
+  if (!quando) return { quando: agoraISO, ajustada: false };
+
+  const ms = new Date(quando).getTime();
+  if (!Number.isFinite(ms)) return { quando: agoraISO, ajustada: true };
+  if (ms > agoraMs) return { quando: agoraISO, ajustada: true };
+  if (agoraMs - ms > HORAS_DE_ATRASO_ACEITAS * 3600 * 1000) {
+    return { quando: agoraISO, ajustada: true };
+  }
+  return { quando: new Date(ms).toISOString(), ajustada: false };
+}
+
+/* ------------------------------ Atraso ------------------------------ */
+
+/** Quanto tempo a bipada esperou na fila do tablet, em minutos. Para a tela avisar. */
+function minutosDeEspera(quando, agoraISO) {
+  const ms = new Date(agoraISO).getTime() - new Date(quando).getTime();
+  return Math.max(0, Math.round(num(ms) / 60000));
+}
+
+module.exports = {
+  MATRICULA_NOVA,
+  MATRICULA_ANTIGA,
+  HORAS_DE_ATRASO_ACEITAS,
+  matriculaValida,
+  matriculaEncontravel,
+  proximaMatricula,
+  acharPorMatricula,
+  horaDaBipada,
+  minutosDeEspera,
+};

@@ -1,0 +1,353 @@
+import { api } from "../api.js";
+import { estado, ehAdmin } from "../state.js";
+import { recarregar } from "../bus.js";
+import { el, esc, brl, qtdBR, CONSERVACOES, toast } from "../util.js";
+
+let editandoId = null;
+let conservacaoEscolhida = "refrigerado";
+let mostrarInativos = false;
+let inativos = [];
+
+// Mesma lista de src/routes/produtos.js. Só peso e volume: tudo aqui se pesa ou se mede.
+const UNIDADES = ["kg", "g", "l", "ml"];
+
+function vazio() {
+  return {
+    nome: "", categoriaId: "", localId: "", conservacao: "refrigerado", fornecedorId: "", unidade: "kg",
+    validadeOriginalDias: 7, validadeManipuladaDias: 3, sif: "", estoqueMinimo: 0,
+    porcoesPadrao: [],
+  };
+}
+
+export async function render() {
+  const alvo = el("tab-produtos");
+  const editando = estado.produtos.find((p) => p.id === editandoId);
+  const f = editando || vazio();
+  conservacaoEscolhida = f.conservacao;
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h2 class="section">📦 ${editando ? "Editar produto" : "Novo produto"}</h2>
+        <div class="card">
+          <label class="field"><span>Nome do produto</span>
+            <input id="p_nome" value="${esc(f.nome)}" placeholder="Ex: Filé mignon"/></label>
+          <div class="row2">
+            <label class="field"><span>Categoria</span>
+              <div class="campo-com-botao">
+                <select id="p_categoria">
+                  <option value="">— sem categoria —</option>
+                  ${estado.categorias.map((c) =>
+                    `<option value="${c.id}" ${f.categoriaId === c.id ? "selected" : ""}>${esc(c.nome)}</option>`
+                  ).join("")}
+                </select>
+                <button type="button" class="btn btn-outline btn-sm" id="p_novaCategoria" title="Cadastrar categoria">＋</button>
+              </div>
+            </label>
+            <label class="field"><span>Fornecedor</span>
+              <div class="campo-com-botao">
+                <select id="p_fornecedor">
+                  <option value="">— sem fornecedor —</option>
+                  ${estado.fornecedores.map((x) =>
+                    `<option value="${x.id}" ${f.fornecedorId === x.id ? "selected" : ""}>${esc(x.nome)}</option>`
+                  ).join("")}
+                </select>
+                <button type="button" class="btn btn-outline btn-sm" id="p_novoFornecedor" title="Cadastrar fornecedor">＋</button>
+              </div>
+            </label>
+          </div>
+          <label class="field">
+            <span>Onde costuma ficar guardado</span>
+            <select id="p_local">
+              <option value="">— escolher na hora do lançamento —</option>
+              ${estado.locais.map((l) =>
+                `<option value="${l.id}" ${f.localId === l.id ? "selected" : ""}>${esc(l.nome)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <div class="subtle" style="margin:-6px 0 12px;font-size:12px;">
+            É só o padrão: no recebimento ele já vem escolhido e dá para trocar quando
+            for exceção. O local de verdade fica em cada etiqueta, e muda quando o item
+            é movido — por isso o mesmo produto pode estar em duas salas ao mesmo tempo.
+          </div>
+          <label class="field"><span>Método de conservação</span>
+            <div class="conserv-group" id="grupoConservacao">
+              ${CONSERVACOES.map((c) =>
+                `<div class="conserv-btn ${f.conservacao === c.id ? "active" : ""}" data-cons="${c.id}">${c.icon}<br/>${c.label}</div>`
+              ).join("")}
+            </div>
+          </label>
+          <div class="row3">
+            <label class="field"><span>Unidade</span>
+              <select id="p_unidade">${UNIDADES.map((u) => `<option ${f.unidade === u ? "selected" : ""}>${u}</option>`).join("")}</select>
+            </label>
+            <label class="field"><span>Validade original (dias)</span>
+              <input id="p_valOrig" type="number" min="0" value="${f.validadeOriginalDias}"/></label>
+            <label class="field"><span>Após aberto (dias)</span>
+              <input id="p_valManip" type="number" min="0" value="${f.validadeManipuladaDias}"/></label>
+          </div>
+          <div class="row2">
+            <label class="field"><span>SIF (opcional)</span><input id="p_sif" value="${esc(f.sif)}"/></label>
+            <label class="field"><span>Estoque mínimo</span>
+              <input id="p_estMin" type="number" min="0" step="any" value="${f.estoqueMinimo}"/></label>
+          </div>
+          <!--
+            OS TAMANHOS DE PORÇÃO DA CASA.
+
+            O filé sai em 120, 180 e 400 g porque são os pratos do cardápio.
+            Cadastrando aqui, a tela de porcionamento já abre com os tamanhos
+            certos e ninguém digita peso na correria — que é exatamente onde
+            nasce o erro de vírgula que transforma 180 g em 1,8 kg.
+
+            Opcional: produto que não é porcionado simplesmente fica sem.
+          -->
+          <label class="field">
+            <span>Tamanhos de porção (opcional) — separados por vírgula, em ${
+              f.unidade === "kg" ? "gramas" : f.unidade
+            }</span>
+            <input id="p_porcoes" placeholder="ex: 120, 180, 400"
+                   value="${esc(
+                     (f.porcoesPadrao || [])
+                       .map((t) => (f.unidade === "kg" ? Math.round(Number(t.pesoCada) * 1000) : t.pesoCada))
+                       .join(", ")
+                   )}"/>
+          </label>
+          <div class="subtle" style="margin:-8px 0 14px;">
+            Aparecem prontos no porcionamento. Lá dá para acrescentar outro tamanho ou uma
+            porção avulsa quando precisar parar no meio do corte.
+          </div>
+
+          <div id="p_msg"></div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-primary" id="p_salvar">＋ ${editando ? "Salvar alterações" : "Cadastrar produto"}</button>
+            ${editando ? `<button type="button" class="btn btn-ghost" id="p_cancelar">✕</button>` : ""}
+          </div>
+          <div class="subtle" style="margin-top:10px;">
+            Estoque e custo médio não se editam à mão — eles vêm do recebimento e da contagem.
+          </div>
+        </div>
+
+        <h3 class="section" style="font-size:13px;color:var(--muted);text-transform:uppercase;margin-top:24px;">Registrar perda / descarte</h3>
+        <div class="card">
+          <label class="field"><span>Produto</span>
+            <select id="pd_produto">
+              ${estado.produtos.map((p) => `<option value="${p.id}">${esc(p.nome)} — ${qtdBR(p.estoqueAtual)} ${esc(p.unidade)}</option>`).join("")}
+            </select>
+          </label>
+          <div class="row2">
+            <label class="field"><span>Quantidade perdida</span><input id="pd_qtd" type="number" min="0" step="any" placeholder="0"/></label>
+            <label class="field"><span>Motivo</span>
+              <select id="pd_motivo">
+                <option>Vencido</option><option>Estragado</option><option>Queda / quebra</option>
+                <option>Erro de produção</option><option>Consumo interno</option><option>Outro</option>
+              </select>
+            </label>
+          </div>
+          <div id="pd_msg"></div>
+          <button type="button" class="btn btn-outline" id="pd_salvar">Registrar perda</button>
+        </div>
+      </div>
+
+      <div>
+        <h2 class="section">Catálogo (${estado.produtos.length})</h2>
+        <div class="toolbar">
+          <button type="button" class="chip ${mostrarInativos ? "active" : ""}" id="p_inativos">
+            ${mostrarInativos ? "✓ " : ""}mostrar desativados
+          </button>
+        </div>
+        <div id="listaProdutos" style="max-height:620px;overflow-y:auto;">
+          ${estado.produtos.length === 0 ? `<div class="empty">Nenhum produto cadastrado ainda.</div>` :
+            estado.produtos.map((p) => linhaProduto(p, false)).join("")}
+          ${mostrarInativos && inativos.length > 0 ? `
+            <div class="subtle" style="margin:14px 0 8px;">DESATIVADOS (${inativos.length})</div>
+            ${inativos.map((p) => linhaProduto(p, true)).join("")}` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+
+  alvo.querySelectorAll("#grupoConservacao .conserv-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      conservacaoEscolhida = b.dataset.cons;
+      alvo.querySelectorAll("#grupoConservacao .conserv-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+    })
+  );
+
+  el("p_salvar").addEventListener("click", () => salvar(el("p_salvar")));
+  el("p_novaCategoria").addEventListener("click", () => cadastrarRapido("categorias", "categoria"));
+  el("p_novoFornecedor").addEventListener("click", () => cadastrarRapido("fornecedores", "fornecedor"));
+  const cancelar = el("p_cancelar");
+  if (cancelar) cancelar.addEventListener("click", () => { editandoId = null; render(); });
+
+  el("p_inativos").addEventListener("click", async () => {
+    mostrarInativos = !mostrarInativos;
+    if (mostrarInativos) {
+      try {
+        const todos = await api.get("/api/products?inativos=1");
+        inativos = todos.filter((p) => p.ativo === false);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }
+    render();
+  });
+
+  alvo.querySelectorAll("[data-editar]").forEach((b) =>
+    b.addEventListener("click", () => { editandoId = b.dataset.editar; render(); window.scrollTo({ top: 0, behavior: "smooth" }); })
+  );
+  alvo.querySelectorAll("[data-desativar]").forEach((b) => b.addEventListener("click", () => desativar(b)));
+  alvo.querySelectorAll("[data-reativar]").forEach((b) => b.addEventListener("click", () => reativar(b)));
+
+  el("pd_salvar").addEventListener("click", () => registrarPerda(el("pd_salvar")));
+}
+
+/**
+ * A linha do produto mostra os DOIS números quando eles divergem.
+ *
+ * O etiquetado é a verdade do estoque — unidades identificadas que existem. O lançado
+ * é o que o sistema calculou pelos recebimentos e baixas. Quando batem, mostra um só;
+ * quando divergem, mostrar os dois é o que transforma a diferença em informação em
+ * vez de deixá-la escondida até a contagem.
+ */
+function linhaProduto(p, desativado) {
+  const cons = CONSERVACOES.find((c) => c.id === p.conservacao);
+  const etiquetado = Number(p.estoqueEtiquetado ?? 0);
+  const lancado = Number(p.estoqueLancado ?? p.estoqueAtual ?? 0);
+  const valor = Number(p.valorEtiquetado ?? etiquetado * Number(p.custoMedio || 0));
+  const abaixoMinimo = etiquetado <= Number(p.estoqueMinimo || 0);
+  const divergente = Math.abs(etiquetado - lancado) > 0.0005;
+
+  return `<div class="plain-row ${desativado ? "off" : ""}">
+    <div>
+      <div class="name">${esc(p.nome)} ${desativado ? `<span class="badge badge-off">desativado</span>` : ""}
+        ${p.semEtiqueta ? `<span class="badge" style="background:var(--vencida-bg);color:var(--vencida-c);"
+           title="Tem saldo lançado mas nenhuma etiqueta. Pelo critério do sistema, vale zero.">sem etiqueta</span>` : ""}</div>
+      <div class="meta">
+        ${cons ? `${cons.icon} ${cons.label}` : ""} ·
+        <span class="${abaixoMinimo && !desativado ? "neg" : ""}"
+          title="Soma das etiquetas em circulação">estoque ${qtdBR(etiquetado)} ${esc(p.unidade)}</span> ·
+        ${brl(valor)}${p.custoMedio > 0 ? ` <span class="subtle">(${brl(p.custoMedio)}/${esc(p.unidade)})</span>` : ""}
+        ${divergente
+          ? ` · <span class="subtle" title="O sistema calculou ${qtdBR(lancado)} pelos lançamentos. A diferença é o que saiu (ou entrou) sem etiqueta.">
+               lançado ${qtdBR(lancado)}</span>`
+          : ""}
+      </div>
+    </div>
+    <div style="display:flex;gap:4px;">
+      ${desativado
+        ? (ehAdmin() ? `<button type="button" class="icon-btn" data-reativar="${p.id}" style="font-size:11px;">reativar</button>` : "")
+        : `<button type="button" class="icon-btn" data-editar="${p.id}" style="font-size:11px;">editar</button>
+           ${ehAdmin() ? `<button type="button" class="icon-btn danger" data-desativar="${p.id}" title="Desativar">🗑</button>` : ""}`}
+    </div>
+  </div>`;
+}
+
+async function salvar(botao) {
+  const dados = {
+    nome: el("p_nome").value.trim(),
+    categoriaId: el("p_categoria").value,
+    localId: el("p_local").value,
+    fornecedorId: el("p_fornecedor").value,
+    conservacao: conservacaoEscolhida,
+    unidade: el("p_unidade").value,
+    validadeOriginalDias: Number(el("p_valOrig").value || 0),
+    validadeManipuladaDias: Number(el("p_valManip").value || 0),
+    sif: el("p_sif").value.trim(),
+    estoqueMinimo: Number(el("p_estMin").value || 0),
+    /**
+     * "120, 180, 400" vira a lista de tamanhos. A tela fala em gramas e o
+     * sistema guarda em quilos — a conversão fica num lugar só, aqui.
+     */
+    porcoesPadrao: (el("p_porcoes").value || "")
+      .split(/[,;]/)
+      .map((t) => Number(String(t).trim().replace(",", ".")))
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .map((n) => ({ nome: "", pesoCada: el("p_unidade").value === "kg" ? n / 1000 : n })),
+  };
+  if (!dados.nome) {
+    el("p_msg").innerHTML = `<div class="msg error">Informe o nome do produto.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  try {
+    if (editandoId) await api.put(`/api/products/${editandoId}`, dados);
+    else await api.post("/api/products", dados);
+    editandoId = null;
+    await recarregar();
+    toast("Produto salvo.");
+  } catch (err) {
+    el("p_msg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+async function desativar(botao) {
+  const produto = estado.produtos.find((p) => p.id === botao.dataset.desativar);
+  if (!confirm(`Desativar ${produto.nome}?\n\nEle sai das listas mas o histórico de recebimentos, etiquetas e contagens é preservado.`)) return;
+  botao.disabled = true;
+  try {
+    await api.del(`/api/products/${botao.dataset.desativar}`);
+    if (mostrarInativos) inativos = [...inativos, { ...produto, ativo: false }];
+    await recarregar();
+    toast("Produto desativado.");
+  } catch (err) {
+    toast(err.message, "error");
+    botao.disabled = false;
+  }
+}
+
+async function reativar(botao) {
+  botao.disabled = true;
+  try {
+    await api.post(`/api/products/${botao.dataset.reativar}/reativar`, {});
+    inativos = inativos.filter((p) => p.id !== botao.dataset.reativar);
+    await recarregar();
+    toast("Produto reativado.");
+  } catch (err) {
+    toast(err.message, "error");
+    botao.disabled = false;
+  }
+}
+
+async function registrarPerda(botao) {
+  const productId = el("pd_produto").value;
+  const quantidade = Number(el("pd_qtd").value);
+  const motivo = el("pd_motivo").value;
+  const msg = el("pd_msg");
+
+  if (!quantidade || quantidade <= 0) {
+    msg.innerHTML = `<div class="msg error">Informe a quantidade perdida.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  try {
+    const resposta = await api.post("/api/movimentacoes/perda", { productId, quantidade, motivo });
+    msg.innerHTML = "";
+    el("pd_qtd").value = "";
+    await recarregar();
+    toast(resposta.aviso || `Perda de ${brl(resposta.valorPerda)} registrada.`, resposta.aviso ? "warn" : "ok");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/**
+ * Cadastro rápido no meio do formulário do produto: quem está cadastrando um
+ * item novo e descobre que falta a categoria não precisa abandonar o que digitou.
+ */
+async function cadastrarRapido(qual, rotulo) {
+  const nome = prompt(`Nome da nova ${rotulo}:`);
+  if (!nome || !nome.trim()) return;
+  try {
+    const criado = await api.post(`/api/${qual}`, { nome: nome.trim() });
+    await recarregar();
+    // Deixa o item novo já escolhido no formulário
+    const campo = el(qual === "categorias" ? "p_categoria" : "p_fornecedor");
+    if (campo) campo.value = criado.id;
+    toast(`${rotulo[0].toUpperCase()}${rotulo.slice(1)} "${criado.nome}" cadastrada.`);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}

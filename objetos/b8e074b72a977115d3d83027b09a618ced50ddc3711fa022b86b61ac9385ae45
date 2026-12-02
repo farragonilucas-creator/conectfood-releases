@@ -1,0 +1,1080 @@
+/**
+ * ============================================================
+ *  SPEC.GO — fichas técnicas, página própria do ConectFOOD
+ * ============================================================
+ *
+ * Estrutura trazida do "Rito — Caderno Técnico Digital" (ver o comentário
+ * no topo de index.html para o que foi e o que não foi trazido). Esta
+ * versão fala com o backend REAL do Tag.go (src/routes/fichas.js) — nada
+ * aqui calcula custo ou preço sozinho; o servidor é quem calcula, a cada
+ * leitura, a partir do custoMedio real do insumo ("a conta que vale é a
+ * do servidor", mesma regra do resto do Tag.go).
+ *
+ * Por isso o formulário de edição mostra o custo "de quando a ficha foi
+ * aberta" — editar ingredientes na tela não recalcula o custo ao vivo
+ * (isso duplicaria servico/custoFicha.js aqui, e divergiria dele mais
+ * tarde). Salvar e reabrir é o que traz o número atualizado.
+ */
+
+import { api } from "../../js/api.js";
+import { el, esc, brl, dataHoraBR, toast } from "../../js/util.js";
+
+const LOG_ACAO_LABEL = {
+  ficha_criada: "Ficha criada",
+  ficha_editada: "Ficha editada",
+};
+
+let estado = {
+  usuario: null,
+  temProdutos: false,
+  produtos: [],
+  fichas: [],
+  custos: new Map(), // ficha.id -> { custo, custoPorPorcao, precificacao, produtoVinculado }
+  produtoVinculadoAtual: null,
+  fatorPadrao: 3,
+  editandoId: null,
+  selecionados: new Set(),
+  filtroTipo: "",
+  arrastandoId: null,
+};
+
+function pode(permissao) {
+  return Boolean(estado.usuario && (estado.usuario.permissoes || []).includes(permissao));
+}
+
+/* ============================================================
+   INÍCIO
+============================================================ */
+
+async function iniciar() {
+  if (!sessionStorage.getItem("taggo.token")) {
+    location.href = "/";
+    return;
+  }
+
+  el("botaoVoltarPlataforma").addEventListener("click", () => (location.href = "/"));
+  el("botaoSair").addEventListener("click", sair);
+  document.querySelectorAll(".aba").forEach((btn) => btn.addEventListener("click", () => mostrarView(btn.dataset.view)));
+
+  let sessao;
+  try {
+    sessao = await api.get("/api/sessao");
+  } catch {
+    location.href = "/";
+    return;
+  }
+  estado.usuario = sessao.user;
+  el("nomeUsuario").textContent = estado.usuario.nome || "";
+
+  if (!pode("fichas.ver")) {
+    mostrarBloqueio();
+    return;
+  }
+
+  el("botaoNovaFicha").hidden = !pode("fichas.editar");
+  wireFormulario();
+  wireFiltros();
+  wireSelecao();
+  wirePrecificacaoConfig();
+
+  try {
+    const resp = await api.get("/api/products");
+    estado.produtos = resp.products || resp || [];
+    estado.temProdutos = true;
+  } catch {
+    estado.temProdutos = false;
+  }
+
+  try {
+    const cfg = await api.get("/api/fichas/config");
+    estado.fatorPadrao = cfg.fatorMarkupPadrao || 3;
+  } catch {
+    // fichas.ver já cobre a leitura; se falhar aqui não trava a tela inteira
+  }
+
+  await carregarLista();
+}
+
+function mostrarBloqueio() {
+  const aviso = el("avisoPermissao");
+  aviso.hidden = false;
+  aviso.textContent = "Seu perfil não tem acesso às fichas técnicas. Peça a quem administra o ConectFOOD para liberar.";
+  document.querySelectorAll(".aba").forEach((b) => (b.disabled = true));
+}
+
+async function sair() {
+  try {
+    await api.post("/api/logout");
+  } catch {
+    // mesmo se a chamada falhar, a sessão local é limpa e a pessoa sai
+  }
+  sessionStorage.removeItem("taggo.token");
+  location.href = "/";
+}
+
+function mostrarView(nome) {
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("ativa", v.id === `view-${nome}`));
+  document.querySelectorAll(".aba").forEach((b) => b.classList.toggle("ativa", b.dataset.view === nome));
+  if (nome === "fichas") carregarLista();
+  if (nome === "precificacao") el("campoFatorPadrao").value = estado.fatorPadrao;
+}
+
+/* ============================================================
+   LISTA DE FICHAS
+============================================================ */
+
+async function carregarLista() {
+  const grade = el("gradeFichas");
+  grade.innerHTML = `<div class="vazio">Carregando...</div>`;
+
+  let resp;
+  try {
+    resp = await api.get("/api/fichas");
+  } catch (err) {
+    grade.innerHTML = `<div class="vazio">${esc(err.message || "Não consegui carregar as fichas.")}</div>`;
+    return;
+  }
+
+  estado.fichas = (resp.fichas || []).slice().sort((a, b) => (a.ordem || 0) - (b.ordem || 0));
+
+  // Custo e precificação vêm de GET /:id (nunca de um campo guardado na
+  // listagem) — mesma regra que a lista de produtos do Tag.go já segue
+  // para o custo médio: nunca cachear o que pode ter mudado sozinho.
+  await Promise.all(
+    estado.fichas.map(async (f) => {
+      try {
+        const detalhe = await api.get(`/api/fichas/${f.id}`);
+        estado.custos.set(f.id, {
+          custo: detalhe.custo,
+          custoPorPorcao: detalhe.custoPorPorcao,
+          precificacao: detalhe.precificacao,
+          produtoVinculado: detalhe.produtoVinculado,
+        });
+      } catch {
+        estado.custos.set(f.id, null);
+      }
+    })
+  );
+
+  montarFiltroTipo();
+  renderGrade();
+}
+
+function montarFiltroTipo() {
+  const caixa = el("filtroTipo");
+  // Chips construídos a partir do que as fichas REALMENTE têm cadastrado —
+  // nunca uma lista fixa que pode não bater com nada (era o caso do antigo
+  // filtro por cardápio: Comida/Bebidas/Confeitaria, que nenhuma ficha usava).
+  const existentes = [...new Set(estado.fichas.map((f) => f.tipo).filter(Boolean))].sort();
+
+  caixa.innerHTML = `<button type="button" class="${estado.filtroTipo ? "" : "ativo"}" data-tipo="">Todos</button>`;
+  existentes.forEach((t) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.tipo = t;
+    btn.className = estado.filtroTipo === t ? "ativo" : "";
+    btn.textContent = t;
+    caixa.appendChild(btn);
+  });
+  caixa.querySelectorAll("button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      estado.filtroTipo = btn.dataset.tipo;
+      caixa.querySelectorAll("button").forEach((b) => b.classList.toggle("ativo", b === btn));
+      renderGrade();
+    });
+  });
+}
+
+function fichasFiltradas() {
+  const busca = (el("filtroBusca").value || "").trim().toLowerCase();
+  const categoria = (el("filtroCategoria").value || "").trim().toLowerCase();
+  const etapa = (el("filtroEtapa").value || "").trim().toLowerCase();
+
+  return estado.fichas.filter((f) => {
+    if (busca && !f.nome.toLowerCase().includes(busca)) return false;
+    if (estado.filtroTipo && (f.tipo || "") !== estado.filtroTipo) return false;
+    if (categoria && (f.categoria || "").toLowerCase() !== categoria) return false;
+    if (etapa && (f.etapa || "").toLowerCase() !== etapa) return false;
+    return true;
+  });
+}
+
+const ETAPA_CLASSE = {
+  "Pré-preparo": "badge-etapa-pre",
+  "Preparo/Cocção": "badge-etapa-preparo",
+  "Montagem e Finalização": "badge-etapa-final",
+};
+
+function renderGrade() {
+  const grade = el("gradeFichas");
+  const lista = fichasFiltradas();
+
+  // Fichas que saíram do filtro continuam selecionadas (seleção é sobre a
+  // ficha, não sobre o que a tela mostra agora) — só limpa o que não
+  // existe mais de verdade.
+  const idsExistentes = new Set(estado.fichas.map((f) => f.id));
+  for (const id of estado.selecionados) if (!idsExistentes.has(id)) estado.selecionados.delete(id);
+
+  el("contagemFichas").textContent = estado.fichas.length
+    ? `${estado.fichas.length} ficha(s) cadastrada(s) · ${lista.length} exibida(s)`
+    : "Nenhuma ficha cadastrada ainda";
+
+  atualizarBarraSelecao();
+
+  if (lista.length === 0) {
+    grade.innerHTML = `<div class="vazio">${
+      estado.fichas.length ? "Nenhuma ficha corresponde ao filtro." : 'Nenhuma ficha ainda. Clique em "Nova ficha técnica" para começar.'
+    }</div>`;
+    return;
+  }
+
+  grade.innerHTML = "";
+  const podeEditar = pode("fichas.editar");
+
+  lista.forEach((f) => {
+    const info = estado.custos.get(f.id);
+    const custoPorcao = info ? info.custoPorPorcao : null;
+    const precificacao = info ? info.precificacao : null;
+
+    const cartao = document.createElement("div");
+    cartao.className = "cartao" + (estado.selecionados.has(f.id) ? " selecionado" : "");
+    cartao.draggable = true;
+    cartao.dataset.id = f.id;
+    cartao.dataset.etapa = f.etapa || "";
+
+    let linhaPreco = "";
+    if (precificacao && precificacao.precoVenda) {
+      linhaPreco = `<div class="cartao-preco">Venda: ${brl(precificacao.precoVenda)}${
+        precificacao.markupReal ? ` · ${precificacao.markupReal.toFixed(1)}x` : ""
+      }</div>`;
+    } else if (precificacao && precificacao.precoSugerido != null) {
+      linhaPreco = `<div class="cartao-preco">Sugerido: ${brl(precificacao.precoSugerido)} (${precificacao.fator}x)</div>`;
+    }
+
+    cartao.innerHTML = `
+      <div class="cartao-topo">
+        <input type="checkbox" class="cartao-check" ${estado.selecionados.has(f.id) ? "checked" : ""} title="Selecionar" />
+        <span class="cartao-arrastar" title="Arrastar para reordenar">⠿</span>
+      </div>
+      ${f.fotoPrato ? `<img class="cartao-foto" src="${f.fotoPrato}" alt="" />` : `<div class="cartao-foto-vazia">Sem foto</div>`}
+      <div class="cartao-nome">${esc(f.nome)}</div>
+      <div class="cartao-badges">
+        ${f.cardapio ? `<span class="badge">${esc(f.cardapio)}</span>` : ""}
+        ${f.categoria ? `<span class="badge">${esc(f.categoria)}</span>` : ""}
+        ${f.etapa ? `<span class="badge ${ETAPA_CLASSE[f.etapa] || ""}">${esc(f.etapa)}</span>` : ""}
+        ${f.tipo ? `<span class="badge badge-tipo">${esc(f.tipo)}</span>` : ""}
+        ${f.ehBase ? `<span class="badge badge-base">🔗 Base</span>` : ""}
+        ${
+          info && info.produtoVinculado
+            ? info.produtoVinculado.ausente
+              ? `<span class="badge badge-insumo-alerta" title="O produto vinculado foi desativado no Tag.go">⚠️ Insumo desativado</span>`
+              : `<span class="badge badge-insumo" title="Vinculada ao produto “${esc(info.produtoVinculado.nome)}” no Tag.go">📦 Insumo</span>`
+            : ""
+        }
+      </div>
+      <div class="cartao-meta">
+        <span>${f.rendimento && f.rendimento.porcoes ? `${f.rendimento.porcoes} porções` : "Rendimento n/d"}</span>
+        <span class="cartao-custo ${custoPorcao != null ? "ok" : "pendente"}">
+          ${custoPorcao != null ? `<strong>${brl(custoPorcao)}</strong>/porção` : "<strong>Custo incompleto</strong>"}
+        </span>
+      </div>
+      ${linhaPreco}
+      ${f.atualizadoPorNome ? `<div class="cartao-rodape">Editado por ${esc(f.atualizadoPorNome)} em ${dataHoraBR(f.atualizadoEm)}</div>` : ""}
+      <div class="cartao-acoes">
+        <button type="button" class="botao botao-icone" data-acao="editar" title="Editar" ${podeEditar ? "" : "disabled"}>✏️</button>
+        <button type="button" class="botao botao-icone" data-acao="imprimir" title="Imprimir">🖨️</button>
+        <button type="button" class="botao botao-icone" data-acao="duplicar" title="Duplicar" ${podeEditar ? "" : "disabled"}>⧉</button>
+        <button type="button" class="botao botao-icone botao-perigo" data-acao="excluir" title="Excluir" ${podeEditar ? "" : "disabled"}>🗑️</button>
+      </div>`;
+
+    cartao.addEventListener("click", (ev) => {
+      if (ev.target.closest("button") || ev.target.closest("input")) return;
+      if (podeEditar) abrirEdicao(f.id);
+    });
+    cartao.querySelector('[data-acao="editar"]').addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      abrirEdicao(f.id);
+    });
+    cartao.querySelector('[data-acao="imprimir"]').addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      imprimirFichas([f.id]);
+    });
+    cartao.querySelector('[data-acao="duplicar"]').addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      duplicarFicha(f.id);
+    });
+    cartao.querySelector('[data-acao="excluir"]').addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      excluirFichas([f.id]);
+    });
+
+    const check = cartao.querySelector(".cartao-check");
+    check.addEventListener("click", (ev) => ev.stopPropagation());
+    check.addEventListener("change", () => {
+      if (check.checked) estado.selecionados.add(f.id);
+      else estado.selecionados.delete(f.id);
+      cartao.classList.toggle("selecionado", check.checked);
+      atualizarBarraSelecao();
+    });
+
+    if (podeEditar) {
+      cartao.addEventListener("dragstart", () => {
+        estado.arrastandoId = f.id;
+        cartao.classList.add("arrastando");
+      });
+      cartao.addEventListener("dragend", () => {
+        cartao.classList.remove("arrastando");
+        grade.querySelectorAll(".sobre-arraste").forEach((c) => c.classList.remove("sobre-arraste"));
+      });
+      cartao.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        cartao.classList.add("sobre-arraste");
+      });
+      cartao.addEventListener("dragleave", () => cartao.classList.remove("sobre-arraste"));
+      cartao.addEventListener("drop", async (ev) => {
+        ev.preventDefault();
+        cartao.classList.remove("sobre-arraste");
+        const arrastado = estado.arrastandoId;
+        estado.arrastandoId = null;
+        if (!arrastado || arrastado === f.id) return;
+
+        const ordemAtual = lista.map((x) => x.id);
+        const de = ordemAtual.indexOf(arrastado);
+        const para = ordemAtual.indexOf(f.id);
+        if (de < 0 || para < 0) return;
+        const nova = ordemAtual.slice();
+        const [movido] = nova.splice(de, 1);
+        nova.splice(para, 0, movido);
+
+        try {
+          await api.patch("/api/fichas/ordenar", { ids: nova });
+        } catch (err) {
+          toast(err.message || "Não consegui salvar a nova ordem.", "error");
+        }
+        await carregarLista();
+      });
+    }
+
+    grade.appendChild(cartao);
+  });
+}
+
+function atualizarBarraSelecao() {
+  const barra = el("barraSelecao");
+  const n = estado.selecionados.size;
+  barra.classList.toggle("mostrar", n > 0);
+  el("contagemSelecao").textContent = `${n} selecionada(s)`;
+}
+
+function wireSelecao() {
+  el("botaoLimparSelecao").addEventListener("click", () => {
+    estado.selecionados.clear();
+    renderGrade();
+  });
+  el("botaoImprimirSelecionadas").addEventListener("click", () => {
+    const ordenado = estado.fichas.filter((f) => estado.selecionados.has(f.id)).map((f) => f.id);
+    imprimirFichas(ordenado);
+  });
+  el("botaoExcluirSelecionadas").addEventListener("click", () => excluirFichas([...estado.selecionados]));
+  el("botaoImprimirTodas").addEventListener("click", () => {
+    const ids = estado.fichas.slice().sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR")).map((f) => f.id);
+    if (!ids.length) {
+      toast("Nenhuma ficha para imprimir.", "error");
+      return;
+    }
+    imprimirFichas(ids);
+  });
+}
+
+function wireFiltros() {
+  el("filtroBusca").addEventListener("input", renderGrade);
+  el("filtroCategoria").addEventListener("input", renderGrade);
+  el("filtroEtapa").addEventListener("input", renderGrade);
+  el("botaoLimparFiltros").addEventListener("click", () => {
+    el("filtroBusca").value = "";
+    el("filtroCategoria").value = "";
+    el("filtroEtapa").value = "";
+    estado.filtroTipo = "";
+    montarFiltroTipo();
+    renderGrade();
+  });
+}
+
+async function excluirFichas(ids) {
+  if (!ids.length) return;
+  const nomes = ids.map((id) => estado.fichas.find((f) => f.id === id)?.nome).filter(Boolean);
+  const confirmado = confirm(
+    ids.length === 1
+      ? `Excluir "${nomes[0]}"? Os produtos do estoque não são apagados.`
+      : `Excluir ${ids.length} ficha(s) selecionada(s)? Os produtos do estoque não são apagados.`
+  );
+  if (!confirmado) return;
+
+  let falhas = 0;
+  for (const id of ids) {
+    try {
+      await api.del(`/api/fichas/${id}`);
+    } catch {
+      falhas += 1;
+    }
+  }
+  estado.selecionados.clear();
+  if (falhas) toast(`${falhas} ficha(s) não puderam ser excluídas.`, "error");
+  else toast(ids.length === 1 ? "Ficha excluída." : "Fichas excluídas.");
+  await carregarLista();
+}
+
+async function duplicarFicha(id) {
+  let detalhe;
+  try {
+    detalhe = await api.get(`/api/fichas/${id}`);
+  } catch (err) {
+    toast(err.message || "Não consegui ler esta ficha.", "error");
+    return;
+  }
+  const f = detalhe.ficha;
+  const copia = {
+    nome: `${f.nome} (cópia)`,
+    cardapio: f.cardapio,
+    categoria: f.categoria,
+    etapa: f.etapa,
+    tipo: f.tipo,
+    origem: f.origem,
+    ehBase: f.ehBase,
+    tempo: f.tempo,
+    validade: f.validade,
+    armazenamento: f.armazenamento,
+    obs: f.obs,
+    rendimento: f.rendimento,
+    passos: f.passos,
+    ingredientes: f.ingredientes,
+    fotoPrato: f.fotoPrato,
+    fotoFicha: f.fotoFicha,
+    precificacao: f.precificacao,
+  };
+  try {
+    await api.post("/api/fichas", copia);
+    toast("Ficha duplicada.");
+    await carregarLista();
+  } catch (err) {
+    toast(err.message || "Não consegui duplicar esta ficha.", "error");
+  }
+}
+
+/* ============================================================
+   IMPRESSÃO — 2 fichas por página, SEM custo nem preço.
+============================================================ */
+
+function construirCartaoImpressao(f) {
+  const linhasIngredientes = (f.ingredientes || [])
+    .map((ing) => `<tr><td>${esc(ing.nomeExibicao)}</td><td>${ing.quantidadeBruta || "-"} ${esc(ing.unidade || "")}</td></tr>`)
+    .join("");
+  const passos = (f.passos || []).filter(Boolean).map((p) => `<li>${esc(p)}</li>`).join("");
+  const meta = [
+    ["Origem", f.origem || "-"],
+    ["Rendimento", f.rendimento && f.rendimento.porcoes ? `${f.rendimento.porcoes} porções` : "-"],
+    [
+      "Peso/vol. porção",
+      f.rendimento && f.rendimento.pesoPorcao ? `${f.rendimento.pesoPorcao} ${f.rendimento.unidadePorcao || ""}` : "-",
+    ],
+    ["Tempo de preparo", f.tempo ? `${f.tempo} min` : "-"],
+    ["Validade", f.validade || "-"],
+    ["Armazenamento", f.armazenamento || "-"],
+  ]
+    .map(([k, v]) => `<div class="pf-linha"><b>${k}</b><span>${esc(String(v))}</span></div>`)
+    .join("");
+
+  return `
+    <div class="pf-cartao">
+      <div class="pf-esquerda">
+        <h1>${esc(f.nome)}</h1>
+        <div class="pf-badges">
+          <span class="pf-badge">${esc(f.categoria || "-")}</span>
+          <span class="pf-badge">${esc(f.etapa || "-")}</span>
+          ${f.tipo ? `<span class="pf-badge">${esc(f.tipo)}</span>` : ""}
+        </div>
+        ${meta}
+        ${f.fotoPrato ? `<img class="pf-foto" src="${f.fotoPrato}" />` : f.fotoFicha ? `<img class="pf-foto" src="${f.fotoFicha}" />` : ""}
+      </div>
+      <div class="pf-direita">
+        <div class="pf-titulo-secao">Ingredientes</div>
+        <table><thead><tr><th>Item</th><th>Qtd.</th></tr></thead><tbody>${
+          linhasIngredientes || '<tr><td colspan="2">Nenhum ingrediente cadastrado</td></tr>'
+        }</tbody></table>
+        <div class="pf-titulo-secao">Modo de preparo</div>
+        <ol>${passos || "<li>Nenhum passo cadastrado.</li>"}</ol>
+        ${f.obs ? `<div class="pf-obs">${esc(f.obs)}</div>` : ""}
+      </div>
+    </div>`;
+}
+
+async function imprimirFichas(ids) {
+  const fichas = [];
+  for (const id of ids) {
+    try {
+      const detalhe = await api.get(`/api/fichas/${id}`);
+      fichas.push(detalhe.ficha);
+    } catch {
+      // uma ficha que falhou não impede o resto de imprimir
+    }
+  }
+  if (!fichas.length) {
+    toast("Nenhuma ficha para imprimir.", "error");
+    return;
+  }
+
+  const area = el("areaImpressao");
+  area.innerHTML = "";
+  for (let i = 0; i < fichas.length; i += 2) {
+    const pagina = document.createElement("div");
+    pagina.className = "pf-pagina";
+    pagina.innerHTML = fichas
+      .slice(i, i + 2)
+      .map(construirCartaoImpressao)
+      .join("");
+    area.appendChild(pagina);
+  }
+  window.print();
+}
+
+/* ============================================================
+   FORMULÁRIO DE FICHA
+============================================================ */
+
+function wireFormulario() {
+  el("botaoNovaFicha").addEventListener("click", () => abrirNovaFicha());
+  el("botaoCancelarForm").addEventListener("click", () => mostrarView("fichas"));
+  el("botaoCancelarForm2").addEventListener("click", () => mostrarView("fichas"));
+  el("botaoAddIngrediente").addEventListener("click", () => adicionarLinhaIngrediente());
+  el("botaoAddPasso").addEventListener("click", () => adicionarLinhaPasso());
+  el("formFicha").addEventListener("submit", salvarFormulario);
+  el("campoFatorOverride").addEventListener("input", recalcularPrecificacao);
+  el("campoPrecoVenda").addEventListener("input", recalcularPrecificacao);
+
+  wireCaixaFoto("caixaFotoPrato", "inputFotoPrato");
+  wireCaixaFoto("caixaFotoFicha", "inputFotoFicha");
+
+  wireVinculoProduto();
+}
+
+function abrirNovaFicha() {
+  if (!pode("fichas.editar")) {
+    toast("Seu perfil não pode criar fichas.", "error");
+    return;
+  }
+  estado.editandoId = null;
+  estado.custoAtual = null;
+  estado.produtoVinculadoAtual = null;
+  el("tituloForm").textContent = "Nova ficha técnica";
+  el("historicoFicha").hidden = true;
+  limparFormulario();
+  mostrarView("form");
+}
+
+async function abrirEdicao(id) {
+  if (!pode("fichas.editar")) {
+    toast("Seu perfil não pode editar fichas.", "error");
+    return;
+  }
+  let detalhe;
+  try {
+    detalhe = await api.get(`/api/fichas/${id}`);
+  } catch (err) {
+    toast(err.message || "Não consegui abrir esta ficha.", "error");
+    return;
+  }
+
+  estado.editandoId = id;
+  estado.custoAtual = { custoPorPorcao: detalhe.custoPorPorcao, precificacao: detalhe.precificacao };
+  estado.produtoVinculadoAtual = detalhe.produtoVinculado || null;
+  el("tituloForm").textContent = "Editar ficha técnica";
+  preencherFormulario(detalhe.ficha);
+  renderizarResumoCusto();
+  renderizarVinculoProduto();
+  mostrarView("form");
+}
+
+function limparFormulario() {
+  el("formFicha").reset();
+  el("campoCardapio").value = "";
+  el("linhasIngredientes").innerHTML = "";
+  el("linhasPassos").innerHTML = "";
+  setFoto("caixaFotoPrato", null);
+  setFoto("caixaFotoFicha", null);
+  adicionarLinhaIngrediente();
+  adicionarLinhaPasso();
+  el("erroFormFicha").textContent = "";
+  el("notaSemProdutos").hidden = estado.temProdutos;
+  renderizarResumoCusto();
+  renderizarVinculoProduto();
+}
+
+function preencherFormulario(f) {
+  el("campoNome").value = f.nome || "";
+  el("campoCardapio").value = f.cardapio || "";
+  el("campoCategoria").value = f.categoria || "";
+  el("campoEtapa").value = f.etapa || "";
+  el("campoTipo").value = f.tipo || "";
+  el("campoOrigem").value = f.origem || "";
+  el("campoEhBase").checked = Boolean(f.ehBase);
+  el("campoPorcoes").value = (f.rendimento && f.rendimento.porcoes) || "";
+  el("campoPesoTotal").value = (f.rendimento && f.rendimento.pesoTotalG) || "";
+  el("campoPesoPorcao").value = (f.rendimento && f.rendimento.pesoPorcao) || "";
+  el("campoUnidadePorcao").value = (f.rendimento && f.rendimento.unidadePorcao) || "";
+  el("campoTempo").value = f.tempo || "";
+  el("campoValidade").value = f.validade || "";
+  el("campoArmazenamento").value = f.armazenamento || "";
+  el("campoObs").value = f.obs || "";
+
+  el("linhasIngredientes").innerHTML = "";
+  (f.ingredientes && f.ingredientes.length ? f.ingredientes : [{}]).forEach((ing) => adicionarLinhaIngrediente(ing));
+
+  el("linhasPassos").innerHTML = "";
+  (f.passos && f.passos.length ? f.passos : [""]).forEach((p) => adicionarLinhaPasso(p));
+
+  setFoto("caixaFotoPrato", f.fotoPrato);
+  setFoto("caixaFotoFicha", f.fotoFicha);
+
+  const precificacao = f.precificacao || {};
+  el("campoFatorOverride").value = precificacao.fatorOverride != null ? precificacao.fatorOverride : "";
+  el("campoPrecoVenda").value = precificacao.precoVenda != null ? precificacao.precoVenda : "";
+  el("notaSemProdutos").hidden = estado.temProdutos;
+
+  const historico = f.historico || [];
+  const caixaHistorico = el("historicoFicha");
+  if (historico.length) {
+    caixaHistorico.hidden = false;
+    caixaHistorico.innerHTML = `<ul>${historico
+      .slice()
+      .reverse()
+      .slice(0, 10)
+      .map((h) => `<li>${esc(LOG_ACAO_LABEL[h.acao] || h.acao)} por <b>${esc(h.nome || "?")}</b> em ${dataHoraBR(h.quando)}</li>`)
+      .join("")}</ul>`;
+  } else {
+    caixaHistorico.hidden = true;
+  }
+}
+
+/* ---------- Ingredientes ---------- */
+
+/**
+ * Monta (ou remonta no lugar) a linha de um ingrediente. `antes` é o nó a
+ * inserir a nova linha antes de — quando omitido, a linha vai pro fim da
+ * lista. Receber a posição em vez de só "criar nova" é o que permite
+ * RECONSTRUIR uma linha existente no mesmo lugar (ex: quando o produto
+ * muda e a dica de valor de mercado precisa aparecer/desaparecer) sem o
+ * truque de criar no fim e mover — ver trocarProduto() mais abaixo.
+ */
+function adicionarLinhaIngrediente(ing, antes) {
+  ing = ing || { produtoId: null, nomeExibicao: "", quantidadeBruta: "", unidade: "", precoMercadoFallback: "" };
+  const container = el("linhasIngredientes");
+  const linha = document.createElement("div");
+  linha.className = "linha-ingrediente";
+
+  const campoProduto = estado.temProdutos
+    ? `<select class="ing-produto">
+         <option value="">Digitar nome...</option>
+         ${estado.produtos
+           .map((p) => `<option value="${p.id}" ${ing.produtoId === p.id ? "selected" : ""}>${esc(p.nome)}</option>`)
+           .join("")}
+       </select>`
+    : `<input type="hidden" class="ing-produto" value="" />`;
+
+  linha.innerHTML = `
+    ${campoProduto}
+    <input type="text" class="ing-nome" placeholder="Nome do ingrediente" value="${esc(ing.nomeExibicao || "")}" ${
+      ing.produtoId ? "readonly" : ""
+    } />
+    <input type="number" class="ing-qtd" min="0" step="0.001" placeholder="Qtd." value="${ing.quantidadeBruta || ""}" />
+    <input type="text" class="ing-unidade" list="listaUnidades" placeholder="Unidade" value="${esc(ing.unidade || "")}" />
+    <button type="button" class="ing-remover" title="Remover">✕</button>
+    ${
+      /**
+       * O valor de mercado só é usado pelo servidor (ver
+       * servico/custoInsumo.js) quando o ingrediente ESTÁ ligado a um
+       * produto real do Tag.go que ainda não teve nenhum recebimento —
+       * nunca para um nome digitado à mão sem produto nenhum. Por isso o
+       * campo de valor de mercado só aparece quando há produtoId; sem
+       * produto, a mensagem é só um aviso, não uma forma de consertar.
+       */
+      ing.produtoId
+        ? `<div class="dica-custo-medio">Valor de mercado — usado só enquanto este produto não tiver histórico de recebimento real: <input type="number" class="ing-preco-mercado" min="0" step="0.01" placeholder="R$ / unidade" value="${
+            ing.precoMercadoFallback || ""
+          }" style="width:110px;"></div>`
+        : `<div class="dica-custo-medio">Sem produto do Tag.go vinculado — o custo desta ficha ficará incompleto para este ingrediente até alguém escolher um produto do catálogo.</div>`
+    }
+  `;
+
+  const selectProduto = linha.querySelector(".ing-produto");
+  const campoNome = linha.querySelector(".ing-nome");
+  if (estado.temProdutos) {
+    selectProduto.addEventListener("change", () => {
+      const produto = estado.produtos.find((p) => p.id === selectProduto.value);
+      const novoIng = lerLinhaIngrediente(linha);
+      novoIng.produtoId = produto ? produto.id : null;
+      novoIng.nomeExibicao = produto ? produto.nome : "";
+      novoIng.unidade = produto ? produto.unidade || novoIng.unidade : novoIng.unidade;
+      // Remonta a linha NO MESMO LUGAR (antes de quem vinha depois dela),
+      // pra mostrar/esconder a dica de valor de mercado sem embaralhar a
+      // ordem das outras linhas.
+      const proximaIrma = linha.nextElementSibling;
+      linha.remove();
+      adicionarLinhaIngrediente(novoIng, proximaIrma);
+    });
+  }
+
+  linha.querySelector(".ing-remover").addEventListener("click", () => {
+    if (container.children.length > 1) linha.remove();
+    else {
+      campoNome.value = "";
+      linha.querySelector(".ing-qtd").value = "";
+    }
+  });
+
+  if (antes) container.insertBefore(linha, antes);
+  else container.appendChild(linha);
+}
+
+function lerLinhaIngrediente(linha) {
+  const produtoId = linha.querySelector(".ing-produto").value || null;
+  return {
+    produtoId,
+    nomeExibicao: linha.querySelector(".ing-nome").value.trim(),
+    quantidadeBruta: linha.querySelector(".ing-qtd").value,
+    unidade: linha.querySelector(".ing-unidade").value,
+    precoMercadoFallback: linha.querySelector(".ing-preco-mercado")?.value || null,
+  };
+}
+
+function lerIngredientesDoFormulario() {
+  return [...el("linhasIngredientes").children]
+    .map(lerLinhaIngrediente)
+    .filter((ing) => ing.nomeExibicao);
+}
+
+/* ---------- Passo a passo ---------- */
+
+function adicionarLinhaPasso(texto) {
+  const container = el("linhasPassos");
+  const linha = document.createElement("div");
+  linha.className = "linha-passo";
+  linha.innerHTML = `
+    <div class="passo-numero"></div>
+    <textarea placeholder="Descreva o passo...">${esc(texto || "")}</textarea>
+    <div class="passo-acoes">
+      <button type="button" class="passo-subir" title="Mover para cima">▲</button>
+      <button type="button" class="passo-descer" title="Mover para baixo">▼</button>
+      <button type="button" class="passo-remover" title="Remover">✕</button>
+    </div>`;
+  container.appendChild(linha);
+
+  linha.querySelector(".passo-subir").addEventListener("click", () => {
+    if (linha.previousElementSibling) container.insertBefore(linha, linha.previousElementSibling);
+    renumerarPassos();
+  });
+  linha.querySelector(".passo-descer").addEventListener("click", () => {
+    if (linha.nextElementSibling) container.insertBefore(linha.nextElementSibling, linha);
+    renumerarPassos();
+  });
+  linha.querySelector(".passo-remover").addEventListener("click", () => {
+    if (container.children.length > 1) linha.remove();
+    else linha.querySelector("textarea").value = "";
+    renumerarPassos();
+  });
+
+  renumerarPassos();
+}
+
+function renumerarPassos() {
+  [...el("linhasPassos").children].forEach((linha, i) => {
+    linha.querySelector(".passo-numero").textContent = i + 1;
+  });
+}
+
+function lerPassosDoFormulario() {
+  return [...el("linhasPassos").querySelectorAll("textarea")].map((t) => t.value.trim()).filter(Boolean);
+}
+
+/* ---------- Fotos ---------- */
+
+function wireCaixaFoto(idCaixa, idInput) {
+  const caixa = el(idCaixa);
+  const input = el(idInput);
+  caixa.addEventListener("click", (ev) => {
+    if (!ev.target.closest(".remover-foto")) input.click();
+  });
+  input.addEventListener("change", async () => {
+    const arquivo = input.files[0];
+    if (!arquivo) return;
+    // Mesmo teto do servidor (src/routes/fichas.js: FOTO_MAXIMO_BYTES) — uma
+    // ficha pode ter duas fotos, e o corpo da requisição inteira tem 1MB de
+    // limite. Checar aqui evita gastar o upload pra descobrir isso só no 400.
+    if (arquivo.size > 300 * 1024) {
+      toast("Essa foto passa de 300KB — escolha uma versão menor ou tire com qualidade mais baixa.", "error");
+      input.value = "";
+      return;
+    }
+    const base64 = await new Promise((resolve, reject) => {
+      const leitor = new FileReader();
+      leitor.onload = () => resolve(leitor.result);
+      leitor.onerror = reject;
+      leitor.readAsDataURL(arquivo);
+    });
+    setFoto(idCaixa, base64);
+    input.value = "";
+  });
+}
+
+function setFoto(idCaixa, dataUrl) {
+  const caixa = el(idCaixa);
+  caixa.dataset.valor = dataUrl || "";
+  if (dataUrl) {
+    caixa.innerHTML = `<img src="${dataUrl}" /><button type="button" class="remover-foto" title="Remover">✕</button>`;
+    caixa.querySelector(".remover-foto").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setFoto(idCaixa, null);
+    });
+  } else {
+    caixa.innerHTML =
+      idCaixa === "caixaFotoPrato" ? "<span>📷<br />foto do prato pronto</span>" : "<span>📝<br />foto da ficha manuscrita</span>";
+  }
+}
+
+/* ---------- Precificação (dentro do formulário) ---------- */
+
+function renderizarResumoCusto() {
+  const caixa = el("resumoCusto");
+  const info = estado.custoAtual;
+
+  if (!estado.editandoId) {
+    caixa.className = "resumo-custo incompleto";
+    caixa.textContent = "Esta ficha ainda não foi salva — salve para calcular o custo real a partir dos ingredientes.";
+    recalcularPrecificacao();
+    return;
+  }
+
+  if (!info || info.custoPorPorcao == null) {
+    caixa.className = "resumo-custo incompleto";
+    caixa.textContent =
+      "Custo incompleto: algum ingrediente não tem produto vinculado nem valor de mercado, ou falta cadastrar o rendimento (porções).";
+  } else {
+    caixa.className = "resumo-custo completo";
+    caixa.textContent = `Custo real por porção: ${brl(info.custoPorPorcao)} (de quando esta ficha foi aberta — salve de novo depois de mudar os ingredientes para atualizar).`;
+  }
+  recalcularPrecificacao();
+}
+
+function recalcularPrecificacao() {
+  const custoPorcao = estado.custoAtual && estado.custoAtual.custoPorPorcao;
+  const fatorInformado = parseFloat(el("campoFatorOverride").value);
+  const fator = !isNaN(fatorInformado) && fatorInformado > 0 ? fatorInformado : estado.fatorPadrao;
+
+  const sugerido = custoPorcao != null ? custoPorcao * fator : null;
+  el("saidaPrecoSugerido").textContent = sugerido != null ? `${brl(sugerido)} (${fator}x)` : "—";
+
+  const precoVenda = parseFloat(el("campoPrecoVenda").value);
+  const markupReal = custoPorcao && !isNaN(precoVenda) && precoVenda > 0 ? precoVenda / custoPorcao : null;
+  el("saidaMarkupReal").textContent = markupReal != null ? `${markupReal.toFixed(2)}x` : "—";
+}
+
+/* ============================================================
+   VÍNCULO COM O ESTOQUE (Tag.go)
+
+   Rota própria (PUT/DELETE /api/fichas/:id/produto), separada do
+   "Salvar ficha": ligar/criar produto é uma ação de catálogo, que precisa
+   de produtos.ver (e produtos.cadastrar pra criar) além de fichas.editar —
+   salvar o resto da ficha não devia depender dessas permissões extras.
+============================================================ */
+
+function renderizarVinculoProduto() {
+  const dica = el("vinculoDicaNova");
+  const atual = el("vinculoAtual");
+  const novo = el("vinculoNovo");
+
+  if (!estado.editandoId) {
+    dica.hidden = false;
+    atual.hidden = true;
+    novo.hidden = true;
+    return;
+  }
+  dica.hidden = true;
+
+  const vinculo = estado.produtoVinculadoAtual;
+  if (vinculo && vinculo.id) {
+    atual.hidden = false;
+    novo.hidden = true;
+    const resumo = el("vinculoResumo");
+    if (vinculo.ausente) {
+      resumo.className = "resumo-custo incompleto";
+      resumo.textContent = `Vinculada a "${vinculo.nome}", mas esse produto foi desativado no Tag.go — desvincule e ligue a outro, ou reative o produto na tela de Produtos.`;
+    } else {
+      resumo.className = "resumo-custo completo";
+      resumo.textContent =
+        `Vinculada ao produto "${vinculo.nome}" (${vinculo.unidade}) — ` +
+        `estoque atual: ${vinculo.estoqueAtual} ${vinculo.unidade}, custo médio: ${brl(vinculo.custoMedio)}. ` +
+        `Um lote feito na cozinha entra nesse produto pelo Recebimento ou direto na tela de Produtos.`;
+    }
+    el("botaoDesvincularProduto").hidden = !pode("fichas.editar");
+    return;
+  }
+
+  atual.hidden = true;
+  novo.hidden = false;
+
+  const temProdutosVer = estado.temProdutos;
+  const podeCriar = pode("produtos.cadastrar");
+  el("notaSemAcessoProduto").hidden = temProdutosVer;
+  el("campoProdutoExistente").disabled = !temProdutosVer;
+  el("botaoLigarProdutoExistente").disabled = !temProdutosVer;
+  el("botaoCriarProduto").hidden = !temProdutosVer;
+  el("botaoCriarProduto").disabled = !podeCriar;
+  el("botaoCriarProduto").title = podeCriar ? "" : "Seu perfil não pode cadastrar produtos novos (produtos.cadastrar).";
+
+  const select = el("campoProdutoExistente");
+  const escolhidoAntes = select.value;
+  select.innerHTML = `<option value="">— selecione —</option>`;
+  estado.produtos
+    .slice()
+    .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"))
+    .forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `${p.nome} (${p.unidade})`;
+      select.appendChild(opt);
+    });
+  select.value = escolhidoAntes;
+}
+
+function wireVinculoProduto() {
+  el("botaoLigarProdutoExistente").addEventListener("click", async () => {
+    const produtoId = el("campoProdutoExistente").value;
+    if (!produtoId) {
+      toast("Escolha um produto na lista.", "error");
+      return;
+    }
+    await salvarVinculoProduto({ produtoId });
+  });
+
+  el("botaoCriarProduto").addEventListener("click", async () => {
+    const unidade = el("campoUnidadePorcao").value.trim() || "porção";
+    await salvarVinculoProduto({ criarNovo: true, unidade });
+  });
+
+  el("botaoDesvincularProduto").addEventListener("click", async () => {
+    if (!estado.editandoId) return;
+    if (!confirm("Desvincular esta ficha do produto do Tag.go? O produto em si não é apagado.")) return;
+    try {
+      await api.del(`/api/fichas/${estado.editandoId}/produto`);
+      estado.produtoVinculadoAtual = null;
+      toast("Ficha desvinculada do produto.");
+      renderizarVinculoProduto();
+    } catch (err) {
+      toast(err.message || "Não consegui desvincular.", "error");
+    }
+  });
+}
+
+async function salvarVinculoProduto(corpo) {
+  if (!estado.editandoId) return;
+  try {
+    const resp = await api.put(`/api/fichas/${estado.editandoId}/produto`, corpo);
+    estado.produtoVinculadoAtual = resp.produtoVinculado;
+    // produto novo criado agora pelo vínculo entra na lista que alimenta o
+    // seletor de ingredientes também — sem recarregar a página pra aparecer.
+    if (corpo.criarNovo && !estado.produtos.some((p) => p.id === resp.produtoVinculado.id)) {
+      estado.produtos.push({
+        id: resp.produtoVinculado.id,
+        nome: resp.produtoVinculado.nome,
+        unidade: resp.produtoVinculado.unidade,
+      });
+    }
+    toast(corpo.criarNovo ? "Produto criado e vinculado no Tag.go." : "Ficha vinculada ao produto.");
+    renderizarVinculoProduto();
+  } catch (err) {
+    toast(err.message || "Não consegui vincular.", "error");
+  }
+}
+
+/* ---------- Salvar ---------- */
+
+async function salvarFormulario(ev) {
+  ev.preventDefault();
+  const erro = el("erroFormFicha");
+  erro.textContent = "";
+
+  const nome = el("campoNome").value.trim();
+  if (!nome) {
+    erro.textContent = "Dê um nome para a ficha.";
+    return;
+  }
+
+  const payload = {
+    nome,
+    cardapio: el("campoCardapio").value.trim(),
+    categoria: el("campoCategoria").value.trim(),
+    etapa: el("campoEtapa").value.trim(),
+    tipo: el("campoTipo").value.trim(),
+    origem: el("campoOrigem").value.trim(),
+    ehBase: el("campoEhBase").checked,
+    tempo: el("campoTempo").value || null,
+    validade: el("campoValidade").value.trim(),
+    armazenamento: el("campoArmazenamento").value.trim(),
+    obs: el("campoObs").value.trim(),
+    rendimento: {
+      porcoes: el("campoPorcoes").value || null,
+      pesoTotalG: el("campoPesoTotal").value || null,
+      pesoPorcao: el("campoPesoPorcao").value || null,
+      unidadePorcao: el("campoUnidadePorcao").value.trim() || "porção",
+    },
+    ingredientes: lerIngredientesDoFormulario(),
+    passos: lerPassosDoFormulario(),
+    fotoPrato: el("caixaFotoPrato").dataset.valor || null,
+    fotoFicha: el("caixaFotoFicha").dataset.valor || null,
+    precificacao: {
+      fatorOverride: el("campoFatorOverride").value ? parseFloat(el("campoFatorOverride").value) : null,
+      precoVenda: el("campoPrecoVenda").value ? parseFloat(el("campoPrecoVenda").value) : null,
+    },
+  };
+
+  try {
+    if (estado.editandoId) {
+      await api.put(`/api/fichas/${estado.editandoId}`, payload);
+    } else {
+      await api.post("/api/fichas", payload);
+    }
+    toast("Ficha salva com sucesso!");
+    mostrarView("fichas");
+  } catch (err) {
+    erro.textContent = err.message || "Não consegui salvar a ficha.";
+  }
+}
+
+/* ============================================================
+   PRECIFICAÇÃO — fator de markup padrão (config global)
+============================================================ */
+
+function wirePrecificacaoConfig() {
+  el("botaoSalvarFatorPadrao").addEventListener("click", async () => {
+    if (!pode("fichas.editar")) {
+      toast("Seu perfil não pode alterar essa configuração.", "error");
+      return;
+    }
+    const valor = parseFloat(el("campoFatorPadrao").value);
+    if (!valor || valor <= 0) {
+      toast("Informe um fator maior que zero.", "error");
+      return;
+    }
+    try {
+      const resp = await api.put("/api/fichas/config", { fatorMarkupPadrao: valor });
+      estado.fatorPadrao = resp.fatorMarkupPadrao;
+      toast("Fator de markup padrão atualizado.");
+    } catch (err) {
+      toast(err.message || "Não consegui salvar.", "error");
+    }
+  });
+}
+
+iniciar().catch((err) => {
+  console.error(err);
+  toast("Não consegui abrir o Spec.go. Recarregue a página.", "error");
+});
