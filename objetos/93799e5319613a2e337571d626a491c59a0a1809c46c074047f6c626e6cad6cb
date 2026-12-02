@@ -1,0 +1,477 @@
+"use strict";
+
+const express = require("express");
+const auth = require("../auth");
+const impressora = require("../impressora");
+const { imprimirOuEnfileirar } = require("../imprimir-ou-enfileirar");
+const qr = require("../qr");
+const { usar } = require("../dados");
+const local = require("../local");
+const { rota } = require("../rota");
+const { uid, agora, hojeISO, texto, num, qtd, dinheiro } = require("../util");
+const motorFiscal = require("../fin/motor");
+const { casarItem, chaveDescricao } = require("../nucleo/casamento");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+const DATA_VALIDA = /^\d{4}-\d{2}-\d{2}$/;
+const CHAVE_NFE = /^\d{44}$/;
+
+/** Quando a nota entrou. Guarda o momento, não só "sim", para mostrar na tela. */
+function marcasDasNotas(cfg) {
+  return (cfg && cfg.nfeRecebidas) || {};
+}
+
+/**
+ * Grava que a nota entrou. Chamado só depois do lançamento dar certo: uma nota
+ * que falhou na validação continua pendente e pode ser lançada de novo.
+ */
+async function marcarNotaRecebida(dados, chave, info) {
+  const cfg = await dados.config.ler();
+  const mapa = { ...marcasDasNotas(cfg), [chave]: { em: agora(), ...info } };
+  await dados.config.salvar({ nfeRecebidas: mapa });
+}
+
+/**
+ * Lembra os vínculos que a pessoa confirmou. Assim a próxima nota do mesmo
+ * fornecedor com o mesmo texto já vem certa e não pergunta de novo.
+ *
+ * O EAN só é gravado se nenhum outro produto já o usa — um código de barras
+ * apontando para dois produtos faria o casamento escolher um deles ao acaso.
+ */
+async function aprenderVinculos(dados, lista) {
+  if (lista.length === 0) return;
+  const todos = await dados.produtos.listar({ incluirInativos: true });
+  for (const l of lista) {
+    const produto = todos.find((p) => p.id === l.productId);
+    if (!produto) continue;
+    const mudanca = {};
+    const { ean, apelido, fornecedor } = l.aprender;
+
+    if (ean && !produto.ean && !todos.some((p) => p.ean === ean && p.id !== produto.id)) {
+      mudanca.ean = ean;
+    }
+    const chave = chaveDescricao(apelido);
+    const apelidos = produto.apelidos || [];
+    // Aprendizado geral: o texto basta, independente do fornecedor.
+    if (chave && !apelidos.some((a) => a.chave === chave)) {
+      mudanca.apelidos = [...apelidos, { chave, texto: apelido, fornecedor: fornecedor || "" }];
+    }
+    if (Object.keys(mudanca).length) await dados.produtos.atualizar(produto.id, mudanca);
+  }
+}
+
+/* ---------- notas da SEFAZ ---------- */
+
+router.get(
+  "/nfe",
+  auth.exigir("recebimento.lancar"),
+  rota(async (req, res) => {
+    const cfg = await usar().config.ler();
+    const marcas = marcasDasNotas(cfg);
+    const desconsideradas = (cfg && cfg.nfeDesconsideradas) || {};
+    const notas = motorFiscal
+      .notasParaReceber()
+      .filter((n) => !desconsideradas[n.chave])
+      .map((n) => ({ ...n, recebida: marcas[n.chave] || null }));
+    res.json({ notas });
+  })
+);
+
+/**
+ * Puxa as notas novas da SEFAZ direto do Recebimento. É só uma consulta: nada é
+ * lançado aqui. Quem recebe continua escolhendo a nota e confirmando os itens.
+ */
+router.post(
+  "/nfe/buscar",
+  auth.exigir("recebimento.lancar"),
+  rota(async (req, res) => {
+    try {
+      const r = await motorFiscal.sincronizarSefaz();
+      res.json({ ok: true, novas: r.novas || 0, mensagem: r.mensagem || "" });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  })
+);
+
+/* Tentativas erradas de senha de administrador, por pessoa: 5 erros travam 5 minutos. */
+const tentativasAdmin = new Map();
+const LIMITE_TENTATIVAS = 5;
+const TRAVA_MS = 5 * 60 * 1000;
+
+/**
+ * DESCONSIDERAR uma nota: ela sai da lista e não pode ser recebida. Não é
+ * exclusão: o XML continua guardado e o registro de acessos anota quem fez.
+ * Exige a senha de um ADMINISTRADOR — quem só recebe mercadoria não pode
+ * tirar uma nota da fila sozinho.
+ */
+router.post(
+  "/nfe/:chave/desconsiderar",
+  auth.exigir("recebimento.lancar"),
+  rota(async (req, res) => {
+    const chave = req.params.chave;
+    if (!CHAVE_NFE.test(chave)) return res.status(400).json({ error: "Chave da nota inválida" });
+
+    const quem = req.usuario.id;
+    const trava = tentativasAdmin.get(quem);
+    if (trava && trava.ate > Date.now()) {
+      const min = Math.ceil((trava.ate - Date.now()) / 60000);
+      return res.status(429).json({ error: `Muitas senhas erradas. Tente de novo em ${min} min.` });
+    }
+
+    const pin = String((req.body && req.body.pin) || "");
+    if (!pin) return res.status(400).json({ error: "Digite a senha de administrador." });
+
+    const autorizou = await auth.confirmarAdmin(pin);
+    if (!autorizou) {
+      const atual = tentativasAdmin.get(quem) || { erros: 0, ate: 0 };
+      atual.erros += 1;
+      if (atual.erros >= LIMITE_TENTATIVAS) {
+        atual.ate = Date.now() + TRAVA_MS;
+        atual.erros = 0;
+      }
+      tentativasAdmin.set(quem, atual);
+      return res.status(403).json({ error: "Senha de administrador incorreta." });
+    }
+    tentativasAdmin.delete(quem);
+
+    const motivo = texto((req.body && req.body.motivo) || "").slice(0, 200);
+    const dados = usar();
+    const cfg = await dados.config.ler();
+    const mapa = {
+      ...((cfg && cfg.nfeDesconsideradas) || {}),
+      [chave]: { em: agora(), por: autorizou.nome, motivo },
+    };
+    await dados.config.salvar({ nfeDesconsideradas: mapa });
+    res.json({ ok: true, chave, por: autorizou.nome });
+  })
+);
+
+/**
+ * Itens de uma nota, já casados com o estoque. O front só mostra e pergunta o
+ * que o servidor não tem certeza — a regra de casamento fica num lugar só.
+ */
+router.get(
+  "/nfe/:chave",
+  auth.exigir("recebimento.lancar"),
+  rota(async (req, res) => {
+    const chave = req.params.chave;
+    if (!CHAVE_NFE.test(chave)) return res.status(400).json({ error: "Chave da nota inválida" });
+
+    const nota = motorFiscal.itensDaNota(chave);
+    if (!nota) {
+      return res.status(404).json({ error: "Nota não encontrada ou sem itens. Busque na SEFAZ de novo." });
+    }
+
+    const marcas = marcasDasNotas(await usar().config.ler());
+    const produtos = await usar().produtos.listar();
+    const itens = nota.itens.map((it) => ({
+      ...it,
+      casamento: casarItem(it, produtos, { fornecedor: nota.emitenteNome }),
+    }));
+
+    res.json({
+      chave: nota.chave,
+      numero: nota.numero,
+      emitenteNome: nota.emitenteNome,
+      emitenteCnpj: nota.emitenteCnpj,
+      emissao: nota.emissao,
+      valor: nota.valor,
+      recebida: marcas[chave] || null,
+      itens,
+    });
+  })
+);
+
+function somarDias(dataISO, dias) {
+  const d = new Date(`${dataISO}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + num(dias));
+  return d.toISOString().slice(0, 10);
+}
+
+router.get(
+  "/",
+  rota(async (req, res) => {
+    res.json(await usar().recebimentos.listar({ limite: num(req.query.limite, 500) }));
+  })
+);
+
+/**
+ * Entrada de mercadoria por nota. O valor da NF é obrigatório por item — é ele
+ * que valoriza o estoque e alimenta o custo médio ponderado.
+ * Valida tudo antes de mexer em qualquer produto: ou entra o recebimento
+ * inteiro, ou nada entra.
+ */
+router.post(
+  "/batch",
+  auth.exigir("recebimento.lancar"),
+  rota(async (req, res) => {
+    const { numeroNF, fornecedor, dataRecebimento, itens } = req.body || {};
+
+    if (!Array.isArray(itens) || itens.length === 0) {
+      return res.status(400).json({ error: "Nenhum item informado" });
+    }
+    if (itens.length > 300) {
+      return res.status(400).json({ error: "Recebimento grande demais — divida em notas menores." });
+    }
+
+    /**
+     * Veio de uma nota da SEFAZ? Então a chave da nota é o que impede lançar a
+     * mesma nota duas vezes. Quem já lançou recebe 409 com a data — e a tela
+     * mostra, em vez de dobrar o estoque em silêncio.
+     */
+    const chaveNfe = texto(req.body.chaveNfe);
+    if (chaveNfe) {
+      if (!CHAVE_NFE.test(chaveNfe)) return res.status(400).json({ error: "Chave da nota inválida" });
+      const cfgNotas = await usar().config.ler();
+      const jaEntrou = marcasDasNotas(cfgNotas)[chaveNfe];
+      if (jaEntrou) {
+        const quando = new Date(jaEntrou.em).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+        return res.status(409).json({ error: `Esta nota já foi recebida em ${quando}. Não entra duas vezes.` });
+      }
+      if ((cfgNotas.nfeDesconsideradas || {})[chaveNfe]) {
+        return res.status(409).json({ error: "Esta nota foi desconsiderada por um administrador. Não pode ser recebida." });
+      }
+    }
+
+    const vistos = new Set();
+    const limpos = [];
+    for (const item of itens) {
+      const productId = texto(item.productId);
+      if (!productId) return res.status(400).json({ error: "Item sem produto" });
+      if (vistos.has(productId)) {
+        return res.status(400).json({ error: "O mesmo produto aparece duas vezes na nota" });
+      }
+      vistos.add(productId);
+
+      const quantidade = qtd(num(item.quantidade, 0));
+      if (quantidade <= 0) return res.status(400).json({ error: "Quantidade inválida em um dos itens" });
+
+      if (item.valorNF === undefined || item.valorNF === null || item.valorNF === "") {
+        return res.status(400).json({ error: "O valor da NF é obrigatório em todos os itens" });
+      }
+      const valorNF = dinheiro(num(item.valorNF, -1));
+      if (valorNF < 0) return res.status(400).json({ error: "Valor da NF inválido em um dos itens" });
+
+      /**
+       * MARCA e EMBALAGEM — opcionais, só para o relatório de Compras.
+       *
+       * Não entram em nenhuma conta: custo médio e valorização do estoque
+       * continuam vindo só de valorNF/quantidade, como sempre. São texto livre
+       * porque é exatamente isso que vem escrito na nota ("Member's Mark",
+       * "5 dúzias", "Granel") — criar cadastro para isso seria inventar
+       * trabalho para uma informação que é só contexto de compra. No item vindo
+       * de uma nota da SEFAZ, embalagem já chega pronta (a descrição da nota).
+       */
+      const marca = texto(item.marca).slice(0, 80);
+      const embalagem = texto(item.embalagem).slice(0, 120);
+
+      /**
+       * Quantas etiquetas gerar para este item. Zero significa "não etiquetar
+       * agora" — dá para etiquetar depois, na tela de Etiquetas.
+       */
+      const etiquetas = Math.max(0, Math.floor(num(item.etiquetas, 0)));
+      if (etiquetas > 200) {
+        return res.status(400).json({ error: "Máximo de 200 etiquetas por item." });
+      }
+
+      /**
+       * TEMPERATURA MEDIDA NA CHEGADA.
+       *
+       * É registro sanitário: recebimento de refrigerado e de congelado tem que ter
+       * a temperatura conferida e anotada, e é isso que a vigilância pede para ver.
+       * Fica opcional porque produto seco não tem temperatura a medir — mas quando
+       * vem, é conferida contra a conservação do produto mais abaixo.
+       */
+      let temperatura = null;
+      if (item.temperatura !== undefined && item.temperatura !== null && item.temperatura !== "") {
+        const graus = num(item.temperatura, NaN);
+        if (!Number.isFinite(graus)) {
+          return res.status(400).json({ error: "Temperatura inválida em um dos itens" });
+        }
+        // Faixa do mundo real: câmara de congelado chega a -30, forno não entra aqui
+        if (graus < -40 || graus > 60) {
+          return res.status(400).json({
+            error: `Temperatura fora do possível (${graus} °C). Confira o termômetro.`,
+          });
+        }
+        temperatura = Math.round(graus * 10) / 10;
+      }
+
+      /**
+       * O que a pessoa CONFIRMOU sobre o texto da nota. Só vem preenchido quando
+       * ela resolveu uma dúvida ou criou o produto ali — aí vira lembrança. Um
+       * vínculo que já era certo (por código ou apelido) não precisa ser regravado.
+       */
+      const aprender = item.aprender && texto(item.apelido)
+        ? { ean: texto(item.ean).replace(/\D/g, ""), apelido: texto(item.apelido), fornecedor: texto(fornecedor) }
+        : null;
+
+      limpos.push({ productId, quantidade, valorNF, etiquetas, temperatura, localId: texto(item.localId), aprender, marca, embalagem });
+    }
+
+    const resultado = await usar().operacoes.receber({
+      numeroNF: texto(numeroNF),
+      fornecedor: texto(fornecedor),
+      dataRecebimento: DATA_VALIDA.test(texto(dataRecebimento)) ? dataRecebimento : hojeISO(),
+      responsavel: req.usuario.nome, // da sessão
+      itens: limpos,
+    });
+
+    if (resultado.erro) return res.status(400).json({ error: resultado.erro });
+
+    // Entrou: agora sim marca a nota e lembra os vínculos confirmados.
+    if (chaveNfe) await marcarNotaRecebida(usar(), chaveNfe, { numeroNF: texto(numeroNF), itens: limpos.length });
+    await aprenderVinculos(usar(), limpos.filter((l) => l.aprender).map((l) => ({ productId: l.productId, aprender: l.aprender })));
+
+    /**
+     * Confere a temperatura contra a conservação do produto.
+     *
+     * É AVISO, não impedimento. Recusar o lançamento seria pior: a mercadoria já
+     * chegou, e travar o sistema faria a pessoa lançar sem temperatura para
+     * conseguir seguir — perdendo justamente o registro que interessa. Assim fica
+     * registrado o que veio e o alerta aparece na tela e no relatório.
+     *
+     * As faixas são as usadas na prática em cozinha: refrigerado até 5 °C (com
+     * tolerância até 7 para o tempo de descarga), congelado a -12 °C ou menos.
+     */
+    const avisosDeTemperatura = [];
+    for (const item of limpos) {
+      if (item.temperatura === null) continue;
+      const produto = resultado.produtos.find((p) => p.id === item.productId);
+      if (!produto) continue;
+      const graus = item.temperatura;
+      const conservacao = produto.conservacao || "refrigerado";
+
+      if (conservacao === "refrigerado" && graus > 7) {
+        avisosDeTemperatura.push(
+          `${produto.nome}: chegou a ${graus} °C, acima do limite de refrigerado (até 7 °C na descarga). Registre a ocorrência com o fornecedor.`
+        );
+      } else if (conservacao === "congelado" && graus > -12) {
+        avisosDeTemperatura.push(
+          `${produto.nome}: chegou a ${graus} °C, acima do limite de congelado (-12 °C). Registre a ocorrência com o fornecedor.`
+        );
+      }
+    }
+
+    /**
+     * Etiquetas do recebimento.
+     *
+     * Elas NÃO mexem em estoque: o recebimento já somou a quantidade. Etiquetar
+     * aqui é só dar identidade ao que chegou — se também somasse, o mesmo
+     * mignon entraria duas vezes e o estoque dobraria no primeiro dia.
+     *
+     * Cada volume carrega o custo unitário da nota, e é isso que permite depois
+     * dizer "faltaram 2 etiquetas de mignon = R$ 30,00" em vez de só "faltam 2".
+     */
+    const cfg = await usar().config.ler();
+    // O rolo vem da configuração da impressora, não do pedido da tela
+    const rolo = impressora.acharRolo(cfg.rolo).id;
+    const etiquetasCriadas = [];
+    const avisos = [];
+
+    for (const registro of resultado.criados) {
+      const pedido = limpos.find((l) => l.productId === registro.productId);
+      const quantas = pedido ? pedido.etiquetas : 0;
+      if (!quantas) continue;
+
+      const produto = resultado.produtos.find((p) => p.id === registro.productId) || {};
+      const temperatura = pedido ? pedido.temperatura : null;
+      const porVolume = qtd(registro.quantidade / quantas);
+
+      /**
+       * Confere se a divisão fecha, comparando ANTES do arredondamento: 10 kg em
+       * 3 etiquetas dá 3,333 por volume, e 3 × 3,333 = 9,999 — a diferença é
+       * pequena o suficiente para escapar de uma tolerância grosseira, mas é
+       * justamente o caso que revela erro de digitação na quantidade.
+       */
+      const exato = Math.abs(registro.quantidade / quantas - porVolume) < 1e-9;
+      if (!exato) {
+        avisos.push(
+          `${registro.productNome}: ${quantas} etiquetas não dividem ${registro.quantidade} ${registro.unidade} de forma exata.`
+        );
+      }
+
+      /**
+       * O local de cada ITEM da nota, resolvido uma vez por item.
+       *
+       * Por item e não pela nota inteira porque uma entrega mistura destinos: o
+       * congelado vai para a câmara, o detergente vai para o DML, e a farinha
+       * para o estoque seco — tudo na mesma nota fiscal.
+       */
+      const onde = await local.resolver(usar(), pedido ? pedido.localId : "", produto);
+      if (onde.erro) return res.status(400).json({ error: onde.erro });
+
+      for (let i = 0; i < quantas; i += 1) {
+        const etiqueta = {
+          id: uid(),
+          tipo: "volume",
+          paiId: null,
+          productId: registro.productId,
+          productNome: registro.productNome,
+          localId: onde.localId,
+          localNome: onde.localNome,
+          categoria: produto.categoria || "",
+          conservacao: produto.conservacao || "refrigerado",
+          fornecedor: registro.fornecedor,
+          sif: produto.sif || "",
+          unidade: registro.unidade,
+          lote: texto(req.body.lote) || registro.numeroNF || "—",
+          pesoQuantidade: porVolume,
+          peso: `${porVolume} ${registro.unidade}`,
+          // O volume carrega o custo da nota: é o que valoriza a etiqueta perdida
+          custoUnitario: registro.custoUnitario,
+          valorEtiqueta: dinheiro(porVolume * registro.custoUnitario),
+          numeroNF: registro.numeroNF,
+          // A temperatura da chegada vai impressa na etiqueta, junto da data
+          temperatura,
+          dataManipulacao: registro.dataRecebimento,
+          // Volume recebido usa a validade original do fabricante, não a de aberto
+          validade: somarDias(registro.dataRecebimento, num(produto.validadeOriginalDias, 7)),
+          diasValidade: num(produto.validadeOriginalDias, 7),
+          usarOriginal: true,
+          tamanho: rolo,
+          rolo,
+          indiceNoLote: i + 1,
+          totalDoLote: quantas,
+          origemTipo: "recebimento",
+          origemId: registro.id,
+          responsavel: req.usuario.nome,
+          responsavelId: req.usuario.id,
+          baixaEm: null,
+          createdAt: agora(),
+        };
+
+        // baixarEstoque: false — o recebimento já somou. Ver o comentário acima.
+        const r = await usar().operacoes.criarEtiqueta({ etiqueta, baixarEstoque: false });
+        if (!r.erro) etiquetasCriadas.push(r.etiqueta);
+      }
+    }
+
+    /**
+     * Impressão pedida sem impressora configurada precisa RECLAMAR, não sumir.
+     * Antes o front só não pedia quando achava que não havia impressora — e
+     * quando esse palpite estava velho, o resultado era não imprimir sem dizer
+     * nada, que é o pior dos mundos. Agora quem decide e reporta é o servidor.
+     */
+    const impressao =
+      req.body.imprimir === true && etiquetasCriadas.length > 0
+        ? await imprimirOuEnfileirar({ etiquetas: etiquetasCriadas, cfg })
+        : null;
+
+    res.json({
+      ok: true,
+      criados: resultado.criados,
+      products: resultado.produtos,
+      totalNF: resultado.totalNF,
+      etiquetas: etiquetasCriadas,
+      primeiroQr: etiquetasCriadas.length ? await qr.svg(etiquetasCriadas[0].id) : null,
+      impressao,
+      avisos: [...avisos, ...avisosDeTemperatura],
+    });
+  })
+);
+
+module.exports = router;

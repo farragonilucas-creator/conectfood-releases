@@ -1,0 +1,1177 @@
+/**
+ * ============================================================
+ *  FIN.GO — o motor do financeiro
+ * ============================================================
+ *
+ * Veio inteiro do RITO Financeiro (o servidor que rodava sozinho na porta
+ * 3200, na pasta @RITOCAFÉ\@FINANCEIRO). As regras são as mesmas e foram
+ * mantidas de propósito, linha por linha: SEFAZ (distribuição de NF-e e
+ * ciência da operação), conectores bancários (Inter, Bradesco), ZIP das
+ * notas, gravação atômica com controle de versão e backup diário.
+ *
+ * O QUE MUDOU AO VIRAR MÓDULO DO CONECTFOOD.
+ *
+ *   - Sem servidor próprio e sem PIN próprio. Quem atende o navegador é o
+ *     Express da plataforma, e quem decide se a pessoa entra é o login do
+ *     ConectFOOD (src/routes/fin.js: fin.ver para ler, fin.lancar para
+ *     mudar). Dois logins para a mesma pessoa era exatamente o que a
+ *     plataforma existe para evitar (ver src/nucleo/modulos.js).
+ *   - Sem arquivos estáticos: a tela mora em public/fin/.
+ *   - As pastas não são mais "ao lado do programa". O serviço instalado pelo
+ *     MSI roda em Program Files, onde a atualização apaga tudo; os dados vão
+ *     para DATA_DIR\fin (C:\ProgramData\ConectFOOD\fin), junto do data.json.
+ *   - Na primeira vez, se a pasta estiver vazia, os dados do RITO Financeiro
+ *     antigo são COPIADOS para cá (ver `migrarDoAntigo`). Copiados, não
+ *     movidos: a pasta antiga fica como estava, e é a rede de segurança se
+ *     algo der errado nesta primeira subida.
+ *
+ * Este arquivo é CommonJS sem dependência, como o original — dá para testar
+ * a regra sem levantar Express.
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+
+/* As pastas só existem depois de `configurar` — ver o comentário dela, no fim deste arquivo.
+   RAIZ é a base dos caminhos RELATIVOS do config.json (RITO Pessoas, backups da obra): quando
+   os dados vieram do RITO Financeiro antigo, ela continua sendo a pasta @FINANCEIRO dele, e os
+   "../@GENTE/..." de lá seguem valendo sem ninguém reescrever o config. */
+let RAIZ = null, PASTA = null, DADOS_DIR = null, BACKUPS = null, ARQUIVO = null, CONFIG_ARQ = null;
+let NFE_ARQ = null, PASTA_NFE = null, PASTA_XML = null;
+
+const CONFIG_PADRAO = {
+  backupsGuardar: 90,
+  pastaExtraBackup: '',
+  pastaRitoPessoas: '../@GENTE/dados/rito-pessoas.json',
+  pastasBackupsObraERastreia: ['../rito-backups', '../backup'],
+  cnpj: '68769490000129',
+  uf: '35',
+  certificado: { arquivoPfx: '', senha: '' },
+  bancos: [],
+  pluggy: { clientId: '', clientSecret: '' }
+};
+let CONFIG = JSON.parse(JSON.stringify(CONFIG_PADRAO));
+
+
+function hoje() { return new Date().toISOString().slice(0, 10); }
+function log(...a) { console.log('[Fin.go]', ...a); }
+
+function lerDados() { try { return fs.readFileSync(ARQUIVO, 'utf8'); } catch (e) { return null; } }
+function revAtual() { const t = lerDados(); if (!t) return 0; try { return JSON.parse(t).rev || 0; } catch (e) { return 0; } }
+
+function gravarDados(texto, revCliente) {
+  const obj = JSON.parse(texto);
+  if (!obj || !Array.isArray(obj.lancamentos) || !Array.isArray(obj.categorias)) throw new Error('conteúdo inválido');
+  const rev = revAtual();
+  if (revCliente !== null && revCliente !== undefined && Number(revCliente) !== rev) {
+    const e = new Error('Os dados foram alterados em outro aparelho. Recarregue a página.'); e.codigo = 409; throw e;
+  }
+  obj.rev = rev + 1;
+  obj.atualizadoEm = new Date().toISOString();
+  const novo = JSON.stringify(obj);
+  const anterior = lerDados();
+  if (anterior) {
+    fs.writeFileSync(path.join(BACKUPS, 'anterior.json'), anterior);
+    const diario = path.join(BACKUPS, `${hoje()}.json`);
+    if (!fs.existsSync(diario)) fs.writeFileSync(diario, anterior);
+  }
+  const tmp = ARQUIVO + '.tmp';
+  fs.writeFileSync(tmp, novo);
+  fs.renameSync(tmp, ARQUIVO);
+  if (CONFIG.pastaExtraBackup) {
+    try { fs.mkdirSync(CONFIG.pastaExtraBackup, { recursive: true }); fs.copyFileSync(ARQUIVO, path.join(CONFIG.pastaExtraBackup, 'rito-financeiro.json')); }
+    catch (e) { log('aviso: cópia extra falhou:', e.message); }
+  }
+  podarBackups();
+  return obj.rev;
+}
+function podarBackups() {
+  try {
+    const arqs = fs.readdirSync(BACKUPS).filter(a => /^\d{4}-\d{2}-\d{2}\.json$/.test(a)).sort();
+    while (arqs.length > CONFIG.backupsGuardar) fs.unlinkSync(path.join(BACKUPS, arqs.shift()));
+  } catch (e) { }
+}
+/* O express.json da plataforma já leu o corpo quando ele é JSON (ver src/app.js: /api/fin tem
+   limite próprio, porque o banco inteiro viaja num PUT). Ler o stream de novo travaria para sempre:
+   ele já acabou. */
+function corpo(req) { if (req._body) return Promise.resolve(req.body === undefined ? '' : JSON.stringify(req.body)); return new Promise((res, rej) => { let s = ''; req.on('data', c => { s += c; if (s.length > 80e6) req.destroy(); }); req.on('end', () => res(s)); req.on('error', rej); }); }
+function json(res, code, obj) { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); }
+
+/* ---------- integrações locais ---------- */
+function ultimoArquivo(prefixoRegex) {
+  let melhor = null;
+  for (const dir0 of CONFIG.pastasBackupsObraERastreia || []) { const dir = path.resolve(RAIZ, dir0);
+    try {
+      for (const a of fs.readdirSync(dir)) {
+        if (!prefixoRegex.test(a)) continue;
+        const p = path.join(dir, a); const m = fs.statSync(p).mtimeMs;
+        if (!melhor || m > melhor.m) melhor = { p, m, nome: a };
+      }
+    } catch (e) { }
+  }
+  return melhor;
+}
+
+function integracaoPessoas() {
+  const p = path.resolve(RAIZ, CONFIG.pastaRitoPessoas);
+  if (!fs.existsSync(p)) return { ok: false, erro: 'Arquivo do RITO Pessoas não encontrado em ' + p };
+  const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const funcoes = Object.fromEntries((d.funcoes || []).map(f => [f.id, f.nome]));
+  const funcionarios = (d.funcionarios || []).map(f => ({
+    id: String(f.id || f.matricula || f.nome), matricula: f.matricula, nome: f.nome, regime: f.regime || 'CLT',
+    salario: Number(f.salario) || 0, status: f.status || 'ativo', admissao: f.admissao || '',
+    desligamento: (f.desligamento && f.desligamento.data) || '', funcao: funcoes[f.funcaoId] || ''
+  }));
+  return { ok: true, arquivo: p, atualizadoEm: d.atualizadoEm || null, funcionarios };
+}
+
+function integracaoObra() {
+  const u = ultimoArquivo(/^farragoni_backup_.*\.json$/);
+  if (!u) return { ok: false, erro: 'Nenhum backup do sistema da obra encontrado (farragoni_backup_*.json).' };
+  const d = JSON.parse(fs.readFileSync(u.p, 'utf8'));
+  const socios = ((d.config && d.config.socios) || []).map(s => (s.nome || '').trim());
+  const aportes = ((d.conta && d.conta.aportes) || []).map(a => ({ id: String(a.id), data: a.data, valor: Number(a.valor) || 0, descricao: a.desc || 'Aporte', socio: socios[a.socio_idx] || ('Sócio ' + (a.socio_idx + 1)) }));
+  const lancamentos = (d.lancamentos || []).map(l => ({ id: String(l.id), data: l.data || l.comp || '', valor: Number(l.total) || 0, categoria: l.cat || 'Sem categoria', descricao: l.desc || '' }));
+  return { ok: true, arquivo: u.nome, socios, aportes, lancamentos };
+}
+
+function integracaoRastreia() {
+  const u = ultimoArquivo(/^rito-backup-.*\.json$/);
+  if (!u) return { ok: false, erro: 'Nenhum backup do RITO Rastreia encontrado (rito-backup-*.json).' };
+  const d = JSON.parse(fs.readFileSync(u.p, 'utf8'));
+  const recebimentos = (d.recebimentos || []).map(r => ({ id: String(r.id), data: r.dataRecebimento || (r.createdAt || '').slice(0, 10), valor: Number(r.valorNF) || 0, produto: r.productNome || '', quantidade: r.quantidade, unidade: r.unidade, fornecedor: r.fornecedor && r.fornecedor !== '—' ? r.fornecedor : '', nf: r.numeroNF && r.numeroNF !== '—' ? r.numeroNF : '' }));
+  return { ok: true, arquivo: u.nome, recebimentos };
+}
+
+/* ---------- Pluggy (Open Finance) — opcional ---------- */
+async function pluggyChave() {
+  const c = CONFIG.pluggy || {};
+  if (!c.clientId || !c.clientSecret) throw new Error('Pluggy não configurado: preencha pluggy.clientId e pluggy.clientSecret no config.json.');
+  const r = await fetch('https://api.pluggy.ai/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: c.clientId, clientSecret: c.clientSecret }) });
+  if (!r.ok) throw new Error('Pluggy recusou as credenciais (' + r.status + ').');
+  return (await r.json()).apiKey;
+}
+async function pluggyTransacoes(accountId, de) {
+  const chave = await pluggyChave();
+  const itens = []; let pagina = 1, total = 1;
+  while (pagina <= total && pagina <= 20) {
+    const u = `https://api.pluggy.ai/transactions?accountId=${encodeURIComponent(accountId)}&from=${encodeURIComponent(de)}&pageSize=500&page=${pagina}`;
+    const r = await fetch(u, { headers: { 'X-API-KEY': chave } });
+    if (!r.ok) throw new Error('Pluggy: erro ao buscar transações (' + r.status + ').');
+    const j = await r.json(); total = j.totalPages || 1; pagina++;
+    for (const t of j.results || []) {
+      const v = Math.abs(Number(t.amount) || 0);
+      itens.push({ fitid: 'pluggy:' + t.id, data: String(t.date).slice(0, 10), valor: t.type === 'DEBIT' || Number(t.amount) < 0 ? -v : v, descricao: t.description || '' });
+    }
+  }
+  return itens;
+}
+
+/* ---------- Notas fiscais recebidas (NF-e contra o CNPJ do RITO) ----------
+   Duas fontes, que se somam:
+   1) XMLs colocados em importacoes/nfe (qualquer NF-e ou resumo baixado do portal/contador)
+   2) Distribuição DF-e da SEFAZ (NFeDistribuicaoDFe), usando o certificado A1 da empresa
+*/
+const https = require('https');
+const zlib = require('zlib');
+
+function tag(xml, nome) { const m = xml.match(new RegExp('<(?:\\w+:)?' + nome + '(?:\\s[^>]*)?>([\\s\\S]*?)</(?:\\w+:)?' + nome + '>')); return m ? m[1].trim() : ''; }
+function tags(xml, nome) { const r = new RegExp('<(?:\\w+:)?' + nome + '(?:\\s[^>]*)?>([\\s\\S]*?)</(?:\\w+:)?' + nome + '>', 'g'); const out = []; let m; while ((m = r.exec(xml))) out.push(m[1]); return out; }
+function soDigitos(s) { return String(s || '').replace(/\D/g, ''); }
+
+const num = v => Number(String(v || '').replace(',', '.')) || 0;
+function endereco(x) { if (!x) return ''; return [[tag(x, 'xLgr'), tag(x, 'nro')].filter(Boolean).join(', '), tag(x, 'xCpl'), tag(x, 'xBairro'), [tag(x, 'xMun'), tag(x, 'UF')].filter(Boolean).join('/'), tag(x, 'CEP')].filter(Boolean).join(' · '); }
+function impostoItem(imp) {
+  // pega o primeiro grupo de ICMS (ICMS00, ICMSSN102 etc.) e os valores mais úteis
+  const icms = tag(imp, 'ICMS'); const g = (icms.match(/<(?:\w+:)?(ICMS\w*)>/) || [])[1] || '';
+  const cst = tag(icms, 'CST') || tag(icms, 'CSOSN');
+  return { icmsGrupo: g, cstIcms: cst, vICMS: num(tag(icms, 'vICMS')), vICMSST: num(tag(icms, 'vICMSST')), vIPI: num(tag(tag(imp, 'IPI'), 'vIPI')), vPIS: num(tag(tag(imp, 'PIS'), 'vPIS')), vCOFINS: num(tag(tag(imp, 'COFINS'), 'vCOFINS')), vTotTrib: num(tag(imp, 'vTotTrib')) };
+}
+function lerNfeXml(xml) {
+  if (/<resNFe/.test(xml)) {
+    return { tipo: 'nota', chave: tag(xml, 'chNFe'), emitenteCnpj: soDigitos(tag(xml, 'CNPJ') || tag(xml, 'CPF')), emitenteNome: tag(xml, 'xNome'), emissao: tag(xml, 'dhEmi').slice(0, 10), valor: num(tag(xml, 'vNF')), duplicatas: [], completa: false, situacao: tag(xml, 'cSitNFe') === '1' ? 'autorizada' : (tag(xml, 'cSitNFe') === '3' ? 'cancelada' : 'denegada') };
+  }
+  if (/<(resEvento|procEventoNFe|evento)[\s>]/.test(xml) && !/<infNFe/.test(xml)) {
+    // evento sobre a nota: 110111 = cancelamento; 210210 = ciência (nossa); outros só registrados
+    return { tipo: 'evento', chave: tag(xml, 'chNFe'), tpEvento: tag(xml, 'tpEvento'), descricao: tag(xml, 'xEvento') || tag(xml, 'descEvento'), data: (tag(xml, 'dhEvento') || tag(xml, 'dhRegEvento')).slice(0, 10) };
+  }
+  if (/<infNFe/.test(xml)) {
+    const inf = tag(xml, 'infNFe'); const emit = tag(inf, 'emit'); const dest = tag(inf, 'dest'); const ide = tag(inf, 'ide'); const tot = tag(inf, 'ICMSTot');
+    const idm = xml.match(/<infNFe[^>]*Id="NFe(\d{44})"/);
+    const dups = tags(tag(inf, 'cobr'), 'dup').map(d => ({ numero: tag(d, 'nDup'), vencimento: tag(d, 'dVenc'), valor: num(tag(d, 'vDup')) }));
+    const itens = [];
+    const reDet = /<(?:\w+:)?det\s+nItem="(\d+)"[^>]*>([\s\S]*?)<\/(?:\w+:)?det>/g; let m;
+    while ((m = reDet.exec(inf))) {
+      const pr = tag(m[2], 'prod');
+      itens.push(Object.assign({ n: Number(m[1]), codigo: tag(pr, 'cProd'), ean: /^\d{8,14}$/.test(tag(pr, 'cEAN')) ? tag(pr, 'cEAN') : '', descricao: tag(pr, 'xProd'), ncm: tag(pr, 'NCM'), cest: tag(pr, 'CEST'), cfop: tag(pr, 'CFOP'), unidade: tag(pr, 'uCom'), quantidade: num(tag(pr, 'qCom')), valorUnitario: num(tag(pr, 'vUnCom')), valorTotal: num(tag(pr, 'vProd')), desconto: num(tag(pr, 'vDesc')), frete: num(tag(pr, 'vFrete')), lote: tag(tag(pr, 'rastro'), 'nLote'), validade: tag(tag(pr, 'rastro'), 'dVal'), infAdicional: tag(m[2], 'infAdProd') }, impostoItem(tag(m[2], 'imposto'))));
+    }
+    const pag = tags(tag(inf, 'pag'), 'detPag').map(d => ({ forma: tag(d, 'tPag'), valor: num(tag(d, 'vPag')) }));
+    return {
+      tipo: 'nota', chave: idm ? idm[1] : tag(xml, 'chNFe'), completa: true, situacao: 'autorizada',
+      emitenteCnpj: soDigitos(tag(emit, 'CNPJ') || tag(emit, 'CPF')), emitenteNome: tag(emit, 'xNome'), emitenteFantasia: tag(emit, 'xFant'), emitenteIE: tag(emit, 'IE'), emitenteEndereco: endereco(tag(emit, 'enderEmit')), emitenteTelefone: tag(tag(emit, 'enderEmit'), 'fone'), crt: tag(emit, 'CRT'),
+      destinatarioCnpj: soDigitos(tag(dest, 'CNPJ')), destinatarioNome: tag(dest, 'xNome'),
+      numero: tag(ide, 'nNF'), serie: tag(ide, 'serie'), modelo: tag(ide, 'mod'), naturezaOperacao: tag(ide, 'natOp'), emissao: (tag(ide, 'dhEmi') || tag(ide, 'dEmi')).slice(0, 10), saida: (tag(ide, 'dhSaiEnt') || '').slice(0, 10),
+      valor: num(tag(tot, 'vNF')), totais: { produtos: num(tag(tot, 'vProd')), frete: num(tag(tot, 'vFrete')), seguro: num(tag(tot, 'vSeg')), desconto: num(tag(tot, 'vDesc')), outros: num(tag(tot, 'vOutro')), ipi: num(tag(tot, 'vIPI')), icms: num(tag(tot, 'vICMS')), icmsST: num(tag(tot, 'vST')), pis: num(tag(tot, 'vPIS')), cofins: num(tag(tot, 'vCOFINS')), tributosAprox: num(tag(tot, 'vTotTrib')) },
+      itens, quantidadeItens: itens.length, duplicatas: dups, pagamentos: pag,
+      freteModalidade: tag(tag(inf, 'transp'), 'modFrete'), transportadora: tag(tag(tag(inf, 'transp'), 'transporta'), 'xNome'),
+      infComplementar: tag(tag(inf, 'infAdic'), 'infCpl'), protocolo: tag(tag(xml, 'infProt'), 'nProt'), autorizacao: (tag(tag(xml, 'infProt'), 'dhRecbto') || '').slice(0, 19)
+    };
+  }
+  return null;
+}
+function lerBaseNfe() { try { return JSON.parse(fs.readFileSync(NFE_ARQ, 'utf8')); } catch (e) { return { ultNSU: '000000000000000', maxNSU: '000000000000000', ultimaConsulta: null, notas: {} }; } }
+function gravarBaseNfe(b) { const tmp = NFE_ARQ + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(b)); fs.renameSync(tmp, NFE_ARQ); }
+function guardarNota(base, n, origem, xml) {
+  if (!n || !n.chave) return false;
+  if (n.tipo === 'evento') {
+    const nota = base.notas[n.chave] = base.notas[n.chave] || { chave: n.chave, completa: false, valor: 0, duplicatas: [] };
+    nota.eventos = (nota.eventos || []).filter(e => !(e.tpEvento === n.tpEvento && e.data === n.data)).concat([{ tpEvento: n.tpEvento, descricao: n.descricao, data: n.data }]);
+    if (n.tpEvento === '110111') nota.situacao = 'cancelada';
+    if (n.tpEvento === '210210') nota.ciencia = nota.ciencia || 'registrada';
+    return false;
+  }
+  const ant = base.notas[n.chave];
+  if (ant && ant.completa && !n.completa) return false; // não troca XML completo por resumo
+  if (xml) { try { fs.writeFileSync(path.join(PASTA_XML, n.chave + (n.completa ? '' : '-resumo') + '.xml'), xml); } catch (e) { log('aviso: não salvou XML', n.chave, e.message); } }
+  const indice = Object.assign({}, n); delete indice.itens; // o índice fica leve; os itens são lidos do XML guardado
+  if (ant && ant.situacao === 'cancelada') indice.situacao = 'cancelada';
+  base.notas[n.chave] = Object.assign({}, ant || {}, indice, { origem, atualizadoEm: new Date().toISOString(), temXml: !!(xml && n.completa) || !!(ant && ant.temXml) });
+  return !ant || (!ant.completa && n.completa) || (n.completa && !ant.temXml);
+}
+function lerNotaCompleta(chave) {
+  if (!/^\d{44}$/.test(chave)) return null;
+  for (const nome of [chave + '.xml', chave + '-resumo.xml']) {
+    const p = path.join(PASTA_XML, nome); if (fs.existsSync(p)) return { xml: fs.readFileSync(p, 'utf8'), nota: lerNfeXml(fs.readFileSync(p, 'utf8')) };
+  }
+  for (const a of fs.readdirSync(PASTA_NFE)) { if (!/\.xml$/i.test(a)) continue; const x = fs.readFileSync(path.join(PASTA_NFE, a), 'utf8'); if (x.includes(chave)) { const n = lerNfeXml(x); if (n && n.chave === chave) return { xml: x, nota: n }; } }
+  return null;
+}
+function importarPastaNfe() {
+  const base = lerBaseNfe(); let novas = 0, lidas = 0;
+  for (const a of fs.readdirSync(PASTA_NFE)) {
+    if (!/\.xml$/i.test(a)) continue;
+    lidas++;
+    try { const x = fs.readFileSync(path.join(PASTA_NFE, a), 'utf8'); if (guardarNota(base, lerNfeXml(x), 'xml:' + a, x)) novas++; } catch (e) { log('XML ignorado', a, e.message); }
+  }
+  gravarBaseNfe(base);
+  return { lidas, novas, total: Object.keys(base.notas).length };
+}
+function postSefaz(url, envelope, acao) {
+  const c = CONFIG.certificado || {};
+  if (!c.arquivoPfx || !fs.existsSync(path.resolve(RAIZ, c.arquivoPfx))) throw new Error('Certificado A1 não configurado: informe certificado.arquivoPfx e certificado.senha no config.json.');
+  const u = new URL(url);
+  return new Promise((ok, falha) => {
+    const req = https.request({ hostname: u.hostname, path: u.pathname, method: 'POST', pfx: fs.readFileSync(path.resolve(RAIZ, c.arquivoPfx)), passphrase: c.senha || '', headers: { 'Content-Type': `application/soap+xml; charset=utf-8; action="${acao}"`, 'Content-Length': Buffer.byteLength(envelope) } }, res => { let s = ''; res.setEncoding('utf8'); res.on('data', d => s += d); res.on('end', () => ok(s)); });
+    req.on('error', falha); req.setTimeout(60000, () => req.destroy(new Error('SEFAZ não respondeu em 60 s'))); req.end(envelope);
+  });
+}
+async function sincronizarSefaz() {
+  const cnpj = soDigitos(CONFIG.cnpj);
+  if (cnpj.length !== 14) throw new Error('Informe o "cnpj" da empresa no config.json.');
+  const base = lerBaseNfe();
+  if (base.bloqueadoAte && new Date(base.bloqueadoAte) > new Date()) throw new Error('A SEFAZ pede 1 hora entre consultas sem notas novas. Tente depois de ' + new Date(base.bloqueadoAte).toLocaleTimeString('pt-BR') + '.');
+  let novas = 0, chamadas = 0, msg = '';
+  while (chamadas < 25) {
+    chamadas++;
+    const env = `<?xml version="1.0" encoding="utf-8"?><soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope"><soap12:Body><nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe"><nfeDadosMsg><distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01"><tpAmb>1</tpAmb><cUFAutor>${CONFIG.uf || '35'}</cUFAutor><CNPJ>${cnpj}</CNPJ><distNSU><ultNSU>${base.ultNSU}</ultNSU></distNSU></distDFeInt></nfeDadosMsg></nfeDistDFeInteresse></soap12:Body></soap12:Envelope>`;
+    const resp = await postSefaz('https://www1.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx', env, 'http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse');
+    const cStat = tag(resp, 'cStat'); msg = tag(resp, 'xMotivo');
+    if (cStat === '137' || cStat === '656') { base.bloqueadoAte = new Date(Date.now() + 61 * 60000).toISOString(); break; }
+    if (cStat !== '138') throw new Error('SEFAZ: ' + cStat + ' — ' + msg);
+    const docs = resp.match(/<docZip[^>]*>[^<]+<\/docZip>/g) || [];
+    for (const d of docs) {
+      const xml = zlib.gunzipSync(Buffer.from(d.replace(/<[^>]+>/g, ''), 'base64')).toString('utf8');
+      if (guardarNota(base, lerNfeXml(xml), 'sefaz', xml)) novas++;
+    }
+    base.ultNSU = tag(resp, 'ultNSU') || base.ultNSU; base.maxNSU = tag(resp, 'maxNSU') || base.maxNSU;
+    if (base.ultNSU >= base.maxNSU) { base.bloqueadoAte = new Date(Date.now() + 61 * 60000).toISOString(); break; }
+  }
+  base.ultimaConsulta = new Date().toISOString();
+  gravarBaseNfe(base);
+  return { novas, total: Object.keys(base.notas).length, mensagem: msg, ultNSU: base.ultNSU, maxNSU: base.maxNSU };
+}
+
+/* ---------- Manifestação do destinatário: Ciência da Operação (evento 210210) ----------
+   Avisa a SEFAZ que o RITO tomou conhecimento da nota (não é aceite nem recusa).
+   Depois dela, a SEFAZ passa a entregar o XML completo na próxima busca.
+   O evento é assinado (XMLDSig, RSA-SHA1, C14N) com a chave do certificado A1, em PEM. */
+/* Tira chave e certificado em PEM de dentro do próprio .pfx (node-forge), para a
+   Ciência funcionar sem a pessoa precisar ter os .pem separados. Grava ao lado do
+   .pfx, na pasta do Fin.go, e lembra no config.json. */
+function extrairPemDoPfx() {
+  const c = CONFIG.certificado || {};
+  const arq = c.arquivoPfx && path.resolve(RAIZ, c.arquivoPfx);
+  if (!arq || !fs.existsSync(arq)) return false;
+  let forge; try { forge = require('node-forge'); } catch (e) { return false; }
+  try {
+    const p12 = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(fs.readFileSync(arq).toString('binary')), false, c.senha || '');
+    const sacoChave = (p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag] || [])[0]
+      || (p12.getBags({ bagType: forge.pki.oids.keyBag })[forge.pki.oids.keyBag] || [])[0];
+    const certs = p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag] || [];
+    if (!sacoChave || !certs.length) return false;
+    // O certificado certo é o que casa com a chave (o .pfx pode trazer a cadeia junto)
+    const pub = forge.pki.setRsaPublicKey(sacoChave.key.n, sacoChave.key.e);
+    const doTitular = certs.find((b) => b.cert && b.cert.publicKey && b.cert.publicKey.n && b.cert.publicKey.n.equals(pub.n)) || certs[0];
+    const pasta = path.dirname(arq);
+    const grava = (nome, txt) => { const alvo = path.join(pasta, nome); fs.writeFileSync(alvo + '.tmp', txt); fs.renameSync(alvo + '.tmp', alvo); return alvo; };
+    const novo = { ...c,
+      chavePem: grava('a1-chave.pem', forge.pki.privateKeyToPem(sacoChave.key)),
+      certificadoPem: grava('a1-certificado.pem', forge.pki.certificateToPem(doTitular.cert)) };
+    CONFIG.certificado = novo;
+    let arquivo = {}; try { arquivo = JSON.parse(fs.readFileSync(CONFIG_ARQ, 'utf8')); } catch (e) { }
+    arquivo.certificado = novo;
+    fs.writeFileSync(CONFIG_ARQ + '.tmp', JSON.stringify(arquivo, null, 2)); fs.renameSync(CONFIG_ARQ + '.tmp', CONFIG_ARQ);
+    log('certificado', 'chave PEM extraída do .pfx para a Ciência da Operação');
+    return true;
+  } catch (e) { log('certificado', 'não consegui extrair a chave do .pfx', e.message); return false; }
+}
+function chaveCertificadoPem() {
+  let c = CONFIG.certificado || {};
+  const existe = (x) => x && fs.existsSync(path.resolve(RAIZ, x));
+  if (!existe(c.chavePem) || !existe(c.certificadoPem)) { extrairPemDoPfx(); c = CONFIG.certificado || {}; }
+  if (!existe(c.chavePem) || !existe(c.certificadoPem)) throw new Error('Para a Ciência da Operação falta a chave do certificado. Em Fin.go → Integrações → Trocar certificado A1, envie de novo o .pfx junto com o arquivo .pem da chave.');
+  const key = fs.readFileSync(path.resolve(RAIZ, c.chavePem), 'utf8'), cert = fs.readFileSync(path.resolve(RAIZ, c.certificadoPem), 'utf8');
+  const m = cert.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/); if (!m) throw new Error('certificadoPem não contém um certificado.');
+  return { key, certB64: m[1].replace(/\s+/g, '') };
+}
+function dataHoraBrasilia(d = new Date()) {
+  const t = new Date(d.getTime() - 3 * 3600000).toISOString().slice(0, 19); return t + '-03:00';
+}
+function assinarEvento(infEventoSemNs, id, key, certB64) {
+  // C14N de infEvento: herda o namespace padrão do <evento>, por isso o xmlns entra no elemento canonizado
+  const canon = infEventoSemNs.replace('<infEvento ', '<infEvento xmlns="http://www.portalfiscal.inf.br/nfe" ');
+  const digest = crypto.createHash('sha1').update(canon, 'utf8').digest('base64');
+  const signedInfo = `<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></CanonicalizationMethod><SignatureMethod Algorithm="http://www.w3.org/2000/09/xmldsig#rsa-sha1"></SignatureMethod><Reference URI="#${id}"><Transforms><Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></Transform><Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></Transform></Transforms><DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"></DigestMethod><DigestValue>${digest}</DigestValue></Reference></SignedInfo>`;
+  const assinatura = crypto.createSign('RSA-SHA1').update(signedInfo, 'utf8').sign(key, 'base64');
+  return `<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">${signedInfo.replace(' xmlns="http://www.w3.org/2000/09/xmldsig#"', '')}<SignatureValue>${assinatura}</SignatureValue><KeyInfo><X509Data><X509Certificate>${certB64}</X509Certificate></X509Data></KeyInfo></Signature>`;
+}
+function montarEventoCiencia(chave, cnpj, key, certB64, quando) {
+  const id = 'ID210210' + chave + '01';
+  const inf = `<infEvento Id="${id}"><cOrgao>91</cOrgao><tpAmb>1</tpAmb><CNPJ>${cnpj}</CNPJ><chNFe>${chave}</chNFe><dhEvento>${dataHoraBrasilia(quando)}</dhEvento><tpEvento>210210</tpEvento><nSeqEvento>1</nSeqEvento><verEvento>1.00</verEvento><detEvento versao="1.00"><descEvento>Ciencia da Operacao</descEvento></detEvento></infEvento>`;
+  return `<evento versao="1.00">${inf}${assinarEvento(inf, id, key, certB64)}</evento>`;
+}
+async function enviarCiencia(chaves) {
+  const cnpj = soDigitos(CONFIG.cnpj); const { key, certB64 } = chaveCertificadoPem();
+  const base = lerBaseNfe(); const resultado = [];
+  const validas = [...new Set(chaves)].filter(ch => /^\d{44}$/.test(ch) && base.notas[ch] && !base.notas[ch].completa);
+  for (let i = 0; i < validas.length; i += 20) {
+    const lote = validas.slice(i, i + 20);
+    const env = `<envEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>${Date.now().toString().slice(-15)}</idLote>${lote.map(ch => montarEventoCiencia(ch, cnpj, key, certB64)).join('')}</envEvento>`;
+    const soap = `<?xml version="1.0" encoding="utf-8"?><soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope"><soap12:Body><nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4">${env}</nfeDadosMsg></soap12:Body></soap12:Envelope>`;
+    const resp = await postSefaz('https://www.nfe.fazenda.gov.br/NFeRecepcaoEvento4/NFeRecepcaoEvento4.asmx', soap, 'http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento');
+    const cLote = tag(resp, 'cStat');
+    if (cLote !== '128') throw new Error('SEFAZ recusou o lote de ciência: ' + cLote + ' — ' + tag(resp, 'xMotivo'));
+    for (const r of tags(resp, 'retEvento')) {
+      const ch = tag(r, 'chNFe'), st = tag(r, 'cStat'), mot = tag(r, 'xMotivo');
+      const ok = st === '135' || st === '136' || st === '573'; // registrado, registrado sem vínculo, duplicidade (já existia)
+      if (base.notas[ch]) base.notas[ch].ciencia = ok ? 'registrada' : 'erro: ' + st + ' ' + mot;
+      resultado.push({ chave: ch, cStat: st, motivo: mot, ok });
+    }
+  }
+  gravarBaseNfe(base);
+  return resultado;
+}
+
+/* ---------- ZIP sem dependências (arquivos guardados sem compressão) ---------- */
+const CRC_TAB = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = CRC_TAB[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function montarZip(arquivos) {
+  const partes = [], central = []; let pos = 0;
+  for (const { nome, dados } of arquivos) {
+    const n = Buffer.from(nome, 'utf8'), crc = crc32(dados);
+    const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6); lh.writeUInt16LE(0, 8); lh.writeUInt32LE(0, 10); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(dados.length, 18); lh.writeUInt32LE(dados.length, 22); lh.writeUInt16LE(n.length, 26); lh.writeUInt16LE(0, 28);
+    partes.push(lh, n, dados);
+    const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x0800, 8); ch.writeUInt16LE(0, 10); ch.writeUInt32LE(0, 12); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(dados.length, 20); ch.writeUInt32LE(dados.length, 24); ch.writeUInt16LE(n.length, 28); ch.writeUInt32LE(pos, 42);
+    central.push(ch, n); pos += 30 + n.length + dados.length;
+  }
+  const cd = Buffer.concat(central); const fim = Buffer.alloc(22); fim.writeUInt32LE(0x06054b50, 0); fim.writeUInt16LE(arquivos.length, 8); fim.writeUInt16LE(arquivos.length, 10); fim.writeUInt32LE(cd.length, 12); fim.writeUInt32LE(pos, 16);
+  return Buffer.concat([...partes, cd, fim]);
+}
+
+/* ---------- Bancos por API própria (conectores) ----------
+   Cada banco tem portal de desenvolvedor, certificado e credenciais próprios.
+   O conector do Banco Inter está implementado (extrato); os demais ficam prontos para preencher.
+   Formato devolvido: [{fitid, data, valor (negativo = saída), descricao}]
+*/
+function requisicaoMtls(opcoes, corpoTxt) {
+  return new Promise((ok, falha) => {
+    const req = https.request(opcoes, res => { let s = ''; res.setEncoding('utf8'); res.on('data', d => s += d); res.on('end', () => ok({ status: res.statusCode, texto: s })); });
+    req.on('error', falha); req.setTimeout(60000, () => req.destroy(new Error('O banco não respondeu em 60 s'))); if (corpoTxt) req.write(corpoTxt); req.end();
+  });
+}
+/* --- Banco Inter PJ ---
+   OAuth2 client_credentials com TLS mútuo (certificado da aplicação emitido no Internet Banking PJ).
+   Extrato completo paginado: traz nome e documento de quem pagou/recebeu, usados no desempate da conciliação.
+   O certificado pode vir de arquivo (certificadoCrt/certificadoKey) ou do texto PEM (cert/key) no config.json. */
+function pem(c, campoArquivo, campoTexto) {
+  if (c[campoTexto]) return String(c[campoTexto]).trim().replace(/^["']|["']$/g, '').replace(/\\n/g, '\n');
+  if (c[campoArquivo]) return fs.readFileSync(path.resolve(RAIZ, c[campoArquivo]), 'utf8');
+  throw new Error('Falta o certificado do banco no config.json (' + campoArquivo + ').');
+}
+const TOKENS = {};
+async function interToken(c, escopo) {
+  const k = c.id + '|' + escopo, t = TOKENS[k];
+  if (t && t.expira > Date.now() + 60000) return t.token;
+  const tls = { cert: pem(c, 'certificadoCrt', 'cert'), key: pem(c, 'certificadoKey', 'key') };
+  if (!/BEGIN [A-Z ]*CERTIFICATE/.test(tls.cert) || !/BEGIN [A-Z ]*PRIVATE KEY/.test(tls.key)) throw new Error('Certificado ou chave do Inter não estão no formato PEM (.crt e .key).');
+  const form = new URLSearchParams({ client_id: c.clientId, client_secret: c.clientSecret, grant_type: 'client_credentials', scope: escopo }).toString();
+  const r = await requisicaoMtls(Object.assign({ hostname: 'cdpj.partners.bancointer.com.br', path: '/oauth/v2/token', method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form) } }, tls), form);
+  if (r.status !== 200) throw new Error(r.status === 401 || r.status === 400 ? 'O Inter recusou as credenciais (Client ID/Secret ou escopo de extrato não liberado na integração).' : 'Inter: erro ao autenticar (' + r.status + ').');
+  const j = JSON.parse(r.texto); TOKENS[k] = { token: j.access_token, expira: Date.now() + (Number(j.expires_in) || 3600) * 1000 };
+  return j.access_token;
+}
+async function interGet(c, caminho, escopo) {
+  const tls = { cert: pem(c, 'certificadoCrt', 'cert'), key: pem(c, 'certificadoKey', 'key') };
+  const h = { Authorization: 'Bearer ' + await interToken(c, escopo) }; if (c.contaCorrente) h['x-conta-corrente'] = c.contaCorrente;
+  const r = await requisicaoMtls(Object.assign({ hostname: 'cdpj.partners.bancointer.com.br', path: caminho, method: 'GET', headers: h }, tls));
+  if (r.status !== 200) throw new Error('Inter respondeu ' + r.status + ' em ' + caminho.split('?')[0] + '.');
+  return JSON.parse(r.texto);
+}
+function contraparteInter(t) {
+  const credito = t.tipoOperacao === 'C', d = t.detalhes || {};
+  const lados = credito ? ['pagador', 'remetente'] : ['recebedor', 'beneficiario', 'favorecido', 'destinatario'];
+  let nome = credito ? (d.nomePagador || (d.pagador || {}).nome || (d.pagador || {}).razaoSocial || (d.remetente || {}).nome) : (d.nomeRecebedor || (d.recebedor || {}).nome || (d.beneficiario || {}).nome || (d.favorecido || {}).nome || (d.destinatario || {}).nome);
+  let doc = credito ? (d.cpfCnpjPagador || (d.pagador || {}).cpfCnpj || (d.remetente || {}).cpfCnpj) : (d.cpfCnpjRecebedor || (d.recebedor || {}).cpfCnpj || (d.beneficiario || {}).cpfCnpj || (d.favorecido || {}).cpfCnpj || (d.destinatario || {}).cpfCnpj);
+  if (!nome || !doc) for (const [k, v] of Object.entries(d)) {
+    const kl = k.toLowerCase(); if (!lados.some(l => kl.includes(l))) continue;
+    if (!nome && typeof v === 'string' && /nome|razao/.test(kl)) nome = v;
+    if (!doc && typeof v === 'string' && /cpf|cnpj|documento/.test(kl)) doc = v;
+  }
+  if (!nome) { const m = String(t.descricao || '').match(/-\s*([A-ZÀ-Ú][A-ZÀ-Ú0-9 .&]{2,})\s*-\s*([\d./-]{11,18})/i); if (m) { nome = m[1].trim(); doc = doc || m[2]; } }
+  doc = String(doc || '').replace(/\D/g, '');
+  if (doc && doc === String(CONFIG.cnpj || '').replace(/\D/g, '')) { doc = ''; nome = ''; } // nunca usar o próprio CNPJ como contraparte
+  return { contraparteNome: nome || '', contraparteDoc: doc };
+}
+
+/* --- auxiliares do Bradesco --- */
+const soNum = v => String(v || '').split('-')[0].replace(/\D/g, ''); // agência e conta sem o dígito
+const ddmmaaaa = iso => iso.slice(8, 10) + iso.slice(5, 7) + iso.slice(0, 4);
+const addDiasIso = (iso, n) => { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const numBR = v => { const t = String(v || '').trim(); if (!t) return 0; return Number(t.replace(/\./g, '').replace(',', '.')) || 0; };
+function bradescoHost(c) { if (c.host) return c.host; return c.ambiente === 'sandbox' ? 'openapisandbox.prebanco.com.br' : 'openapi.bradesco.com.br'; }
+function bradescoTls(c) {
+  // usa o certificado A1 da empresa (o mesmo da SEFAZ) se o conector não tiver um próprio
+  if (c.certificadoCrt || c.cert) return { cert: pem(c, 'certificadoCrt', 'cert'), key: pem(c, 'certificadoKey', 'key') };
+  const arq = c.certificadoPfx || (CONFIG.certificado || {}).arquivoPfx; const senha = c.certificadoPfx ? c.senhaPfx : (CONFIG.certificado || {}).senha;
+  if (!arq) throw new Error('Bradesco: informe o certificado (certificadoPfx) ou configure o certificado A1 da empresa no config.json.');
+  return { pfx: fs.readFileSync(path.resolve(RAIZ, arq)), passphrase: senha || '' };
+}
+async function bradescoToken(c) {
+  const k = c.id + '|bradesco', t = TOKENS[k];
+  if (t && t.expira > Date.now() + 120000) return t.token; // o banco pede para reaproveitar o token (vale 1 h)
+  if (!c.clientId || !c.clientSecret) throw new Error('Bradesco: falta clientId e clientSecret no config.json (gerados em Credenciais no Bradesco Developers).');
+  const form = new URLSearchParams({ grant_type: 'client_credentials', client_id: c.clientId, client_secret: c.clientSecret }).toString();
+  const r = await requisicaoMtls(Object.assign({ hostname: bradescoHost(c), port: c.porta || 443, path: '/auth/server-mtls/v2/token', method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(form) } }, bradescoTls(c)), form);
+  if (r.status !== 200) {
+    if (/SSL with client authentication/i.test(r.texto)) throw new Error('Bradesco recusou o certificado: ele precisa ser o mesmo enviado ao gerar a credencial no portal.');
+    if (/client credentials were not valid/i.test(r.texto)) throw new Error('Bradesco recusou o Client ID ou o Client Secret.');
+    throw new Error('Bradesco: erro ao gerar o token (' + r.status + ').');
+  }
+  const j = JSON.parse(r.texto); TOKENS[k] = { token: j.access_token, expira: Date.now() + (Number(j.expires_in) || 3600) * 1000 };
+  return j.access_token;
+}
+async function bradescoGet(c, caminho) {
+  const r = await requisicaoMtls(Object.assign({ hostname: bradescoHost(c), port: c.porta || 443, path: caminho, method: 'GET', headers: { Authorization: 'Bearer ' + await bradescoToken(c), 'Content-Type': 'application/json' } }, bradescoTls(c)));
+  let j = null; try { j = JSON.parse(r.texto); } catch (e) { }
+  if (r.status === 401 || r.status === 403) { delete TOKENS[c.id + '|bradesco']; throw new Error('Bradesco: acesso negado (' + r.status + '). Confira se a assinatura do produto Saldo e extrato está ativa e ligada a esta credencial.'); }
+  if (r.status !== 200) throw new Error('Bradesco respondeu ' + r.status + (j && j.mensagem ? ': ' + j.mensagem : '') + '.');
+  return j || {};
+}
+// Percorre a resposta e pega todo lançamento com data, valor e sinal; ignora "Saldo Anterior" e lançamentos futuros.
+// O número do documento se repete, então o identificador é um hash do conteúdo + a ordem dentro da seção.
+function lancamentosBradesco(j, c) {
+  const out = [];
+  const visitar = (no, secao) => {
+    if (Array.isArray(no)) { const vistos = {}; for (const x of no) visitar1(x, secao, vistos); return; }
+    if (no && typeof no === 'object') for (const [k, v] of Object.entries(no)) visitar(v, secao + '/' + k);
+  };
+  const visitar1 = (x, secao, vistos) => {
+    if (!x || typeof x !== 'object') return;
+    if (!(x.dataLancamento && x.valorLancamento !== undefined && x.sinalLancamento !== undefined)) { visitar(x, secao); return; }
+    if (/saldo\s*anterior|futuro/i.test(secao) || ['01', '04', '05'].includes(String(x.tipoLancamento || '').padStart(2, '0'))) return;
+    if (!String(x.sinalLancamento).trim()) return;
+    const m = String(x.dataLancamento).match(/(\d{2})\/(\d{2})\/(\d{4})/); if (!m) return;
+    const data = `${m[3]}-${m[2]}-${m[1]}`, v = numBR(x.valorLancamento), valor = x.sinalLancamento === '-' ? -v : v;
+    const descricao = [x.descritivoLancamentoCompleto || x.descritivoLancamentoAbreviado, String(x.segundaLinhalLancamento || '').trim()].filter(Boolean).join(' — ');
+    const base = [c.id, data, valor.toFixed(2), x.codigoLancamento || '', x.numeroDocumento || '', descricao].join('|');
+    vistos[base] = (vistos[base] || 0) + 1;
+    out.push({ fitid: 'bradesco:' + crypto.createHash('sha1').update(base + '|' + vistos[base]).digest('hex').slice(0, 20), data, valor, descricao, contraparteNome: '', contraparteDoc: '' });
+  };
+  visitar(j, '');
+  return out;
+}
+/* --- Bradesco: API "Pagamento de boletos de cobrança" 3.2.7 — SÓ A PARTE QUE LÊ ---
+   O produto paga boleto, mas o Fin.go usa dois recursos dele, e os dois só leem:
+     - validaTituloPagamento: dado um código de barras ou linha digitável, o
+       banco diz quem é o beneficiário DE VERDADE (CNPJ e nome registrados na
+       Núclea/CIP), o valor atualizado, o vencimento e se o título está no DDA.
+       É a arma contra boleto adulterado: o PDF diz uma coisa, o banco diz outra.
+     - agendamentos-pgto/listar: os pagamentos já feitos pela conta, para dar
+       baixa no contas a pagar sem ninguém digitar.
+   O banco NUNCA movimenta dinheiro por aqui. A lista abaixo é a única porta de
+   saída: pré-efetivação e efetivação (que pagam) não estão nela, e
+   bradescoPost recusa qualquer caminho fora dela — mesmo que alguém escreva a
+   chamada um dia, ela não sai. A credencial deste produto TEM poder de pagar
+   no banco; quem garante que o Fin.go não paga é esta lista. */
+const BRADESCO_SO_LEITURA = new Set([
+  '/boleto/pagamento-cobranca/v1/cobranca-valida-titulo-pagamento/validaTituloPagamento',
+  '/boleto/pagamento-cobranca/v1/cobranca-agendamentos-pgto/listar',
+]);
+async function bradescoPost(c, caminho, corpo) {
+  if (!BRADESCO_SO_LEITURA.has(caminho)) throw new Error('Fin.go não chama este recurso do Bradesco: ele só consulta, nunca paga.');
+  const txt = JSON.stringify(corpo);
+  const r = await requisicaoMtls(Object.assign({ hostname: bradescoHost(c), port: c.porta || 443, path: caminho, method: 'POST', headers: { Authorization: 'Bearer ' + await bradescoToken(c), 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(txt) } }, bradescoTls(c)), txt);
+  let j = null; try { j = JSON.parse(r.texto); } catch (e) { }
+  if (r.status === 401 || r.status === 403) { delete TOKENS[c.id + '|bradesco']; throw new Error('Bradesco: acesso negado (' + r.status + '). Confira se a assinatura de Pagamento de boletos está ativa e ligada a esta credencial.'); }
+  if (r.status !== 200) throw new Error('Bradesco respondeu ' + r.status + (j && (j.mensagem || j.causa) ? ': ' + [j.mensagem, j.causa].filter(Boolean).join(' — ') : '') + '.');
+  return j || {};
+}
+// A conta de débito é a mesma do extrato: se o conector de boletos não tiver agência/conta próprias, usa as do "bradesco-pj".
+function contaDebitoBradesco(c) {
+  const irmao = (CONFIG.bancos || []).find(b => b.banco === 'bradesco' && b.agencia && b.conta) || {};
+  const agencia = soNum(c.agencia || irmao.agencia), conta = soNum(c.conta || irmao.conta);
+  if (!agencia || !conta) throw new Error('Bradesco: informe agência e conta (em Integrações → Conectar).');
+  return { agencia: Number(agencia), conta: Number(conta) };
+}
+const aaaammdd = n => { const t = String(n || '').replace(/\D/g, ''); return t.length === 8 && t !== '00000000' ? `${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6, 8)}` : ''; };
+const docBradesco = n => { const t = String(n || '').replace(/\D/g, '').replace(/^0+/, ''); return !t ? '' : t.length <= 11 ? t.padStart(11, '0') : t.padStart(14, '0'); };
+/** Normaliza a resposta de validaTituloPagamento no formato que a tela e a regra de fraude usam. */
+function tituloBradesco(j) {
+  return {
+    beneficiario: String(j.nmCedente || '').trim(), nomeFantasia: String(j.nomeFantasiaBeneficiario || '').trim(),
+    cnpjBeneficiario: docBradesco(j.cnpjCpfCedente), pagador: String(j.nomeSacado || '').trim(), cnpjPagador: docBradesco(j.cnpjSacado),
+    valor: Number(j.valorTitulo) || 0, valorCobrado: Number(j.valorCobrado) || 0, vencimento: aaaammdd(j.dataVencimento),
+    dda: j.tituloDda === 'S', banco: String(j.nmBanco || '').trim(), codBarras: String(j.codBarras || ''), mensagem: String(j.causa || j.mensagem || '').trim(),
+  };
+}
+async function consultarBoletoBanco(linha) {
+  const c = (CONFIG.bancos || []).find(b => b.banco === 'bradesco-boletos');
+  if (!c) throw new Error('Conector de boletos do Bradesco não configurado.');
+  const d = String(linha || '').replace(/\D/g, '');
+  if (d.length === 48 && d[0] === '8') throw new Error('Conta de consumo ou tributo: o banco não valida por esta consulta.');
+  if (d.length !== 44 && d.length !== 47) throw new Error('Linha digitável (47 dígitos) ou código de barras (44 dígitos) inválido.');
+  const { agencia, conta } = contaDebitoBradesco(c);
+  const corpo = d.length === 44
+    ? { tipoEntrada: 1, dadosEntrada: '0000000000' + d, bancoTitulo: Number(d.slice(0, 3)), agenciaDeb: agencia, contaDeb: conta }
+    : { tipoEntrada: 2, dadosEntrada: `${d.slice(0, 5)}.${d.slice(5, 10)} ${d.slice(10, 15)}.${d.slice(15, 21)} ${d.slice(21, 26)}.${d.slice(26, 32)} ${d[32]} ${d.slice(33)}`, bancoTitulo: Number(d.slice(0, 3)), agenciaDeb: agencia, contaDeb: conta };
+  const j = await bradescoPost(c, '/boleto/pagamento-cobranca/v1/cobranca-valida-titulo-pagamento/validaTituloPagamento', corpo);
+  if (Number(j.codigoRetorno) && Number(j.codigoRetorno) !== 2194) throw new Error('Bradesco: ' + (j.causa || j.mensagem || 'código ' + j.codigoRetorno)); // 2194 = consulta ok, título vencido
+  return Object.assign(tituloBradesco(j), { consultadoEm: new Date().toISOString() });
+}
+/** Pagamentos EFETUADOS (situação 1) no período, com paginação de 200 em 200. */
+async function pagamentosBoletoBanco(de, ate) {
+  const c = (CONFIG.bancos || []).find(b => b.banco === 'bradesco-boletos');
+  if (!c) throw new Error('Conector de boletos do Bradesco não configurado.');
+  const { agencia, conta } = contaDebitoBradesco(c);
+  const out = []; let restart = '';
+  for (let volta = 0; volta < 100; volta++) {
+    const j = await bradescoPost(c, '/boleto/pagamento-cobranca/v1/cobranca-agendamentos-pgto/listar', { versaoLayout: 1, bancoDaContaDebito: 237, agenciaDaContaDebito: agencia, contaCorrenteDebito: conta, situacaoPagamento: 1, dataInicial: de.replace(/-/g, ''), dataFinal: ate.replace(/-/g, ''), restartEntrada: restart });
+    for (const p of j.agendamentos || []) out.push({ data: aaaammdd(p.dataPagamento), vencimento: aaaammdd(p.dataVencimento), valor: Number(p.valorInformado || p.valorCalculado) || 0, protocolo: String(p.protocoloPagamento || ''), bancoEmissor: Number(p.bancoEmissor) || 0 });
+    if (j.indMaisPagina !== 'S' || !j.restartSaida) break;
+    restart = j.restartSaida;
+  }
+  return out;
+}
+
+/* --- Clara (conta PJ): o DDA do CNPJ, por API ---
+   A Clara é a única conta do RITO que entrega por API a lista de boletos
+   emitidos contra o CNPJ (DDA). Autenticação: certificado mTLS emitido pela
+   própria Clara + token OAuth (POST /oauth/token com Basic client_id:secret).
+   Os três arquivos do projeto (chave pública, chave privada e JSON com as
+   credenciais) chegam pela tela, do navegador do administrador direto para
+   DATA_DIR\fin\clara — nunca por e-mail, nunca pelo chat.
+   O fin.go só LÊ: GET /api/v2/payments/dda. Pagar boleto pela Clara (POST
+   /api/v2/payments) não está aqui, e claraGet não sabe fazer POST. */
+function claraHost(c) { return c.host || 'public-api.br.clara.com'; }
+function claraTls(c) { return { cert: pem(c, 'certificadoCrt', 'cert'), key: pem(c, 'certificadoKey', 'key') }; }
+async function claraToken(c) {
+  const k = c.id + '|clara', t = TOKENS[k];
+  if (t && t.expira > Date.now() + 300000) return t.token;
+  if (!c.clientId || !c.clientSecret) throw new Error('Clara: envie os arquivos do projeto em Integrações → Conectar Clara.');
+  const r = await requisicaoMtls(Object.assign({ hostname: claraHost(c), port: 443, path: '/oauth/token', method: 'POST', headers: { Authorization: 'Basic ' + Buffer.from(c.clientId + ':' + c.clientSecret).toString('base64'), 'Content-Length': 0 } }, claraTls(c)));
+  if (r.status !== 200) throw new Error('Clara: erro ao gerar o token (' + r.status + ')' + (/certificate|ssl/i.test(r.texto) ? ' — o certificado não foi aceito; confira se é o do mesmo projeto do Client ID.' : '.'));
+  const j = JSON.parse(r.texto); TOKENS[k] = { token: j.access_token, expira: Date.now() + (Number(j.expires_in) || 3600) * 1000 };
+  return j.access_token;
+}
+async function claraGet(c, caminho) {
+  const r = await requisicaoMtls(Object.assign({ hostname: claraHost(c), port: 443, path: caminho, method: 'GET', headers: { Authorization: 'Bearer ' + await claraToken(c), Accept: 'application/json' } }, claraTls(c)));
+  let j = null; try { j = JSON.parse(r.texto); } catch (e) { }
+  if (r.status === 401 || r.status === 403) { delete TOKENS[c.id + '|clara']; throw new Error('Clara: acesso negado (' + r.status + '). Confira se o projeto tem permissão de leitura de pagamentos/DDA.'); }
+  if (r.status !== 200) throw new Error('Clara respondeu ' + r.status + (j && (j.message || j.error) ? ': ' + (j.message || j.error) : '') + '.');
+  return j;
+}
+/** Os boletos DDA pendentes do CNPJ, já com a linha digitável (que só vem no detalhe de cada um). */
+async function ddaClara() {
+  const c = (CONFIG.bancos || []).find(b => b.banco === 'clara');
+  if (!c) throw new Error('Conector da Clara não configurado.');
+  const j = await claraGet(c, '/api/v2/payments/dda');
+  const lista = Array.isArray(j) ? j : (j && (j.content || j.data || j.items)) || [];
+  const out = [];
+  for (const d of lista) {
+    let det = d, erroDetalhe = '';
+    const id = d.uuid || d.id || d.invoiceUuid || '';
+    const ja = extrairDda(d, CONFIG.cnpj);
+    if (!ja.linha && id) { try { det = Object.assign({}, d, await claraGet(c, '/api/v2/payments/dda/' + encodeURIComponent(id))); } catch (e) { erroDetalhe = e.message; } }
+    const x = extrairDda(det, CONFIG.cnpj);
+    if (!x.nome && x.cnpj) { const n = await nomePorCnpj(x.cnpj); x.nome = n.nome; x.fantasia = n.fantasia; }
+    out.push({ uuid: String(id), beneficiario: x.nome, fantasia: x.fantasia || '', cnpj: x.cnpj, valor: x.valor, vencimento: x.vencimento, linha: x.linha, status: x.status,
+      // a resposta como veio (é dado de boleto, não segredo): é o que permite acertar o mapeamento se a Clara mudar nomes de campo
+      bruto: Object.assign({}, det, erroDetalhe ? { _erroDetalhe: erroDetalhe } : {}) });
+  }
+  return out;
+}
+/**
+ * O NOME A PARTIR DO CNPJ.
+ *
+ * A Clara manda o CNPJ do beneficiário (payeeTaxIdentifier) e mais nada sobre
+ * ele — nem razão social, nem nome fantasia. Sem nome, a tela de boletos vira
+ * uma lista de números, e quem decide pagar precisa saber para quem.
+ *
+ * A ordem é a do mais confiável para o menos:
+ *   1. notas fiscais da SEFAZ: o mesmo CNPJ já emitiu nota contra o RITO, e o
+ *      nome está ali, assinado — é também o caso em que o boleto é legítimo;
+ *   2. a base pública da Receita (BrasilAPI), para fornecedor que ainda não
+ *      emitiu nota — que é justamente o boleto que merece desconfiança.
+ * O resultado fica guardado em dados/cnpj-nomes.json: razão social não muda
+ * toda semana, e a consulta pública tem limite de uso.
+ */
+const CNPJ_CACHE = () => path.join(DADOS_DIR, 'cnpj-nomes.json');
+let ESPACO_CNPJ_MS = 700; // as consultas públicas limitam pedidos por minuto
+function espacoCnpj(ms) { ESPACO_CNPJ_MS = ms; } // só para os testes
+async function nomePorCnpj(cnpj) {
+  const d = String(cnpj || '').replace(/\D/g, '');
+  if (d.length !== 14 && d.length !== 11) return { nome: '', fantasia: '' };
+  try {
+    const n = Object.values(lerBaseNfe().notas || {}).find(x => x.emitenteCnpj === d && x.emitenteNome);
+    if (n) return { nome: n.emitenteNome, fantasia: n.emitenteFantasia || '', fonte: 'nota fiscal' };
+  } catch (e) { }
+  let cache = {}; try { cache = JSON.parse(fs.readFileSync(CNPJ_CACHE(), 'utf8')); } catch (e) { }
+  if (cache[d] && cache[d].nome) return cache[d];
+  if (d.length !== 14) return { nome: '', fantasia: '' }; // CPF não tem consulta pública, e não deve ter
+  /* Três bases públicas, uma de reserva para a outra. A primeira versão só
+     tinha a BrasilAPI e ela recusou os 10 CNPJs sem nota do RITO, em silêncio:
+     pedido sem identificação e um atrás do outro é o que esses serviços
+     bloqueiam. Agora cada pedido se identifica, as consultas são espaçadas e a
+     falha vai para o log com o motivo. */
+  const fontes = [
+    ['BrasilAPI', 'https://brasilapi.com.br/api/cnpj/v1/' + d, j => ({ nome: j.razao_social, fantasia: j.nome_fantasia })],
+    ['Minha Receita', 'https://minhareceita.org/' + d, j => ({ nome: j.razao_social, fantasia: j.nome_fantasia })],
+    ['CNPJ.ws', 'https://publica.cnpj.ws/cnpj/' + d, j => ({ nome: j.razao_social, fantasia: j.estabelecimento && j.estabelecimento.nome_fantasia })],
+  ];
+  const motivos = [];
+  for (const [nomeFonte, url, ler] of fontes) {
+    try {
+      await new Promise(ok => setTimeout(ok, ESPACO_CNPJ_MS));
+      const r = await fetch(url, { signal: AbortSignal.timeout(12000), headers: { Accept: 'application/json', 'User-Agent': 'ConectFOOD-fin.go/1.0 (financeiro RITO Cafe)' } });
+      if (!r.ok) { motivos.push(nomeFonte + ' ' + r.status); continue; }
+      const x = ler(await r.json());
+      const res = { nome: String(x.nome || '').trim(), fantasia: String(x.fantasia || '').trim(), fonte: nomeFonte, em: new Date().toISOString() };
+      if (!res.nome) { motivos.push(nomeFonte + ' sem razão social'); continue; }
+      cache[d] = res; const tmp = CNPJ_CACHE() + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(cache)); fs.renameSync(tmp, CNPJ_CACHE());
+      return res;
+    } catch (e) { motivos.push(nomeFonte + ' ' + (e.name === 'TimeoutError' ? 'sem resposta' : e.message)); }
+  }
+  log('não achei o nome do CNPJ ' + d + ': ' + motivos.join('; '));
+  return { nome: '', fantasia: '' };
+}
+
+/**
+ * POR QUE PROCURAR EM VEZ DE LER UM CAMPO FIXO.
+ *
+ * A documentação da Clara diz `issuer` (texto) e `barcodeDigitableLine`, mas a
+ * resposta real do RITO chegou sem nada nesses campos: os 19 primeiros boletos
+ * entraram só com valor e vencimento. Em vez de apostar em outro nome, isto
+ * varre a resposta inteira:
+ *   - linha digitável: qualquer valor com 44, 47 ou 48 dígitos;
+ *   - CNPJ/CPF do emissor: 14 ou 11 dígitos em campo que NÃO seja de pagador
+ *     (pagador é o próprio RITO) e que não seja o CNPJ do RITO;
+ *   - nome: texto em campo com cara de emissor/beneficiário/cedente.
+ */
+function extrairDda(o, cnpjRito) {
+  const plano = [];
+  const andar = (v, k) => { if (Array.isArray(v)) v.forEach((x, i) => andar(x, k + '.' + i)); else if (v && typeof v === 'object') for (const [kk, vv] of Object.entries(v)) andar(vv, k ? k + '.' + kk : kk); else if (v !== null && v !== undefined && String(v).trim()) plano.push([k, v]); };
+  andar(o || {}, '');
+  const dig = v => String(v).replace(/\D/g, '');
+  const rito = dig(cnpjRito || '');
+  const pagador = /payer|pagador|sacado(?!r)|debtor|client|customer|holder|owner|company\.?(tax|doc|cnpj)/i;
+  const emissorRx = /issuer|benef|payee|cedente|assignor|recipient|creditor|emissor|emitente|sacador|merchant|favorecido|razao|supplier|fornecedor/i;
+  const ehLinha = v => [44, 47, 48].includes(dig(v).length) && /^[\d\s.\-]+$/.test(String(v).trim());
+  const linha = (plano.find(([k, v]) => /digit|barcode|barra|linha|line|typeable/i.test(k) && ehLinha(v)) || plano.find(([, v]) => ehLinha(v)) || [])[1] || '';
+  const ehDoc = v => { const d = dig(v); return (d.length === 14 || d.length === 11) && d !== rito && String(v).replace(/[\d.\-\/\s]/g, '') === ''; };
+  const cnpj = dig((plano.find(([k, v]) => emissorRx.test(k) && !pagador.test(k) && ehDoc(v)) || plano.find(([k, v]) => /doc|tax|cnpj|cpf/i.test(k) && !pagador.test(k) && ehDoc(v)) || [])[1] || '');
+  const ehNome = v => typeof v === 'string' && /[a-zà-ú]{2}/i.test(v) && dig(v).length < v.length / 2 && !/^[0-9a-f-]{32,36}$/i.test(v) && !/^(PENDING|PAID|SUCCESS|FAILED|PROCESSING|OPEN|CANCEL\w*|EXPIRED|BRL)$/i.test(v);
+  const nome = String((plano.find(([k, v]) => emissorRx.test(k) && !pagador.test(k) && !/doc|tax|cnpj|cpf|id$|uuid|bank|banco|code/i.test(k) && ehNome(v)) || plano.find(([k, v]) => /(^|\.)(name|nome|description|descricao)$/i.test(k) && !pagador.test(k) && ehNome(v)) || [])[1] || '').trim();
+  const num = k => { const p = plano.find(([kk]) => k.test(kk)); return p ? Number(p[1]) : 0; };
+  const valor = Math.round((num(/(^|\.)(amount|valor|value|nominalAmount|totalAmount)$/i) || 0) * 100) / 100;
+  const venc = (plano.find(([k]) => /due|venc|expir/i.test(k)) || [])[1] || '';
+  const status = String((plano.find(([k]) => /(^|\.)status$/i.test(k)) || [])[1] || '');
+  return { linha: String(linha).trim(), cnpj, nome, valor, vencimento: String(venc).slice(0, 10), status };
+}
+/**
+ * Grava os três arquivos do projeto da Clara. O JSON de credenciais vem como a
+ * Clara baixa; os nomes dos campos variam entre clientId/client_id, então os
+ * dois são aceitos. Os arquivos ficam só no servidor, com permissão restrita.
+ */
+function salvarClara({ cert, key, credenciais }) {
+  const c = (CONFIG.bancos || []).find(b => b.banco === 'clara');
+  if (!c) throw new Error('Conector da Clara não existe.');
+  let cred = {}; try { cred = JSON.parse(String(credenciais || '{}')); } catch (e) { throw new Error('O arquivo de credenciais da Clara não é um JSON válido.'); }
+  const achar = (o, nomes) => { for (const n of nomes) if (o && o[n]) return String(o[n]).trim(); for (const v of Object.values(o || {})) if (v && typeof v === 'object') { const r = achar(v, nomes); if (r) return r; } return ''; };
+  const id = achar(cred, ['clientId', 'client_id', 'clientID', 'ClientId']), secret = achar(cred, ['clientSecret', 'client_secret', 'ClientSecret']);
+  if (!id || !secret) throw new Error('Não achei Client ID e Client Secret no arquivo de credenciais da Clara.');
+  if (!/BEGIN [A-Z ]*CERTIFICATE/.test(cert || '')) throw new Error('O arquivo de chave pública (certificado) da Clara não parece um certificado PEM.');
+  if (!/BEGIN [A-Z ]*PRIVATE KEY/.test(key || '')) throw new Error('O arquivo de chave privada da Clara não parece uma chave PEM.');
+  const dir = path.join(PASTA, 'clara'); fs.mkdirSync(dir, { recursive: true });
+  const fc = path.join(dir, 'clara-certificado.pem'), fk = path.join(dir, 'clara-chave.pem');
+  fs.writeFileSync(fc, cert, { mode: 0o600 }); fs.writeFileSync(fk, key, { mode: 0o600 });
+  return salvarBanco(c.id, { clientId: id, clientSecret: secret, certificadoCrt: fc, certificadoKey: fk });
+}
+
+const CONECTORES = {
+  async inter(c, de, ate) {
+    const itens = [];
+    for (let pagina = 0; pagina < 1000; pagina++) {
+      const j = await interGet(c, `/banking/v2/extrato/completo?dataInicio=${de}&dataFim=${ate}&pagina=${pagina}&tamanhoPagina=100`, 'extrato.read');
+      for (const t of j.transacoes || []) {
+        const v = Math.abs(Number(t.valor) || 0), data = String(t.dataEntrada || t.dataTransacao || '').slice(0, 10);
+        const id = t.idTransacao || crypto.createHash('sha1').update([c.id, data, t.tipoOperacao, t.tipoTransacao, t.valor, t.descricao].join('|')).digest('hex').slice(0, 20);
+        itens.push(Object.assign({ fitid: 'inter:' + id, data, valor: t.tipoOperacao === 'D' ? -v : v, descricao: [t.titulo, t.descricao].filter(Boolean).join(' — ') }, contraparteInter(t)));
+      }
+      if (j.ultimaPagina !== false || !(j.transacoes || []).length) break;
+    }
+    return itens;
+  },
+  async interTestar(c) {
+    const j = await interGet(c, '/banking/v2/saldo', 'extrato.read');
+    return 'Conexão com o Inter funcionando. Saldo disponível: R$ ' + Number(j.disponivel || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 });
+  },
+  // itau(c, de, ate) { ... }  — portal: devportal.itau.com.br
+  // Bradesco — API "Saldo e extrato" 5.3.7 (manual 2.2.2), Bradesco Developers.
+  // Token: POST /auth/server-mtls/v2/token (mTLS, form-urlencoded, válido 1 h).
+  // Extrato: GET /v1/fornecimento-extratos-contas/extratos?agencia&conta&dataInicio&dataFim (ddmmaaaa)&tipo=cc
+  async bradesco(c, de, ate) {
+    const itens = new Map();
+    // janelas de 30 dias (limite de 5.000 lançamentos por consulta)
+    for (let ini = de; ini <= ate; ini = addDiasIso(ini, 31)) {
+      const fim = addDiasIso(ini, 30) < ate ? addDiasIso(ini, 30) : ate;
+      const j = await bradescoGet(c, '/v1/fornecimento-extratos-contas/extratos?' + new URLSearchParams({ agencia: soNum(c.agencia), conta: soNum(c.conta), dataInicio: ddmmaaaa(ini), dataFim: ddmmaaaa(fim), tipo: 'cc', tipoOperacao: '1' }));
+      for (const it of lancamentosBradesco(j, c)) if (!itens.has(it.fitid) && it.data >= de && it.data <= ate) itens.set(it.fitid, it);
+    }
+    return [...itens.values()];
+  },
+  async bradescoTestar(c) {
+    const j = await bradescoGet(c, '/v1/fornecimento-saldos-contas/saldos?' + new URLSearchParams({ agencia: soNum(c.agencia), conta: soNum(c.conta), tipoOperacao: '1' }));
+    const cc = j.saldoCC || {}; const disp = (cc.lstLancamentosSaldos || []).find(x => /DISPONIVEL/i.test(x.nomeProduto || '')) || (cc.lstLancamentosSaldos || []).find(x => /SALDO TOTAL/i.test(x.nomeProduto || ''));
+    if (cc.codigoRetorno && !['00', '01'].includes(String(cc.codigoRetorno))) throw new Error('Bradesco: ' + (cc.mensagem || 'código ' + cc.codigoRetorno));
+    return `Conexão com o Bradesco funcionando (${(cc.nomeCliente || '').trim() || 'conta ' + c.conta}). ${disp ? (disp.nomeProduto || 'Saldo').replace(':', '') + ' R$ ' + (disp.sinalSaldo === '-' ? '-' : '') + disp.valorLancamento : ''}`.trim();
+  },
+  // O conector de boletos não traz extrato: ele existe para consultar boleto e listar pagamentos (ver BRADESCO_SO_LEITURA).
+  async 'bradesco-boletos'() { throw new Error('O conector "Bradesco Boletos" é só para conferir boletos e baixar pagamentos. Para o extrato, use o "Bradesco PJ".'); },
+  async 'bradesco-boletosTestar'(c) {
+    const hoje = new Date().toISOString().slice(0, 10);
+    const lista = await pagamentosBoletoBanco(addDiasIso(hoje, -7), hoje);
+    return `Conexão com o Bradesco (boletos) funcionando. ${lista.length} pagamento(s) de boleto nos últimos 7 dias.`;
+  },
+  async clara() { throw new Error('A Clara aqui é só para o DDA (boletos contra o CNPJ). O extrato vem dos outros bancos.'); },
+  async claraTestar() { const l = await ddaClara(); return `Conexão com a Clara funcionando. ${l.length} boleto(s) no DDA do CNPJ.`; },
+  // sicoob(c, de, ate) { ... } — portal: developers.sicoob.com.br
+};
+async function extratoBanco(idConector, de, ate) {
+  const c = (CONFIG.bancos || []).find(b => b.id === idConector);
+  if (!c) throw new Error('Conector "' + idConector + '" não está em config.json → bancos.');
+  const fn = CONECTORES[c.banco];
+  if (!fn) throw new Error('O conector para "' + c.banco + '" ainda não foi implementado. Hoje: ' + Object.keys(CONECTORES).filter(k => !k.endsWith('Testar')).join(', ') + '.');
+  return fn(c, de, ate);
+}
+
+/* ---------- servidor ---------- */
+async function atender(req, res) {
+  const url = new URL(req.url, 'http://x');
+  try {
+    if (url.pathname === '/api/info') return json(res, 200, { app: 'Fin.go', exigePin: false, arquivo: ARQUIVO, origem: CONFIG.origem || null, pluggy: !!(CONFIG.pluggy && CONFIG.pluggy.clientId), hora: new Date().toISOString() });
+    if (url.pathname.startsWith('/api/')) {
+      if (url.pathname === '/api/dados' && req.method === 'GET') {
+        const t = lerDados(); res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(t || 'null');
+      }
+      if (url.pathname === '/api/dados' && req.method === 'PUT') {
+        const t = await corpo(req);
+        try { const rev = gravarDados(t, req.headers['x-rev']); log('gravado', (t.length / 1024).toFixed(1) + ' KB', 'rev', rev); return json(res, 200, { ok: true, rev }); }
+        catch (e) { return json(res, e.codigo || 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/backups' && req.method === 'GET') {
+        const L = fs.readdirSync(BACKUPS).filter(a => a.endsWith('.json')).sort().reverse().map(a => ({ nome: a, bytes: fs.statSync(path.join(BACKUPS, a)).size }));
+        return json(res, 200, L);
+      }
+      const m = url.pathname.match(/^\/api\/backups\/([\w.-]+\.json)$/);
+      if (m && req.method === 'GET') { const p = path.join(BACKUPS, m[1]); if (!fs.existsSync(p)) return json(res, 404, { erro: 'não existe' }); res.writeHead(200, { 'Content-Type': 'application/json' }); return fs.createReadStream(p).pipe(res); }
+      if (url.pathname === '/api/integracoes/pessoas') return json(res, 200, integracaoPessoas());
+      if (url.pathname === '/api/integracoes/obra') return json(res, 200, integracaoObra());
+      if (url.pathname === '/api/integracoes/rastreia') return json(res, 200, integracaoRastreia());
+      if (url.pathname === '/api/integracoes/pluggy/transacoes' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}');
+        try { return json(res, 200, { ok: true, itens: await pluggyTransacoes(b.accountId, b.de) }); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/nfe' && req.method === 'GET') {
+        const r = importarPastaNfe(); const b = lerBaseNfe();
+        return json(res, 200, { ok: true, pasta: PASTA_NFE, importadas: r, ultimaConsulta: b.ultimaConsulta, bloqueadoAte: b.bloqueadoAte || null, automatica: SINC_STATUS, buscando: SINC_RODANDO, sefazConfigurada: !!(CONFIG.certificado && CONFIG.certificado.arquivoPfx && fs.existsSync(path.resolve(RAIZ, CONFIG.certificado.arquivoPfx))), notas: Object.values(b.notas) });
+      }
+      const mx = url.pathname.match(/^\/api\/nfe\/(\d{44})(\/xml)?$/);
+      if (mx && req.method === 'GET') {
+        const r = lerNotaCompleta(mx[1]); if (!r) return json(res, 404, { erro: 'XML desta nota ainda não foi baixado.' });
+        if (mx[2]) { res.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Disposition': `attachment; filename="NFe${mx[1]}.xml"` }); return res.end(r.xml); }
+        const ind = lerBaseNfe().notas[mx[1]] || {};
+        return json(res, 200, Object.assign({}, r.nota, { eventos: ind.eventos || [], ciencia: ind.ciencia || '', situacao: ind.situacao || r.nota.situacao }));
+      }
+      if (url.pathname === '/api/nfe/zip' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}'); const ind = lerBaseNfe().notas;
+        const arqs = []; const faltando = [];
+        for (const ch of (b.chaves || []).filter(x => /^\d{44}$/.test(x))) {
+          const r = lerNotaCompleta(ch); if (!r) { faltando.push(ch); continue; }
+          const n = ind[ch] || r.nota; const nome = `${(n.emissao || '').replace(/-/g, '')}_${String(n.emitenteNome || 'emitente').replace(/[^\w]+/g, '-').slice(0, 30)}_NF${n.numero || ch.slice(25, 34)}${r.nota.completa ? '' : '_RESUMO'}.xml`;
+          arqs.push({ nome, dados: Buffer.from(r.xml, 'utf8') });
+        }
+        if (!arqs.length) return json(res, 404, { erro: 'Nenhuma das notas selecionadas tem XML guardado ainda.' });
+        res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="notas-rito-${hoje()}.zip"`, 'X-Faltando': String(faltando.length) });
+        return res.end(montarZip(arqs));
+      }
+      if (url.pathname === '/api/nfe/rebaixar' && req.method === 'POST') {
+        // volta o ponteiro da SEFAZ ao início: a próxima busca baixa de novo tudo o que ainda está disponível (cerca de 3 meses), agora com itens
+        const base = lerBaseNfe(); base.ultNSU = '000000000000000'; gravarBaseNfe(base);
+        return json(res, 200, { ok: true, bloqueadoAte: base.bloqueadoAte || null });
+      }
+      if (url.pathname === '/api/nfe/ciencia' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}');
+        try { return json(res, 200, { ok: true, resultado: await enviarCiencia(b.chaves || []) }); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/nfe/sincronizar' && req.method === 'POST') {
+        try { return json(res, 200, Object.assign({ ok: true }, await sincronizarSefaz())); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/boletos/consultar' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}');
+        try { return json(res, 200, { ok: true, titulo: await consultarBoletoBanco(b.linha) }); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/boletos/pagamentos' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}');
+        try { return json(res, 200, { ok: true, pagamentos: await pagamentosBoletoBanco(b.de, b.ate) }); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      const mc = url.pathname.match(/^\/api\/cnpj\/(\d{14})$/);
+      if (mc && req.method === 'GET') return json(res, 200, Object.assign({ ok: true }, await nomePorCnpj(mc[1])));
+      if (url.pathname === '/api/dda/clara' && req.method === 'GET') {
+        try { return json(res, 200, { ok: true, boletos: await ddaClara() }); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/bancos' && req.method === 'GET') {
+        return json(res, 200, { conectores: (CONFIG.bancos || []).map(b => ({ id: b.id, banco: b.banco, nome: b.nome || b.banco, implementado: !!CONECTORES[b.banco], configurado: !!(b.clientId && b.clientSecret) })), disponiveis: Object.keys(CONECTORES).filter(k => !k.endsWith('Testar')), pluggy: !!(CONFIG.pluggy && CONFIG.pluggy.clientId) });
+      }
+      if (url.pathname === '/api/bancos/testar' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}');
+        try {
+          if (b.conector === 'pluggy') { await pluggyChave(); return json(res, 200, { ok: true, mensagem: 'Credenciais do Pluggy aceitas.' }); }
+          const c = (CONFIG.bancos || []).find(x => x.id === b.conector); if (!c) throw new Error('Conector "' + b.conector + '" não está em config.json → bancos.');
+          const fn = CONECTORES[c.banco + 'Testar']; if (!fn) throw new Error('Ainda não há teste para ' + c.banco + '.');
+          return json(res, 200, { ok: true, mensagem: await fn(c) });
+        } catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      if (url.pathname === '/api/bancos/extrato' && req.method === 'POST') {
+        const b = JSON.parse(await corpo(req) || '{}');
+        try { return json(res, 200, { ok: true, itens: await extratoBanco(b.conector, b.de, b.ate) }); }
+        catch (e) { return json(res, 400, { erro: e.message }); }
+      }
+      return json(res, 404, { erro: 'rota não existe' });
+    }
+    return json(res, 404, { erro: 'rota não existe' });
+  } catch (e) { log('erro', e.message); json(res, 500, { erro: e.message }); }
+}
+
+/* ---------- busca automática na SEFAZ ----------
+   Ao abrir e depois a cada 65 minutos (a SEFAZ exige 1 hora entre consultas sem notas novas).
+   Na primeira vez depois desta versão, se houver notas completas sem o XML guardado, volta o ponteiro
+   ao início para baixar tudo de novo com os itens. */
+let SINC_RODANDO = false, SINC_STATUS = { ultima: null, erro: null, novas: 0 };
+async function sincronizarAutomatico(motivo) {
+  if (SINC_RODANDO) return; const c = CONFIG.certificado || {};
+  if (!c.arquivoPfx) return;
+  const base = lerBaseNfe();
+  if (base.bloqueadoAte && new Date(base.bloqueadoAte) > new Date()) return;
+  SINC_RODANDO = true;
+  try { importarPastaNfe(); const r = await sincronizarSefaz(); SINC_STATUS = { ultima: new Date().toISOString(), erro: null, novas: r.novas }; log(`SEFAZ (${motivo}): ${r.novas} nota(s) nova(s) ou completada(s). ${r.mensagem || ''}`); }
+  catch (e) { SINC_STATUS = { ultima: new Date().toISOString(), erro: e.message, novas: 0 }; log('SEFAZ (' + motivo + '): ' + e.message); }
+  finally { SINC_RODANDO = false; }
+}
+function prepararRebaixaComItens() {
+  const base = lerBaseNfe();
+  const faltam = Object.values(base.notas || {}).filter(n => n.completa && !n.temXml).length;
+  if (faltam && !base.rebaixadoComItens) { base.ultNSU = '000000000000000'; base.rebaixadoComItens = new Date().toISOString(); gravarBaseNfe(base); log(`${faltam} nota(s) sem itens: a próxima busca baixa tudo de novo da SEFAZ.`); }
+}
+
+/* ============================================================
+   CONFIGURAR, MIGRAR, LIGAR A BUSCA AUTOMÁTICA
+   ============================================================ */
+
+/**
+ * Onde o RITO Financeiro antigo pode estar.
+ *
+ * O serviço do Windows roda como LocalSystem, e LocalSystem não tem OneDrive:
+ * a variável %OneDrive% que existe na sessão do Lucas não existe para ele.
+ * Por isso a busca varre C:\Users\*\OneDrive*\@RITOCAFÉ\@FINANCEIRO em vez
+ * de confiar no ambiente. FIN_ORIGEM, se definida, ganha de tudo.
+ *
+ * O nome da pasta é comparado normalizado (NFC): "É" pode estar gravado como
+ * um caractere só ou como "E" + acento, conforme quem criou a pasta, e as duas
+ * formas parecem iguais na tela e são diferentes para o sistema de arquivos.
+ */
+function origensProvaveis() {
+  const achados = [];
+  const tentar = (p) => { try { if (p && fs.existsSync(path.join(p, 'dados', 'rito-financeiro.json'))) achados.push(p); } catch (e) { } };
+  const filho = (pai, nome) => { try { const n = fs.readdirSync(pai).find(a => a.normalize('NFC').toLowerCase() === nome.normalize('NFC').toLowerCase()); return n ? path.join(pai, n) : null; } catch (e) { return null; } };
+  if (process.env.FIN_ORIGEM) tentar(process.env.FIN_ORIGEM);
+  const nuvens = [process.env.OneDriveCommercial, process.env.OneDriveConsumer, process.env.OneDrive].filter(Boolean);
+  if (process.platform === 'win32') {
+    const usuarios = path.join(process.env.SystemDrive || 'C:', '\\Users');
+    try {
+      for (const u of fs.readdirSync(usuarios)) {
+        try { for (const d of fs.readdirSync(path.join(usuarios, u))) if (/^onedrive/i.test(d)) nuvens.push(path.join(usuarios, u, d)); } catch (e) { }
+      }
+    } catch (e) { }
+  }
+  for (const n of nuvens) { const rito = filho(n, '@RITOCAFÉ'); if (rito) tentar(filho(rito, '@FINANCEIRO')); }
+  // o mais recente primeiro: se houver duas cópias (dois usuários no mesmo PC), vale a que foi usada por último
+  return [...new Set(achados)].sort((a, b) => fs.statSync(path.join(b, 'dados', 'rito-financeiro.json')).mtimeMs - fs.statSync(path.join(a, 'dados', 'rito-financeiro.json')).mtimeMs);
+}
+
+/**
+ * Traz os dados do RITO Financeiro antigo, UMA vez.
+ *
+ * Só roda com a pasta do Fin.go vazia (sem rito-financeiro.json). Depois disso
+ * nunca mais: se rodasse de novo, um lançamento feito aqui seria apagado pela
+ * cópia velha de lá.
+ *
+ * O config.json vem junto, menos `porta` e `pin` — eram do servidor antigo e
+ * aqui não significam nada. Caminhos relativos continuam relativos à pasta
+ * antiga (ver RAIZ), e o certificado A1 continua onde está (Documentos\
+ * RITO-certificados): copiar chave privada para mais um lugar é mais um lugar
+ * para ela vazar.
+ */
+function migrarDoAntigo(origens) {
+  if (fs.existsSync(ARQUIVO)) return null;
+  const origem = origens[0];
+  if (!origem) return null;
+  fs.cpSync(path.join(origem, 'dados'), DADOS_DIR, { recursive: true, force: false, errorOnExist: false });
+  let antigo = {};
+  try { antigo = JSON.parse(fs.readFileSync(path.join(origem, 'config.json'), 'utf8')); } catch (e) { }
+  delete antigo.porta; delete antigo.pin;
+  const novo = Object.assign(JSON.parse(JSON.stringify(CONFIG_PADRAO)), antigo, { origem, migradoEm: new Date().toISOString() });
+  delete novo.porta; delete novo.pin;
+  fs.writeFileSync(CONFIG_ARQ, JSON.stringify(novo, null, 2));
+  try {
+    fs.writeFileSync(path.join(origem, 'MIGRADO-PARA-FIN.GO.txt'),
+      'Os dados desta pasta foram copiados para o Fin.go (modulo financeiro do ConectFOOD) em ' + new Date().toLocaleString('pt-BR') + '.\r\n' +
+      'A partir de agora use o Fin.go pela tela do ConectFOOD. NAO abra mais o iniciar.bat daqui:\r\n' +
+      'os dois juntos consultam a SEFAZ com o mesmo certificado e ela bloqueia por 1 hora (consumo indevido).\r\n' +
+      'Esta pasta ficou como estava, como copia de seguranca.\r\n');
+  } catch (e) { }
+  log('dados do RITO Financeiro copiados de', origem);
+  return { origem };
+}
+
+/**
+ * Aponta o motor para a pasta dele e lê o config.
+ *
+ * Fica numa função, e não no topo do arquivo, porque quem sabe onde é a pasta
+ * é a plataforma (config.dataDir) — e a suíte de testes precisa apontar cada
+ * cenário para uma pasta temporária sem herdar nada de outro.
+ */
+function configurar(pasta, opcoes = {}) {
+  PASTA = pasta;
+  DADOS_DIR = path.join(pasta, 'dados');
+  BACKUPS = path.join(pasta, 'backups');
+  ARQUIVO = path.join(DADOS_DIR, 'rito-financeiro.json');
+  CONFIG_ARQ = path.join(pasta, 'config.json');
+  NFE_ARQ = path.join(DADOS_DIR, 'nfe-recebidas.json');
+  PASTA_XML = path.join(DADOS_DIR, 'nfe-xml');
+  for (const d of [DADOS_DIR, BACKUPS, PASTA_XML]) fs.mkdirSync(d, { recursive: true });
+
+  CONFIG = JSON.parse(JSON.stringify(CONFIG_PADRAO));
+  let migracao = null;
+  try { migracao = migrarDoAntigo(opcoes.origens || origensProvaveis()); }
+  catch (e) { log('não consegui copiar os dados do RITO Financeiro antigo:', e.message); }
+
+  try { CONFIG = Object.assign(CONFIG, JSON.parse(fs.readFileSync(CONFIG_ARQ, 'utf8'))); }
+  catch (e) { fs.writeFileSync(CONFIG_ARQ, JSON.stringify(CONFIG, null, 2)); }
+
+  /* O conector de boletos do Bradesco entra sozinho na lista, sem credencial:
+     é o que faz o botão "Conectar Bradesco Boletos" aparecer na tela. */
+  if (!(CONFIG.bancos || []).some(b => b.banco === 'clara')) {
+    CONFIG.bancos = (CONFIG.bancos || []).concat([{ id: 'clara', banco: 'clara', nome: 'Clara (DDA)', clientId: '', clientSecret: '' }]);
+    try { const arq = JSON.parse(fs.readFileSync(CONFIG_ARQ, 'utf8')); arq.bancos = CONFIG.bancos; fs.writeFileSync(CONFIG_ARQ, JSON.stringify(arq, null, 2)); } catch (e) { }
+  }
+  if (!(CONFIG.bancos || []).some(b => b.banco === 'bradesco-boletos')) {
+    CONFIG.bancos = (CONFIG.bancos || []).concat([{ id: 'bradesco-boletos', banco: 'bradesco-boletos', nome: 'Bradesco Boletos (consulta)', ambiente: 'producao', agencia: '', conta: '', clientId: '', clientSecret: '' }]);
+    try { const arq = JSON.parse(fs.readFileSync(CONFIG_ARQ, 'utf8')); arq.bancos = CONFIG.bancos; fs.writeFileSync(CONFIG_ARQ, JSON.stringify(arq, null, 2)); } catch (e) { }
+  }
+  RAIZ = CONFIG.origem && fs.existsSync(CONFIG.origem) ? CONFIG.origem : PASTA;
+  /* A pasta onde se larga XML de nota à mão fica onde a pessoa alcança: a do
+     OneDrive, quando existe. ProgramData é pasta escondida. */
+  PASTA_NFE = path.join(RAIZ, 'importacoes', 'nfe');
+  try { fs.mkdirSync(PASTA_NFE, { recursive: true }); } catch (e) { }
+  /* Cópia extra fora do PC: com a pasta antiga no OneDrive, o banco do
+     Fin.go sobe para a nuvem como subia antes, sem ninguém configurar. */
+  if (!CONFIG.pastaExtraBackup && CONFIG.origem && RAIZ === CONFIG.origem) CONFIG.pastaExtraBackup = path.join(CONFIG.origem, 'copia-do-fin.go');
+  return { pasta, migracao, origem: CONFIG.origem || null };
+}
+
+/**
+ * Busca automática na SEFAZ: ao subir e a cada 65 minutos (a SEFAZ exige 1
+ * hora entre consultas sem nota nova).
+ *
+ * Os timers levam `unref` para não segurarem o processo vivo — sem isso a
+ * suíte de testes nunca terminaria, e um `npm test` pendurado parece defeito
+ * de outra coisa.
+ */
+let LIGADO = false;
+function iniciarAutomatico() {
+  if (LIGADO) return; LIGADO = true;
+  prepararRebaixaComItens();
+  setTimeout(() => sincronizarAutomatico('ao abrir'), 10000).unref();
+  setInterval(() => sincronizarAutomatico('automática'), 65 * 60000).unref();
+}
+
+/**
+ * Os bancos como a TELA pode vê-los: sem segredo nenhum.
+ *
+ * Client Secret não volta para o navegador nunca — nem mascarado. A tela só
+ * precisa saber SE está preenchido; quem quer trocar digita de novo.
+ */
+function bancosParaTela() {
+  return (CONFIG.bancos || []).map(b => ({ id: b.id, banco: b.banco, nome: b.nome || b.banco, ambiente: b.ambiente || 'producao', agencia: b.agencia || '', conta: b.conta || '', temClientId: !!b.clientId, temClientSecret: !!b.clientSecret, implementado: !!CONECTORES[b.banco] }));
+}
+
+/**
+ * Grava agência, conta e credenciais de um conector, e passa a valer NA HORA.
+ *
+ * Antes isto exigia abrir C:\ProgramData\ConectFOOD\fin\config.json como
+ * administrador e reiniciar o serviço — passo que ninguém faz sem errar uma
+ * vírgula do JSON. Aqui: campo vazio de credencial = manter a que existe
+ * (a tela nunca recebe o segredo, então não tem como devolvê-lo), agência e
+ * conta sem dígito (o conector corta o dígito de novo, por garantia), e o
+ * token em cache do banco é jogado fora para a próxima chamada usar a
+ * credencial nova.
+ */
+function salvarBanco(id, campos) {
+  const c = (CONFIG.bancos || []).find(b => b.id === id);
+  if (!c) { const e = new Error('Conector "' + id + '" não existe.'); e.codigo = 404; throw e; }
+  const limpo = v => String(v == null ? '' : v).trim();
+  if (campos.agencia !== undefined) c.agencia = limpo(campos.agencia).split('-')[0].replace(/\D/g, '');
+  if (campos.conta !== undefined) c.conta = limpo(campos.conta).split('-')[0].replace(/\D/g, '');
+  if (campos.ambiente === 'producao' || campos.ambiente === 'sandbox') c.ambiente = campos.ambiente;
+  if (limpo(campos.clientId)) c.clientId = limpo(campos.clientId);
+  if (limpo(campos.clientSecret)) c.clientSecret = limpo(campos.clientSecret);
+  if (limpo(campos.certificadoCrt)) c.certificadoCrt = limpo(campos.certificadoCrt);
+  if (limpo(campos.certificadoKey)) c.certificadoKey = limpo(campos.certificadoKey);
+  let arquivo = {};
+  try { arquivo = JSON.parse(fs.readFileSync(CONFIG_ARQ, 'utf8')); } catch (e) { }
+  arquivo.bancos = CONFIG.bancos;
+  const tmp = CONFIG_ARQ + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(arquivo, null, 2));
+  fs.renameSync(tmp, CONFIG_ARQ);
+  for (const k of Object.keys(TOKENS)) if (k.startsWith(id + '|')) delete TOKENS[k];
+  log('conector', id, 'atualizado pela tela');
+  return bancosParaTela().find(b => b.id === id);
+}
+
+/* ---------- certificado digital A1 da empresa, enviado pela tela ----------
+   Antes o A1 só entrava editando o config.json à mão, com o caminho do arquivo
+   no PC de quem configurou. Copiado para o servidor, o caminho apontava para
+   C:\Users\<alguém>\Documents\... — que não existe lá — e a SEFAZ parava com
+   "falta o certificado". Aqui o .pfx vem pela tela, é conferido (senha, validade)
+   e fica DENTRO da pasta do Fin.go, que vai junto no backup. */
+function erro400(msg) { const e = new Error(msg); e.codigo = 400; return e; }
+function inspecionarPfx(buf, senha) {
+  const tls = require('tls');
+  try { tls.createSecureContext({ pfx: buf, passphrase: senha }); }
+  catch (e) { throw erro400('Senha errada ou o arquivo não é um certificado A1 (.pfx / .p12).'); }
+  // Um aperto de mão TLS com ele mesmo devolve o certificado já lido: titular e validade.
+  return new Promise((ok) => {
+    let feito = false; const fim = (v) => { if (feito) return; feito = true; try { srv.close(); } catch (e) { } ok(v); };
+    const srv = tls.createServer({ pfx: buf, passphrase: senha }, (s) => s.end());
+    srv.on('error', () => fim({}));
+    srv.listen(0, '127.0.0.1', () => {
+      const sock = tls.connect({ port: srv.address().port, host: '127.0.0.1', rejectUnauthorized: false }, () => {
+        const c = sock.getPeerCertificate() || {}; sock.end();
+        fim({ titular: (c.subject && c.subject.CN) || '', validade: c.valid_to ? new Date(c.valid_to).toISOString() : null, der: c.raw || null });
+      });
+      sock.on('error', () => fim({}));
+    });
+    setTimeout(() => fim({}), 5000).unref();
+  });
+}
+async function salvarCertificado(d) {
+  const b64 = String((d && d.pfx) || '').replace(/^data:[^,]*,/, '');
+  if (!b64) throw erro400('Escolha o arquivo do certificado A1 (.pfx ou .p12).');
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.length < 500 || buf.length > 50e3) throw erro400('Esse arquivo não parece um certificado A1 (.pfx).');
+  const senha = String((d && d.senha) || '');
+  const info = await inspecionarPfx(buf, senha);
+  if (info.validade && new Date(info.validade) < new Date()) throw erro400('Esse certificado venceu em ' + new Date(info.validade).toLocaleDateString('pt-BR') + '. Renove com a certificadora e envie o novo.');
+  const pasta = path.join(PASTA, 'certificado');
+  fs.mkdirSync(pasta, { recursive: true });
+  const grava = (nome, conteudo) => { const alvo = path.join(pasta, nome); fs.writeFileSync(alvo + '.tmp', conteudo); fs.renameSync(alvo + '.tmp', alvo); return alvo; };
+  const cert = { arquivoPfx: grava('a1.pfx', buf), senha, titular: info.titular || '', validade: info.validade || null, enviadoEm: new Date().toISOString() };
+  // PEMs: usados só na Ciência da Operação (assinar o evento). O certificado sai do próprio .pfx;
+  // a chave privada o Node não extrai de um .pfx, então vem em arquivo se a pessoa quiser a Ciência.
+  if (info.der) cert.certificadoPem = grava('a1-certificado.pem', '-----BEGIN CERTIFICATE-----\n' + info.der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n');
+  if (d && String(d.chavePem || '').includes('PRIVATE KEY')) cert.chavePem = grava('a1-chave.pem', String(d.chavePem));
+  else {
+    const antiga = CONFIG.certificado && CONFIG.certificado.chavePem;
+    if (antiga && fs.existsSync(path.resolve(RAIZ, antiga))) cert.chavePem = antiga;
+  }
+  CONFIG.certificado = cert;
+  let arquivo = {};
+  try { arquivo = JSON.parse(fs.readFileSync(CONFIG_ARQ, 'utf8')); } catch (e) { }
+  arquivo.certificado = cert;
+  fs.writeFileSync(CONFIG_ARQ + '.tmp', JSON.stringify(arquivo, null, 2));
+  fs.renameSync(CONFIG_ARQ + '.tmp', CONFIG_ARQ);
+  // Sem .pem da chave enviado: tira do próprio .pfx (a Ciência da Operação precisa dela).
+  if (!cert.chavePem && extrairPemDoPfx()) Object.assign(cert, CONFIG.certificado);
+  log('certificado', 'A1 enviado pela tela', cert.titular || '', cert.validade || '');
+  const cnpjCert = (String(cert.titular).match(/(\d{14})\s*$/) || [])[1];
+  const cnpjEmpresa = String(CONFIG.cnpj || '').replace(/\D/g, '');
+  return {
+    titular: cert.titular, validade: cert.validade, ciencia: !!cert.chavePem,
+    aviso: cnpjCert && cnpjEmpresa && cnpjCert !== cnpjEmpresa ? 'Atenção: o CNPJ do certificado (' + cnpjCert + ') não é o da empresa no Fin.go (' + cnpjEmpresa + ').' : '',
+  };
+}
+
+function situacao() {
+  const c = CONFIG.certificado || {};
+  const pfxOk = !!c.arquivoPfx && fs.existsSync(path.resolve(RAIZ || PASTA || '.', c.arquivoPfx));
+  return { pasta: PASTA, origem: CONFIG.origem || null, migradoEm: CONFIG.migradoEm || null, certificado: pfxOk, certificadoTitular: c.titular || '', certificadoValidade: c.validade || null, certificadoCiencia: !!c.chavePem, bancos: (CONFIG.bancos || []).length, automatica: SINC_STATUS, buscando: SINC_RODANDO };
+}
+
+/* Notas de entrada que o Recebimento pode lançar: completas (com itens), autorizadas
+   e com o XML guardado. Resumo sem XML não tem itens, então não entra. */
+function notasParaReceber() {
+  if (!NFE_ARQ) return [];
+  return Object.values(lerBaseNfe().notas)
+    .filter((n) => n.completa && n.temXml && n.situacao !== 'cancelada')
+    .sort((a, b) => String(b.emissao || '').localeCompare(String(a.emissao || '')))
+    .map((n) => ({ chave: n.chave, numero: n.numero || '', serie: n.serie || '', emitenteNome: n.emitenteNome || '', emitenteCnpj: n.emitenteCnpj || '', emissao: n.emissao || '', valor: n.valor || 0, quantidadeItens: n.quantidadeItens || 0 }));
+}
+
+/* Itens de UMA nota, lidos do XML guardado. null se a nota não existe ou não tem itens. */
+function itensDaNota(chave) {
+  if (!NFE_ARQ) return null;
+  const achado = lerNotaCompleta(chave);
+  if (!achado || !achado.nota || !achado.nota.completa) return null;
+  const n = achado.nota;
+  return { chave: n.chave, numero: n.numero || '', emitenteNome: n.emitenteNome || '', emitenteCnpj: n.emitenteCnpj || '', emissao: n.emissao || '', valor: n.valor || 0, itens: n.itens || [] };
+}
+
+module.exports = { espacoCnpj, nomePorCnpj, extrairDda, salvarClara, ddaClara, BRADESCO_SO_LEITURA, bradescoPost, tituloBradesco, configurar, atender, iniciarAutomatico, sincronizarSefaz, situacao, salvarCertificado, bancosParaTela, salvarBanco, origensProvaveis, get CONFIG() { return CONFIG; }, contraparteInter, pem, lancamentosBradesco, lerNfeXml, montarEventoCiencia, montarZip, notasParaReceber, itensDaNota };
