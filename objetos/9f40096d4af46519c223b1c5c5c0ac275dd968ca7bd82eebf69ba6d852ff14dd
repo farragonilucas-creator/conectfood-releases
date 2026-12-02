@@ -1,0 +1,268 @@
+import { api } from "../api.js";
+import { nomeParaEtiqueta } from "../folha.js";
+import { agruparEstoque } from "../grupos-etiquetas.js";
+import { estado } from "../state.js";
+import { recarregar } from "../bus.js";
+import { perguntarMotivo } from "../motivo-dialogo.js";
+import {
+  el, esc, brl, qtdBR, hoje, formatBR, diasEntre, statusValidade, STATUS_META, toast, debounce, simbolo,
+} from "../util.js";
+
+let filtro = "todas";
+let busca = "";
+
+/**
+ * A barra de validades: uma linha só, proporcional.
+ *
+ * Três números soltos obrigam a pessoa a comparar de cabeça. Uma barra responde de
+ * relance a pergunta que interessa quando se abre o sistema de manhã: "o quanto do
+ * que está guardado está para vencer?". O vermelho à esquerda é de propósito — é para
+ * onde o olho vai primeiro, e é o que precisa de ação hoje.
+ */
+function barraDeValidades(contagem, total) {
+  if (!total) return "";
+  const pedaco = (s) => {
+    const m = STATUS_META[s];
+    const parte = (contagem[s] / total) * 100;
+    if (parte <= 0) return "";
+    return `<span class="fatia" style="width:${parte}%;background:${m.color};"
+      title="${contagem[s]} ${m.label.toLowerCase()}"></span>`;
+  };
+  return `
+    <div class="barra-validade">
+      ${pedaco("vencida")}${pedaco("atencao")}${pedaco("fresca")}
+    </div>`;
+}
+
+/** Grupo de etiquetas aberto no início (etiquetas criadas juntas). */
+let grupoAbertoDash = null;
+
+export function render() {
+  const alvo = el("tab-dashboard");
+  const t = hoje();
+  const r = estado.resumo || {};
+  const ativas = estado.etiquetas.filter((l) => !l.baixaEm);
+
+  const contagem = { fresca: 0, atencao: 0, vencida: 0 };
+  ativas.forEach((l) => contagem[statusValidade(l.validade, t)]++);
+
+  /**
+   * O aviso do que sumiu por falta de etiqueta.
+   *
+   * A regra do sistema é dura — o que não está etiquetado vale zero — e por isso
+   * precisa de um lugar que a torne visível. Sem isso, o açúcar simplesmente
+   * desapareceria do valor em estoque e ninguém saberia dizer por quê.
+   */
+  const semRastreio = (r.semRastreio || []).length
+    ? `<div class="msg warn" style="margin-bottom:16px;">
+         <strong>${r.semRastreioTotal} produto(s) com saldo lançado e nenhuma etiqueta</strong>,
+         somando ${brl(r.valorSemRastreio)} que NÃO entram no valor em estoque.
+         <div class="subtle" style="margin-top:4px;">
+           O estoque é a soma das etiquetas em circulação: o que não está etiquetado não existe
+           para o sistema. Etiquete o que está na câmara para esses valores voltarem.
+         </div>
+         <div style="margin-top:8px;">
+           ${r.semRastreio.map((p) =>
+             `<div class="subtle">${esc(p.nome)} · ${qtdBR(p.estoqueLancado)} ${esc(p.unidade)} · ${brl(p.valorQueSumiu)}</div>`
+           ).join("")}
+           ${r.semRastreioTotal > r.semRastreio.length
+             ? `<div class="subtle">e mais ${r.semRastreioTotal - r.semRastreio.length}…</div>` : ""}
+         </div>
+       </div>`
+    : "";
+
+  alvo.innerHTML = `
+    ${semRastreio}
+    <div class="stats">
+      <div class="stat" style="border-color:var(--cappuccino);background:var(--cappuccino-fundo);">
+        <div class="num" style="color:var(--brass-texto);">${brl(r.valorEstoque)}</div>
+        <div class="lbl" style="color:var(--brass-texto);"
+          title="Soma das etiquetas em circulação. É o que está identificado fisicamente, não o saldo calculado pelos lançamentos.">
+          Valor em estoque · etiquetado</div>
+      </div>
+      <div class="stat" style="border-color:${STATUS_META.vencida.color};background:${STATUS_META.vencida.bg}">
+        <div class="num" style="color:${STATUS_META.vencida.color}">${brl(r.falta30 ?? r.quebra30)}</div>
+        <div class="lbl" style="color:${STATUS_META.vencida.color}"
+          title="Diferença apurada nas contagens. Não é prejuízo comprovado: pode ser consumo sem baixa, perda ou erro de lançamento.">
+          Falta em contagens (30 dias)</div>
+      </div>
+      <div class="stat" style="border-color:${STATUS_META.vencida.color};background:var(--surface)">
+        <div class="num" style="color:${STATUS_META.vencida.color}">${r.semEstoque ?? 0}</div>
+        <div class="lbl" style="color:${STATUS_META.vencida.color}">Sem estoque</div>
+      </div>
+      <div class="stat" style="border-color:${STATUS_META.atencao.color};background:${STATUS_META.atencao.bg}">
+        <div class="num" style="color:${STATUS_META.atencao.color}">${r.emEstoqueMinimo ?? 0}</div>
+        <div class="lbl" style="color:${STATUS_META.atencao.color}">Em estoque mínimo</div>
+      </div>
+    </div>
+
+    ${r.semCusto ? `<div class="msg warn">${r.semCusto} produto(s) com estoque mas sem custo médio —
+      o valor total do estoque está subestimado. Lance o recebimento com o valor da NF para corrigir.</div>` : ""}
+
+    <h2 class="section">🏷 Etiquetas em circulação</h2>
+    ${ativas.length === 0 ? `
+      <div class="empty">
+        ${simbolo()}
+        <div class="big">Nenhuma etiqueta em circulação</div>
+        <div>O estoque é a soma das etiquetas ativas — sem etiqueta, o sistema considera
+          que não há nada guardado. Comece pelo Recebimento.</div>
+      </div>` : `
+      ${barraDeValidades(contagem, ativas.length)}
+
+      <div class="cartoes-validade">
+        ${["vencida", "atencao", "fresca"].map((s) => {
+          const m = STATUS_META[s];
+          const quantas = contagem[s];
+          const parte = ativas.length ? Math.round((quantas / ativas.length) * 100) : 0;
+          return `<button type="button" class="cartao-validade ${filtro === s ? "escolhido" : ""}"
+            data-filtro="${s}" style="--cor:${m.color};--fundo:${m.bg};">
+            <span class="cv-num">${quantas}</span>
+            <span class="cv-rot">${m.label}</span>
+            <span class="cv-parte">${parte}% das etiquetas</span>
+          </button>`;
+        }).join("")}
+      </div>
+      <div class="toolbar">
+        <div class="search">🔎 <input id="dashBusca" placeholder="Buscar produto…" value="${esc(busca)}"/></div>
+        <div class="chip-group">
+          ${["todas", "vencida", "atencao", "fresca"].map((f) => {
+            const label = f === "todas" ? `Todas (${ativas.length})` : STATUS_META[f].label;
+            return `<button type="button" class="chip ${filtro === f ? "active" : ""}" data-filtro="${f}">${label}</button>`;
+          }).join("")}
+        </div>
+      </div>
+      <div id="listaEtiquetas"></div>
+    `}
+  `;
+
+  if (ativas.length === 0) return;
+
+  const campo = el("dashBusca");
+  campo.addEventListener("input", debounce((e) => {
+    busca = e.target.value;
+    render();
+    const novo = el("dashBusca");
+    if (novo) { novo.focus(); novo.setSelectionRange(novo.value.length, novo.value.length); }
+  }));
+  alvo.querySelectorAll("[data-filtro]").forEach((b) =>
+    b.addEventListener("click", () => { filtro = b.dataset.filtro; render(); })
+  );
+
+  const lista = ativas
+    .map((l) => ({ ...l, status: statusValidade(l.validade, t) }))
+    .filter((l) => (filtro === "todas" ? true : l.status === filtro))
+    .filter((l) => String(l.productNome).toLowerCase().includes(busca.toLowerCase()))
+    .sort((a, b) => String(a.validade).localeCompare(String(b.validade)));
+
+  const caixa = el("listaEtiquetas");
+  const linhaDe = (l) => {
+    const m = STATUS_META[l.status];
+    const dif = diasEntre(t, l.validade);
+    const texto = dif < 0 ? `${Math.abs(dif)}d vencida` : dif === 0 ? "vence hoje" : `${dif}d restantes`;
+    return `<div class="list-row" style="border-color:${m.color}55;border-left-color:${m.color}">
+      <div>
+        <div class="name">${esc(nomeParaEtiqueta(l))}</div>
+        <div class="meta">
+          lote ${esc(l.lote || "—")} · ${esc(l.responsavel)} · vence ${formatBR(l.validade)}
+          ${l.pesoQuantidade > 0 ? ` · ${qtdBR(l.pesoQuantidade)} ${esc(l.unidade || "")}` : ""}
+          ${l.baixouEstoque ? " · baixou estoque" : ""}
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="badge" style="color:${m.color};background:${m.bg}">${texto}</span>
+        <button type="button" class="icon-btn" title="Dar baixa (saiu de circulação)" data-baixa="${l.id}">✓</button>
+        <button type="button" class="icon-btn danger" title="Excluir etiqueta" data-excluir="${l.id}">🗑</button>
+      </div>
+    </div>`;
+  };
+  caixa.innerHTML = lista.length === 0
+    ? `<div class="subtle" style="padding:12px;">Nenhuma etiqueta nesse filtro.</div>`
+    : agruparEstoque(lista).map((p) => `
+        <div style="margin-bottom:14px;">
+          <div style="font-weight:600;margin-bottom:6px;">${esc(p.nome)}
+            <span class="subtle" style="font-weight:400;">· estoque ${qtdBR(p.total)} ${esc(p.unidade)}</span></div>
+          ${p.grupos.map((g) => {
+            const m = STATUS_META[statusValidade(g.proxima, t)];
+            const aberto = grupoAbertoDash === g.chave;
+            return `<div style="border:1px solid #e5e5e5;border-radius:10px;margin-bottom:8px;">
+              <button type="button" data-dgrupo="${esc(g.chave)}" style="width:100%;display:flex;justify-content:space-between;gap:10px;align-items:center;">
+                <span><strong>${g.etiquetas.length} etiqueta${g.etiquetas.length === 1 ? "" : "s"}</strong> · ${qtdBR(g.total)} ${esc(g.unidade)}</span>
+                <span class="badge" style="color:${m.color};background:${m.bg}">${m.label} · vence ${formatBR(g.proxima)}</span>
+                <span class="subtle">${esc(g.locais.join(", ") || "sem local")} ${aberto ? "▾" : "▸"}</span>
+              </button>
+              ${aberto ? `<div style="padding:6px 8px 8px;">${g.etiquetas.map(linhaDe).join("")}</div>` : ""}
+            </div>`;
+          }).join("")}
+        </div>`).join("");
+
+  caixa.querySelectorAll("[data-dgrupo]").forEach((b) =>
+    b.addEventListener("click", () => {
+      grupoAbertoDash = grupoAbertoDash === b.dataset.dgrupo ? null : b.dataset.dgrupo;
+      render();
+    })
+  );
+
+  caixa.querySelectorAll("[data-baixa]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const etiqueta = estado.etiquetas.find((l) => l.id === b.dataset.baixa);
+      /**
+       * Pergunta o motivo antes de baixar. Sem ele, o sistema saberia que o item
+       * sumiu mas não se foi consumo (saída normal) ou descarte (prejuízo) — e é
+       * essa diferença que o relatório precisa para fechar.
+       */
+      const escolha = await perguntarMotivo({
+        qual: "baixa",
+        titulo: "Por que está saindo?",
+        subtitulo: etiqueta ? `${nomeParaEtiqueta(etiqueta)} · #${etiqueta.id}` : "",
+      });
+      if (!escolha) return;
+
+      b.disabled = true;
+      try {
+        await api.patch(`/api/labels/${b.dataset.baixa}/baixa`, {
+          motivo: escolha.id,
+          observacao: escolha.observacao,
+        });
+        await recarregar();
+        toast("Etiqueta baixada.");
+      } catch (err) {
+        toast(err.message, "error");
+        b.disabled = false;
+      }
+    })
+  );
+
+  caixa.querySelectorAll("[data-excluir]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const etiqueta = estado.etiquetas.find((l) => l.id === b.dataset.excluir);
+      /**
+       * Excluir é dizer "esta etiqueta nunca deveria ter existido", e por isso ela
+       * DEVOLVE a quantidade ao estoque. Quem quer registrar que o item foi usado ou
+       * estragou quer BAIXA — o botão ✓ ao lado.
+       */
+      const escolha = await perguntarMotivo({
+        qual: "exclusao",
+        titulo: "Por que excluir?",
+        subtitulo:
+          etiqueta && etiqueta.baixouEstoque
+            ? `Devolve ${qtdBR(etiqueta.pesoQuantidade)} ${etiqueta.unidade} ao estoque.`
+            : etiqueta
+              ? `${nomeParaEtiqueta(etiqueta)} · #${etiqueta.id}`
+              : "",
+      });
+      if (!escolha) return;
+
+      b.disabled = true;
+      try {
+        const res = await api.del(
+          `/api/labels/${b.dataset.excluir}?motivo=${encodeURIComponent(escolha.id)}`
+        );
+        await recarregar();
+        toast(res.estornado ? "Etiqueta excluída e estoque devolvido." : "Etiqueta excluída.");
+      } catch (err) {
+        toast(err.message, "error");
+        b.disabled = false;
+      }
+    })
+  );
+}

@@ -1,0 +1,43 @@
+/**
+ * Agrupamento das etiquetas em tela. Etiquetas criadas juntas (mesmo pedido de lote,
+ * mesmo item da nota, mesma porção) viram um grupo só. Usado pela aba Etiquetas e
+ * pelo início: as duas precisam mostrar o mesmo agrupamento.
+ */
+import { nomeParaEtiqueta } from "./folha.js";
+
+/**
+ * Etiquetas criadas juntas (mesmo pedido de lote, mesmo item da nota, mesma porção)
+ * viram um grupo só na tela. Etiqueta antiga, sem grupo, junta por produto, lote,
+ * validade, local e minuto de criação.
+ */
+export function chaveDoGrupo(l) {
+  return l.grupoId || `antigo|${l.productId}|${l.lote}|${l.validade}|${l.localId || ""}|${String(l.createdAt || "").slice(0, 16)}`;
+}
+
+export function agruparEstoque(lista) {
+  const mapa = new Map();
+  for (const l of lista) {
+    const k = chaveDoGrupo(l);
+    if (!mapa.has(k)) mapa.set(k, { chave: k, produtoId: l.productId, nome: l.productNome || nomeParaEtiqueta(l), etiquetas: [] });
+    mapa.get(k).etiquetas.push(l);
+  }
+  const grupos = [...mapa.values()].map((g) => {
+    g.etiquetas.sort((a, b) => String(a.validade).localeCompare(String(b.validade)));
+    g.total = g.etiquetas.reduce((soma, l) => soma + Number(l.pesoQuantidade || 0), 0);
+    g.unidade = g.etiquetas[0].unidade || "";
+    g.proxima = g.etiquetas[0].validade;
+    g.locais = [...new Set(g.etiquetas.map((l) => l.localNome).filter(Boolean))];
+    return g;
+  });
+  // Produto primeiro (com o estoque total dele), e dentro do produto a validade mais próxima.
+  const produtos = new Map();
+  for (const g of grupos) {
+    if (!produtos.has(g.produtoId)) produtos.set(g.produtoId, { id: g.produtoId, nome: g.nome, unidade: g.unidade, total: 0, grupos: [] });
+    const p = produtos.get(g.produtoId);
+    p.total += g.total;
+    p.grupos.push(g);
+  }
+  const lista2 = [...produtos.values()].sort((a, b) => a.nome.localeCompare(b.nome));
+  lista2.forEach((p) => p.grupos.sort((a, b) => String(a.proxima).localeCompare(String(b.proxima))));
+  return lista2;
+}

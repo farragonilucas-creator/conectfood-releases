@@ -1,0 +1,843 @@
+import { api } from "../api.js";
+import { estado, acharProduto } from "../state.js";
+import { recarregar } from "../bus.js";
+import { imprimirFolha, lembrarQR, qrConhecido, previewHTML, garantirMedida, nomeParaEtiqueta } from "../folha.js";
+import { agruparEstoque } from "../grupos-etiquetas.js";
+import {
+  el, esc, brl, qtdBR, hoje, formatBR, somarDias, diasEntre, statusValidade,
+  STATUS_META, CONSERVACOES, toast, simbolo,
+} from "../util.js";
+
+const form = {
+  productId: "",
+  /** Onde o volume vai ficar. Vazio = herda o padrão do produto no servidor. */
+  localId: "",
+  lote: "",
+  peso: "",
+  dataManip: hoje(),
+  usarOriginal: false,
+  baixarEstoque: true,
+  /** Obrigatória: é ela que define quantas unidades passam a existir. */
+  quantidade: "1",
+  /** navegador | cozinha | nao — ver o comentário em views/recebimento.js. */
+  destino: "navegador",
+  destinoEscolhidoPelaPessoa: false,
+};
+let configImpressao = { configurada: false, impressora: "", lido: false };
+/**
+ * A configuração da impressora era lida uma vez e ficava em cache pela sessão.
+ * Quem abrisse esta tela ANTES de escolher a impressora seguia com a informação
+ * velha, e a impressão não acontecia sem dizer o motivo. Agora a leitura é
+ * refeita quando os dados mudam.
+ */
+let versaoDaConfig = -1;
+/** Filtro da lista central: tudo que existe fisicamente, num lugar só. */
+let filtroTipo = "todas";
+
+const TIPOS = {
+  volume: { nome: "Volume recebido", cor: "var(--cappuccino-texto)", fundo: "var(--cappuccino-fundo)" },
+  porcao: { nome: "Porção", cor: "var(--pistache-texto)", fundo: "var(--pistache-fundo)" },
+  manipulacao: { nome: "Manipulação", cor: "var(--muted2)", fundo: "var(--nevoa)" },
+};
+let etiquetaEmFoco = null;
+/** Grupo de etiquetas aberto na lista (etiquetas criadas juntas). */
+let grupoAberto = null;
+/** Edição de etiqueta (só admin): qual etiqueta está aberta para corrigir. */
+let editandoEtiqueta = null;
+
+/**
+ * Busca o QR de uma etiqueta já existente e redesenha.
+ *
+ * Esta função ERA CHAMADA E NÃO EXISTIA: clicar numa etiqueta da lista quebrava
+ * com "garantirQR is not defined", e a pré-visualização ficava eternamente em
+ * "gerando o QR…". Era essa a causa do QR que não aparecia nas etiquetas antigas.
+ * O cache é compartilhado com js/folha.js, então o QR buscado aqui já serve para
+ * a folha de impressão sem uma segunda ida ao servidor.
+ */
+async function garantirQR(id) {
+  if (!id || qrConhecido(id)) return;
+  try {
+    const r = await api.get(`/api/labels/${id}/qr`);
+    lembrarQR(id, r.svg);
+    if (etiquetaEmFoco && etiquetaEmFoco.id === id) {
+      const area = el("previewArea");
+      if (area) area.innerHTML = previewHTML(etiquetaEmFoco) + situacaoHTML(etiquetaEmFoco);
+    }
+  } catch {
+    /* o código legível continua impresso: a contagem não fica presa ao QR */
+  }
+}
+
+
+function grupoHTML(g) {
+  const aberto = grupoAberto === g.chave;
+  const st = statusValidade(g.proxima);
+  const meta = STATUS_META[st];
+  const admin = estado.pode("config.gerenciar");
+  const itens = g.etiquetas.map((l) => {
+    const lote = l.lote && l.lote !== "—" ? ` · lote ${esc(l.lote)}` : "";
+    return `
+    <button type="button" data-ver="${l.id}">
+      <span style="min-width:0;">${esc(nomeParaEtiqueta(l))}
+        <span class="subtle">· ${qtdBR(l.pesoQuantidade || 0)} ${esc(l.unidade || "")} · vence ${formatBR(l.validade)} · <strong>${esc(l.localNome || "sem local")}</strong>${lote}</span>
+      </span>
+      <span>🖨</span>
+    </button>`;
+  }).join("");
+  const formLote = admin ? `
+    <div class="card" style="margin:8px 0;padding:10px;">
+      <div class="subtle" style="margin-bottom:6px;">Editar as ${g.etiquetas.length} de uma vez. Campo em branco fica como está.</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;align-items:end;">
+        <label class="field"><span>Lote</span><input data-lote-campo="lote" placeholder="manter" /></label>
+        <label class="field"><span>Validade</span><input data-lote-campo="validade" type="date" /></label>
+        <label class="field"><span>Local</span>
+          <select data-lote-campo="localId"><option value="">manter</option>${estado.locais.map((l) => `<option value="${l.id}">${esc(l.nome)}</option>`).join("")}</select></label>
+        <button type="button" class="btn btn-primary btn-sm" data-lote-aplicar="${esc(g.chave)}">Aplicar</button>
+      </div>
+    </div>` : "";
+  return `
+    <div class="grupo" style="border:1px solid var(--linha, #e5e5e5);border-radius:10px;margin-bottom:8px;">
+      <button type="button" data-grupo="${esc(g.chave)}" style="width:100%;display:flex;justify-content:space-between;gap:10px;align-items:center;">
+        <span><strong>${g.etiquetas.length} etiqueta${g.etiquetas.length === 1 ? "" : "s"}</strong> · ${qtdBR(g.total)} ${esc(g.unidade)}</span>
+        <span class="badge" style="background:${meta.bg};color:${meta.color};">${meta.label} · vence ${formatBR(g.proxima)}</span>
+        <span class="subtle">${esc(g.locais.join(", ") || "sem local")} ${aberto ? "▾" : "▸"}</span>
+      </button>
+      ${aberto ? `<div style="padding:6px 10px 10px;">${formLote}${itens}</div>` : ""}
+    </div>`;
+}
+
+/** Chamados do Tag.go: o funcionário abre, o administrador resolve com resposta. */
+let chamados = null;
+let carregandoChamados = false;
+async function carregarChamados() {
+  if (carregandoChamados) return;
+  carregandoChamados = true;
+  try {
+    const r = await api.get("/api/chamados");
+    chamados = r.chamados || [];
+  } catch {
+    chamados = [];
+  }
+  carregandoChamados = false;
+  render();
+}
+
+function chamadosHTML() {
+  const admin = estado.pode("config.gerenciar");
+  const lista = chamados || [];
+  const abertos = lista.filter((c) => !c.resolvido).length;
+  return `
+    <h2 class="section" style="margin-top:18px;">Chamados ${abertos ? `<span class="subtle">· ${abertos} aberto(s)</span>` : ""}</h2>
+    ${lista.length === 0 ? `<div class="subtle">Nenhum chamado.</div>` : lista.map((c) => `
+      <div class="card" style="margin-bottom:8px;padding:10px 12px;">
+        <div class="subtle">${esc(c.abertoPor)} · ${esc(new Date(c.abertoEm).toLocaleString("pt-BR"))}${c.etiquetaId ? ` · etiqueta ${esc(c.etiquetaId)}` : ""}</div>
+        <div style="margin:4px 0;">${esc(c.texto)}</div>
+        ${c.resolvido ? `
+          <div class="subtle">Resolvido por ${esc(c.resolvidoPor || "")}: ${esc(c.resposta || "")}</div>
+        ` : admin ? `
+          <div style="display:flex;gap:8px;align-items:flex-start;margin-top:6px;">
+            <textarea id="ch_resp_${esc(c.id)}" rows="2" maxlength="800" placeholder="Sua resposta (obrigatória)" style="flex:1;"></textarea>
+            <button type="button" class="btn btn-primary btn-sm" data-resolver="${esc(c.id)}">Resolver</button>
+          </div>` : `<div class="subtle">Aberto — aguardando o administrador.</div>`}
+      </div>`).join("")}`;
+}
+
+function ligarChamados() {
+  const abrir = el("ch_abrir");
+  if (abrir) {
+    abrir.addEventListener("click", async () => {
+      const campo = el("ch_texto");
+      abrir.disabled = true;
+      try {
+        await api.post("/api/chamados", { texto: campo.value, etiquetaId: etiquetaEmFoco ? etiquetaEmFoco.id : null });
+        toast("Chamado aberto. Fica até o administrador resolver.");
+        await carregarChamados();
+      } catch (e) {
+        toast(e.message || "Não foi possível abrir o chamado");
+        abrir.disabled = false;
+      }
+    });
+  }
+  document.querySelectorAll("[data-resolver]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const id = b.dataset.resolver;
+      const resposta = el(`ch_resp_${id}`).value;
+      b.disabled = true;
+      try {
+        await api.put(`/api/chamados/${id}/resolver`, { resposta });
+        toast("Chamado resolvido.");
+        await carregarChamados();
+      } catch (e) {
+        toast(e.message || "Não foi possível resolver");
+        b.disabled = false;
+      }
+    })
+  );
+}
+
+export async function render() {
+  const alvo = el("tab-etiquetas");
+  if (chamados === null) carregarChamados();
+
+  // A pré-visualização precisa da medida do rolo antes de desenhar
+  await garantirMedida();
+
+  if (!configImpressao.lido || versaoDaConfig !== estado.versao) {
+    try {
+      configImpressao = { ...(await api.get("/api/impressao")), lido: true };
+      versaoDaConfig = estado.versao;
+      if (!form.destinoEscolhidoPelaPessoa && configImpressao.destinoRecomendado) {
+        form.destino = configImpressao.destinoRecomendado;
+      }
+    } catch {
+      configImpressao = { configurada: false, impressora: "", lido: true };
+    }
+  }
+
+  if (estado.produtos.length === 0) {
+    alvo.innerHTML = `<div class="empty">${simbolo()}
+      <div class="big">Cadastre um produto primeiro</div>
+      <div>Vá em "Produtos" para adicionar itens ao catálogo.</div></div>`;
+    return;
+  }
+
+  if (!acharProduto(form.productId)) form.productId = estado.produtos[0].id;
+  const produto = acharProduto(form.productId);
+  const dias = form.usarOriginal ? produto.validadeOriginalDias : produto.validadeManipuladaDias;
+  const validade = somarDias(form.dataManip, dias);
+  const peso = Number(form.peso) || 0;
+  const custoSaida = peso * Number(produto.custoMedio || 0);
+
+  const ativasAgora = estado.etiquetas.filter((l) => !l.baixaEm);
+  const listaFiltrada = ativasAgora
+    .filter((l) => (filtroTipo === "todas" ? true : l.tipo === filtroTipo))
+    .sort((a, b) => String(a.validade).localeCompare(String(b.validade)));
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h2 class="section">🏷 Gerar etiqueta</h2>
+        <div class="card">
+          <label class="field"><span>Produto</span>
+            <select id="e_produto">
+              ${estado.produtos.map((p) =>
+                `<option value="${p.id}" ${p.id === form.productId ? "selected" : ""}>${esc(p.nome)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <label class="field"><span>Onde guardar</span>
+            <select id="e_local">
+              <option value="">${produto.localNome
+                ? `padrão do produto — ${esc(produto.localNome)}`
+                : "— sem local —"}</option>
+              ${estado.locais.map((l) =>
+                `<option value="${l.id}" ${form.localId === l.id ? "selected" : ""}>${esc(l.nome)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <div class="row2">
+            <label class="field"><span>Lote</span><input id="e_lote" value="${esc(form.lote)}" placeholder="opcional"/></label>
+            <label class="field"><span>Peso/porção (${esc(produto.unidade)})</span>
+              <input id="e_peso" type="number" min="0" step="any" value="${esc(form.peso)}" placeholder="0"/></label>
+          </div>
+
+          <label class="field"><span>Quantas etiquetas *</span>
+            <input id="e_qtd" type="number" min="1" max="200" step="1" value="${esc(form.quantidade)}"/></label>
+          <div class="subtle" style="margin:-6px 0 12px;">
+            Etiqueta 60 × 60 mm — a medida do rolo da cozinha.
+            <br/>A quantidade é obrigatória: são quantas unidades passam a existir rastreadas,
+            cada uma com o seu QR.
+          </div>
+
+          <label class="check-line" for="e_baixar">
+            <input type="checkbox" id="e_baixar" ${form.baixarEstoque ? "checked" : ""} ${peso > 0 ? "" : "disabled"}/>
+            <span>
+              Baixar do estoque
+              <span class="hint">
+                ${peso > 0
+                  ? `Sai ${qtdBR(peso)} ${esc(produto.unidade)} de ${esc(produto.nome)} (${brl(custoSaida)} pelo custo médio). Estoque atual: ${qtdBR(produto.estoqueAtual)} ${esc(produto.unidade)}.`
+                  : "Informe o peso/porção para poder baixar do estoque."}
+              </span>
+            </span>
+          </label>
+
+          <div class="field"><span>Responsável pela manipulação</span>
+            <div class="card" style="padding:8px 10px;background:var(--paper);">${esc(estado.usuario.nome)}</div>
+          </div>
+          <div class="row2">
+            <label class="field"><span>Data de manipulação</span>
+              <input id="e_data" type="date" value="${form.dataManip}" max="${hoje()}"/></label>
+            <label class="field"><span>Tipo de validade</span>
+              <div class="toggle-group">
+                <button type="button" class="toggle-btn ${!form.usarOriginal ? "active" : ""}" id="e_aberto">Aberto (${produto.validadeManipuladaDias}d)</button>
+                <button type="button" class="toggle-btn ${form.usarOriginal ? "active" : ""}" id="e_original">Original (${produto.validadeOriginalDias}d)</button>
+              </div>
+            </label>
+          </div>
+          <div style="font-size:12px;background:var(--paper);border-radius:4px;padding:8px 12px;margin-bottom:12px;">
+            validade calculada: <strong id="e_validade">${formatBR(validade)}</strong>
+          </div>
+          <label class="field"><span>Como imprimir</span>
+            <select id="e_destino">
+              <option value="navegador" ${form.destino === "navegador" ? "selected" : ""}>
+                Abrir a caixa de impressão do navegador</option>
+              <option value="cozinha" ${form.destino === "cozinha" ? "selected" : ""}>
+                Direto na impressora da cozinha${configImpressao.configurada ? ` (${esc(configImpressao.impressora)})` : " — não configurada"}</option>
+              <option value="nao" ${form.destino === "nao" ? "selected" : ""}>
+                Só salvar, imprimo depois</option>
+            </select>
+          </label>
+          <div class="subtle" style="margin:-6px 0 12px;">
+            ${form.destino === "navegador"
+              ? "Uma etiqueta por página, no tamanho exato. Funciona em qualquer impressora — e no celular."
+              : form.destino === "cozinha"
+                ? (configImpressao.configurada
+                    ? `Sai por ${esc(configImpressao.impressora)} sem caixa de diálogo. O celular pede, o computador imprime.`
+                    : "Nenhuma impressora escolhida ainda — o administrador configura em Configurações.")
+                : "Ficam salvas com o QR, para imprimir quando quiser."}
+            ${configImpressao.noServidor === false && configImpressao.configurada
+              ? `<br/>📱 Neste aparelho, a caixa do navegador não enxerga a etiquetadora USB —
+                 quem imprime é o computador da cozinha.`
+              : ""}
+          </div>
+          ${!configImpressao.configurada ? `
+            <div class="msg warn" style="margin-top:10px;">
+              <strong>Nenhuma impressora está escolhida no sistema.</strong>
+              Escolher a impressora no Windows não basta: o sistema precisa saber qual usar.
+              <div style="margin-top:6px;">
+                No <strong>computador da cozinha</strong>, entre como administrador e vá em
+                <strong>Configurações → Impressora de etiquetas</strong>: escolha a impressora,
+                escolha o rolo e clique em <strong>Salvar</strong>. É uma vez só.
+              </div>
+              <div class="subtle" style="margin-top:6px;">
+                Enquanto isso, use “Abrir a caixa de impressão do navegador” — funciona daqui mesmo.
+              </div>
+            </div>` : ""}
+
+          <div id="e_msg"></div>
+          <button type="button" class="btn btn-primary" id="e_criar">
+            ＋ Gerar ${Number(form.quantidade) > 1 ? `${Number(form.quantidade)} etiquetas` : "etiqueta"}
+          </button>
+        </div>
+
+        <h3 class="section" style="font-size:13px;color:var(--muted);margin-top:26px;">
+          Etiquetas em circulação
+        </h3>
+        <div class="subtle" style="margin-bottom:10px;">
+          Tudo num lugar só: o que chegou pelo recebimento, o que foi porcionado e
+          o que foi manipulado na bancada.
+        </div>
+        <div class="chip-group" style="margin-bottom:12px;">
+          ${[["todas", "Todas"], ["volume", "Recebidos"], ["porcao", "Porções"], ["manipulacao", "Manipulados"]]
+            .map(([id, rotulo]) => {
+              const quantos = id === "todas"
+                ? ativasAgora.length
+                : ativasAgora.filter((l) => l.tipo === id).length;
+              return `<button type="button" class="chip ${filtroTipo === id ? "active" : ""}" data-ftipo="${id}">
+                ${rotulo} (${quantos})</button>`;
+            }).join("")}
+        </div>
+        <div class="last-created" style="max-height:520px;overflow-y:auto;">
+          ${listaFiltrada.length === 0
+            ? `<div class="subtle">Nenhuma etiqueta nesse filtro.</div>`
+            : agruparEstoque(listaFiltrada).map((p) => `
+                <div style="margin-bottom:14px;">
+                  <div style="font-weight:600;margin-bottom:6px;">${esc(p.nome)}
+                    <span class="subtle" style="font-weight:400;">· estoque ${qtdBR(p.total)} ${esc(p.unidade)}</span></div>
+                  ${p.grupos.map(grupoHTML).join("")}
+                </div>`).join("")}
+        </div>
+      </div>
+
+      <div>
+        <h2 class="section">Pré-visualização</h2>
+        <div id="previewArea">
+          ${etiquetaEmFoco ? previewHTML(etiquetaEmFoco) + situacaoHTML(etiquetaEmFoco)
+            : `<div class="dashed-placeholder">crie uma etiqueta para pré-visualizar</div>`}
+        </div>
+        ${etiquetaEmFoco ? `
+          <div style="display:flex;gap:8px;margin-top:12px;">
+            <button type="button" class="btn btn-primary" id="e_imprimir" style="white-space:nowrap;">
+              🖨 Caixa de impressão
+            </button>
+            <button type="button" class="btn btn-outline" id="e_reimprimir"
+              ${configImpressao.configurada ? "" : "disabled"}
+              title="${configImpressao.configurada ? "Sai direto, sem diálogo" : "Nenhuma impressora configurada"}"
+            >direto na cozinha</button>
+          </div>` : ""}
+
+        ${etiquetaEmFoco && estado.pode("config.gerenciar") ? editarHTML(etiquetaEmFoco) : ""}
+
+        ${painelMoverHTML()}
+
+        ${etiquetaEmFoco ? `
+          <div class="card" style="margin-top:12px;padding:12px;">
+            <div class="font-display" style="font-weight:600;">Algo não bate nesta etiqueta?</div>
+            <div class="subtle" style="margin:4px 0 8px;">Escreva o que aconteceu. O chamado fica aberto até o administrador responder.</div>
+            <textarea id="ch_texto" rows="2" maxlength="800" placeholder="Ex: recebi 2 caixas e a nota diz 3"></textarea>
+            <button type="button" class="btn btn-outline btn-sm" id="ch_abrir" style="margin-top:8px;">Abrir chamado</button>
+          </div>` : ""}
+
+        ${chamadosHTML()}
+      </div>
+    </div>
+  `;
+
+  el("e_produto").addEventListener("change", (e) => {
+    form.productId = e.target.value;
+    /** Trocar de produto zera o local: o padrão do produto novo é que passa a valer. */
+    form.localId = "";
+    render();
+  });
+  el("e_local").addEventListener("change", (e) => { form.localId = e.target.value; });
+  ligarMover();
+  el("e_lote").addEventListener("input", (e) => { form.lote = e.target.value; });
+  el("e_data").addEventListener("change", (e) => {
+    form.dataManip = e.target.value || hoje();
+    el("e_validade").textContent = formatBR(somarDias(form.dataManip, dias));
+  });
+  el("e_aberto").addEventListener("click", () => { form.usarOriginal = false; render(); });
+  el("e_original").addEventListener("click", () => { form.usarOriginal = true; render(); });
+  el("e_baixar").addEventListener("change", (e) => { form.baixarEstoque = e.target.checked; });
+  el("e_qtd").addEventListener("input", (e) => {
+    form.quantidade = e.target.value;
+    const botao = el("e_criar");
+    const n = Number(form.quantidade);
+    botao.textContent = `＋ Gerar ${n > 1 ? `${n} etiquetas` : "etiqueta"}`;
+  });
+  const campoDestino = el("e_destino");
+  if (campoDestino) {
+    campoDestino.addEventListener("change", (e) => {
+      form.destino = e.target.value;
+      form.destinoEscolhidoPelaPessoa = true;
+      render();
+    });
+  }
+
+  // Digitar o peso não redesenha a tela (não perde o foco), só reavalia a baixa
+  el("e_peso").addEventListener("input", (e) => {
+    const antes = Number(form.peso) > 0;
+    form.peso = e.target.value;
+    const agora = Number(form.peso) > 0;
+    if (antes !== agora) {
+      const posicao = e.target.selectionStart;
+      render();
+      const campo = el("e_peso");
+      campo.focus();
+      try { campo.setSelectionRange(posicao, posicao); } catch {}
+    }
+  });
+
+  el("e_criar").addEventListener("click", criar);
+
+  alvo.querySelectorAll("[data-ftipo]").forEach((b) =>
+    b.addEventListener("click", () => { filtroTipo = b.dataset.ftipo; render(); })
+  );
+
+  alvo.querySelectorAll("[data-grupo]").forEach((b) =>
+    b.addEventListener("click", () => { grupoAberto = grupoAberto === b.dataset.grupo ? null : b.dataset.grupo; render(); })
+  );
+  alvo.querySelectorAll("[data-lote-aplicar]").forEach((b) =>
+    b.addEventListener("click", () => aplicarEmLote(b))
+  );
+
+  alvo.querySelectorAll("[data-ver]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      etiquetaEmFoco = estado.etiquetas.find((l) => l.id === b.dataset.ver) || null;
+      render();
+      if (etiquetaEmFoco) await garantirQR(etiquetaEmFoco.id);
+    })
+  );
+
+  const botaoReimprimir = el("e_reimprimir");
+  if (botaoReimprimir) {
+    botaoReimprimir.addEventListener("click", () => reimprimir(etiquetaEmFoco, botaoReimprimir));
+  }
+
+  const botaoImprimir = el("e_imprimir");
+  if (botaoImprimir) {
+    botaoImprimir.addEventListener("click", () => imprimirFolha([etiquetaEmFoco]));
+  }
+
+  const botaoEditar = el("e_editar");
+  if (botaoEditar) {
+    botaoEditar.addEventListener("click", () => {
+      editandoEtiqueta = editandoEtiqueta === etiquetaEmFoco.id ? null : etiquetaEmFoco.id;
+      render();
+    });
+  }
+  const botaoSalvarEdicao = el("e_ed_salvar");
+  if (botaoSalvarEdicao) botaoSalvarEdicao.addEventListener("click", () => salvarEdicao(botaoSalvarEdicao));
+  ligarChamados();
+}
+
+/**
+ * Corrigir uma etiqueta que saiu errada: lote, validade, quantidade. Só admin — o
+ * servidor confere `config.gerenciar` de novo e grava quem editou e quando.
+ */
+function editarHTML(etiqueta) {
+  const botao = `<button type="button" class="btn btn-ghost btn-sm" id="e_editar">${editandoEtiqueta === etiqueta.id ? "Fechar correção" : "Corrigir esta etiqueta (admin)"}</button>`;
+  if (editandoEtiqueta !== etiqueta.id) return `<div style="margin-top:10px;">${botao}</div>`;
+  return `
+    <div style="margin-top:10px;">${botao}</div>
+    <div class="card" style="margin-top:10px;padding:12px;">
+      <div class="font-display" style="font-weight:600;margin-bottom:8px;">Corrigir etiqueta</div>
+      <div class="subtle" style="margin-bottom:8px;">Mexe só nesta etiqueta. Produto, custo e baixas não mudam.</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+        <label class="field"><span>Lote</span><input id="e_ed_lote" value="${esc(etiqueta.lote && etiqueta.lote !== "—" ? etiqueta.lote : "")}" /></label>
+        <label class="field"><span>Validade</span><input id="e_ed_validade" type="date" value="${esc(etiqueta.validade || "")}" /></label>
+        <label class="field"><span>Quantidade (${esc(etiqueta.unidade || "")})</span><input id="e_ed_qtd" type="number" min="0" step="0.001" value="${esc(String(etiqueta.pesoQuantidade ?? ""))}" /></label>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <button type="button" class="btn btn-primary" id="e_ed_salvar">Salvar correção</button>
+      </div>
+    </div>`;
+}
+
+/** Aplica lote/validade/local a todas as etiquetas do grupo aberto (só admin). */
+async function aplicarEmLote(botao) {
+  const chave = botao.dataset.loteAplicar;
+  const grupo = agruparEstoque(estado.etiquetas.filter((l) => !l.baixaEm))
+    .flatMap((p) => p.grupos)
+    .find((g) => g.chave === chave);
+  if (!grupo) return toast("Grupo não encontrado");
+  const corpo = { ids: grupo.etiquetas.map((l) => l.id) };
+  const ler = (campo) => document.querySelector(`[data-lote-campo="${campo}"]`).value;
+  const lote = ler("lote").trim();
+  const validade = ler("validade");
+  const localId = ler("localId");
+  if (lote) corpo.lote = lote;
+  if (validade) corpo.validade = validade;
+  if (localId) corpo.localId = localId;
+  if (Object.keys(corpo).length === 1) return toast("Preencha pelo menos um campo para aplicar");
+  botao.disabled = true;
+  try {
+    const r = await api.put("/api/labels/editar-lote", corpo);
+    toast(`${r.alteradas} etiqueta(s) corrigida(s)${r.puladas ? `; ${r.puladas} já baixada(s), não mudaram` : ""}.`);
+    await recarregar();
+    render();
+  } catch (e) {
+    toast(e.message || "Não foi possível aplicar");
+    botao.disabled = false;
+  }
+}
+
+async function salvarEdicao(botao) {
+  const id = etiquetaEmFoco.id;
+  const corpo = {
+    lote: el("e_ed_lote").value.trim() || "—",
+    validade: el("e_ed_validade").value,
+    pesoQuantidade: el("e_ed_qtd").value,
+  };
+  botao.disabled = true;
+  try {
+    const r = await api.put(`/api/labels/${id}/editar`, corpo);
+    etiquetaEmFoco = r.etiqueta || etiquetaEmFoco;
+    editandoEtiqueta = null;
+    await recarregar();
+    toast("Etiqueta corrigida. Quem editou ficou registrado.");
+    render();
+  } catch (e) {
+    toast(e.message || "Não foi possível salvar a correção");
+    botao.disabled = false;
+  }
+}
+
+async function criar() {
+  const botao = el("e_criar");
+  const msg = el("e_msg");
+  const peso = Number(form.peso) || 0;
+  const quantidade = Math.floor(Number(form.quantidade) || 0);
+
+  if (!quantidade || quantidade < 1) {
+    msg.innerHTML = `<div class="msg error">Informe quantas etiquetas gerar — é a quantidade que
+      define quantas unidades passam a existir no estoque.</div>`;
+    el("e_qtd").focus();
+    return;
+  }
+
+  botao.disabled = true;
+  msg.innerHTML = `<div class="subtle">gerando ${quantidade} etiqueta(s)…</div>`;
+  try {
+    const resposta = await postComSenhaAdmin("/api/labels/lote", {
+      productId: form.productId,
+      quantidade,
+      lote: form.lote,
+      pesoQuantidade: peso,
+      dataManipulacao: form.dataManip,
+      usarOriginal: form.usarOriginal,
+      baixarEstoque: form.baixarEstoque && peso > 0,
+      localId: form.localId,
+      imprimir: form.destino === "cozinha",
+    });
+
+    etiquetaEmFoco = resposta.etiquetas[0];
+    if (resposta.primeiroQr) lembrarQR(etiquetaEmFoco.id, resposta.primeiroQr);
+    form.lote = "";
+    form.peso = "";
+    await recarregar();
+
+    if (resposta.impressao && resposta.impressao.ok === false) {
+      // As etiquetas existem; só a impressão falhou. Dá para reimprimir depois.
+      msg.innerHTML = `<div class="msg warn">
+        ${resposta.quantidade} etiqueta(s) criada(s), mas a impressão direta falhou:
+        ${esc(resposta.impressao.erro)}<br/>Use o botão “Caixa de impressão” ao lado da
+        pré-visualização — as etiquetas já existem.</div>`;
+    } else if (resposta.impressao && resposta.impressao.naFila) {
+      // Servidor na nuvem: o agente da cozinha pega o lote inteiro na volta seguinte
+      msg.innerHTML = `<div class="msg ${resposta.impressao.agenteOuvindo ? "ok" : "warn"}">
+        ${esc(resposta.impressao.aviso)}</div>`;
+    } else if (resposta.aviso) {
+      toast(resposta.aviso, "warn");
+    } else {
+      toast(
+        resposta.impressao
+          ? `${resposta.quantidade} etiqueta(s) criada(s) e enviada(s) para a impressora.`
+          : `${resposta.quantidade} etiqueta(s) criada(s).`
+      );
+    }
+
+    // A caixa de impressão vai por último: ela trava a página enquanto está aberta
+    if (form.destino === "navegador") {
+      await imprimirFolha(resposta.etiquetas);
+    }
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+/** Reimprime uma etiqueta já existente, pelo servidor. */
+async function reimprimir(etiqueta, botao) {
+  if (!configImpressao.configurada) {
+    toast("Nenhuma impressora configurada. O administrador escolhe em Configurações.", "warn");
+    return;
+  }
+  botao.disabled = true;
+  try {
+    const r = await api.post(`/api/impressao/etiqueta/${etiqueta.id}`, { quantidade: 1 });
+    toast(r.naFila ? r.aviso : "Enviado para a impressora.", r.naFila && !r.agenteOuvindo ? "warn" : "ok");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    botao.disabled = false;
+  }
+}
+
+/**
+ * Situação da validade, para a TELA.
+ *
+ * Não vai na etiqueta: "faltam 3 dias" impresso hoje vira mentira amanhã. A
+ * etiqueta leva a data; a contagem de dias é informação de tela, e por isso mora
+ * aqui e não em js/folha.js.
+ */
+export function situacaoHTML(etiqueta) {
+  const t = hoje();
+  const m = STATUS_META[statusValidade(etiqueta.validade, t)];
+  const cons = CONSERVACOES.find((c) => c.id === etiqueta.conservacao);
+  const dif = diasEntre(t, etiqueta.validade);
+  const rotulo = dif < 0 ? "dias vencida" : dif === 0 ? "vence hoje" : "dias restantes";
+
+  return `
+    <div class="card" style="margin-top:12px;border-color:${m.color};background:${m.bg};padding:12px 14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div>
+          <div class="lbl" style="font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:${m.color};">
+            ${esc((TIPOS[etiqueta.tipo] || TIPOS.manipulacao).nome)}${cons ? ` · ${cons.icon} ${esc(cons.label)}` : ""}
+          </div>
+          <div class="font-display" style="font-size:15px;color:${m.color};">
+            vence ${formatBR(etiqueta.validade)}
+          </div>
+        </div>
+        <div style="text-align:right;color:${m.color};">
+          <div class="font-display" style="font-size:26px;line-height:1;">${Math.abs(dif)}</div>
+          <div style="font-size:9px;letter-spacing:.12em;text-transform:uppercase;">${rotulo}</div>
+        </div>
+      </div>
+    </div>`;
+}
+
+/* ------------------------- Mover de local -------------------------
+ *
+ * POR QUE MOVER FICA AQUI, E NÃO NA TELA DE SAÍDA.
+ *
+ * As duas operações começam igual — bipar uma etiqueta — e terminam em lugares
+ * opostos: uma tira o item do estoque para sempre, a outra só muda a prateleira.
+ * Na mesma tela, uma pessoa apressada bipa a bandeja inteira achando que está
+ * mudando de sala e dá baixa em tudo. O erro é irreversível sem estorno e
+ * silencioso: os itens simplesmente somem do estoque.
+ *
+ * Manter as duas em telas diferentes é a única proteção que funciona, porque não
+ * depende de ninguém prestar atenção.
+ */
+
+const mover = { destino: "", bipadas: [], msg: "" };
+
+function painelMoverHTML() {
+  const ativas = estado.etiquetas.filter((l) => !l.baixaEm);
+  const porLocal = new Map();
+  for (const e of ativas) {
+    const chave = e.localId || "";
+    const atual = porLocal.get(chave) || { nome: e.localNome || "Sem local definido", quantos: 0 };
+    atual.quantos += 1;
+    porLocal.set(chave, atual);
+  }
+
+  return `
+    <div class="card" style="margin-top:20px;">
+      <div class="font-display" style="margin-bottom:4px;">📦 Mover de local</div>
+      <div class="subtle" style="margin-bottom:12px;">
+        Bipe as etiquetas que estão saindo de uma sala para outra. Isto
+        <strong>não</strong> dá baixa no estoque — só muda onde o item está guardado.
+      </div>
+
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+        ${[...porLocal.entries()].map(([, v]) =>
+          `<span class="badge" style="background:var(--surface);">${esc(v.nome)}: ${v.quantos}</span>`
+        ).join("")}
+      </div>
+
+      <label class="field"><span>Para onde vai</span>
+        <select id="mv_destino">
+          <option value="">— escolha o destino —</option>
+          ${estado.locais.map((l) =>
+            `<option value="${l.id}" ${mover.destino === l.id ? "selected" : ""}>${esc(l.nome)}</option>`
+          ).join("")}
+        </select>
+      </label>
+
+      <label class="field"><span>Bipe ou digite o código da etiqueta</span>
+        <input id="mv_codigo" placeholder="passe o leitor ou digite" autocomplete="off"/></label>
+
+      ${mover.bipadas.length === 0
+        ? `<div class="subtle">Nenhuma etiqueta bipada ainda.</div>`
+        : `<div class="last-created" style="max-height:180px;overflow-y:auto;">
+             ${mover.bipadas.map((b) => `
+               <button type="button" data-tiramv="${esc(b.id)}">
+                 <span>${esc(b.nome)} <span class="subtle">· de ${esc(b.local)}</span></span>
+                 <span>✕</span>
+               </button>`).join("")}
+           </div>`}
+
+      <div id="mv_msg" style="margin-top:10px;">${mover.msg}</div>
+
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <button type="button" class="btn btn-primary" id="mv_confirmar"
+          ${mover.destino && mover.bipadas.length ? "" : "disabled"}>
+          Mover ${mover.bipadas.length || ""} para o destino
+        </button>
+        ${mover.bipadas.length ? `<button type="button" class="btn btn-ghost" id="mv_limpar">limpar</button>` : ""}
+      </div>
+    </div>`;
+}
+
+function ligarMover() {
+  const destino = el("mv_destino");
+  if (!destino) return;
+
+  destino.addEventListener("change", (e) => { mover.destino = e.target.value; });
+
+  const campo = el("mv_codigo");
+  campo.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    adicionarNoMover(campo.value);
+    campo.value = "";
+  });
+
+  el("mv_confirmar").addEventListener("click", () => confirmarMover(el("mv_confirmar")));
+  const limpar = el("mv_limpar");
+  if (limpar) limpar.addEventListener("click", () => { mover.bipadas = []; mover.msg = ""; render(); });
+
+  el("tab-etiquetas").querySelectorAll("[data-tiramv]").forEach((b) =>
+    b.addEventListener("click", () => {
+      mover.bipadas = mover.bipadas.filter((x) => x.id !== b.dataset.tiramv);
+      render();
+    })
+  );
+}
+
+/**
+ * Aceita tanto o conteúdo do QR (`TAGGO1:ABC…`) quanto o código digitado à mão,
+ * porque a etiqueta traz os dois impressos — e quando o QR está sujo de gordura,
+ * digitar é o caminho que sobra.
+ */
+function adicionarNoMover(bruto) {
+  const texto = String(bruto || "").trim();
+  if (!texto) return;
+  const codigo = (texto.match(/(?:(?:TAGGO1|RITO1)[^0-9A-Za-z]?)?([0-9A-Fa-f]{10})$/) || [])[1];
+  if (!codigo) {
+    mover.msg = `<div class="msg error">"${esc(texto)}" não parece um código de etiqueta.</div>`;
+    return render();
+  }
+
+  const id = codigo.toUpperCase();
+  const etiqueta = estado.etiquetas.find((l) => String(l.id).toUpperCase() === id);
+  if (!etiqueta) {
+    mover.msg = `<div class="msg error">Etiqueta ${esc(id)} não está cadastrada.</div>`;
+    return render();
+  }
+  if (etiqueta.baixaEm) {
+    mover.msg = `<div class="msg error">${esc(etiqueta.productNome)} já saiu do estoque — não dá para mover.</div>`;
+    return render();
+  }
+  if (mover.bipadas.some((b) => b.id === etiqueta.id)) {
+    mover.msg = `<div class="msg">${esc(etiqueta.productNome)} já está na lista.</div>`;
+    return render();
+  }
+
+  mover.bipadas = [
+    { id: etiqueta.id, nome: nomeParaEtiqueta(etiqueta), local: etiqueta.localNome || "sem local" },
+    ...mover.bipadas,
+  ];
+  mover.msg = "";
+  render();
+}
+
+/**
+ * Quem não tem a permissão de criar etiqueta pode criar digitando a senha do
+ * administrador. Se o servidor pedir a senha, pergunta uma vez e repete o envio.
+ */
+async function postComSenhaAdmin(caminho, corpo) {
+  try {
+    return await api.post(caminho, corpo);
+  } catch (err) {
+    if (!err.precisaSenhaAdmin) throw err;
+    const senha = prompt("Adicionar item manualmente precisa da senha do administrador.\nDigite a senha do administrador:");
+    if (!senha) throw err;
+    return api.post(caminho, { ...corpo, pinAdmin: senha });
+  }
+}
+
+async function confirmarMover(botao) {
+  botao.disabled = true;
+  try {
+    const r = await api.post("/api/labels/mover", {
+      ids: mover.bipadas.map((b) => b.id),
+      localId: mover.destino,
+    });
+
+    mover.bipadas = [];
+    /**
+     * O AVISO DA ETIQUETA DESATUALIZADA não é detalhe.
+     *
+     * O local vai impresso no papel, e papel não se atualiza sozinho. Sem este
+     * aviso a pessoa encontra um pote escrito "Câmara fria" na prateleira da
+     * cozinha e conclui que o sistema está errado — quando o sistema está certo
+     * e o papel é que envelheceu.
+     */
+    mover.msg = `<div class="msg ok">
+      ${r.movidas.length} item(ns) agora em <strong>${esc(r.destino.nome)}</strong>.
+      ${r.recusadas.length ? `<br/>${r.recusadas.map((x) => esc(x.aviso)).join("<br/>")}` : ""}
+      <br/><span class="subtle">A etiqueta impressa continua dizendo o local antigo —
+      reimprima se o papel precisar bater com a prateleira.</span>
+    </div>`;
+
+    await recarregar();
+    toast(`${r.movidas.length} item(ns) movidos para ${r.destino.nome}.`);
+  } catch (err) {
+    mover.msg = `<div class="msg error">${esc(err.message)}</div>`;
+    render();
+  }
+}
