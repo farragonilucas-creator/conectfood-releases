@@ -1,0 +1,1393 @@
+"use strict";
+
+/**
+ * Backend Firestore: o modo do servidor online.
+ *
+ * Diferença que importa em relação ao arquivo: aqui podem existir várias
+ * instâncias do servidor rodando ao mesmo tempo. Por isso
+ *   - toda operação de estoque roda dentro de uma TRANSAÇÃO (lê, calcula e
+ *     grava de forma atômica; se duas pessoas mexerem no mesmo produto ao mesmo
+ *     tempo, o Firestore repete a transação em vez de perder um dos lançamentos);
+ *   - as sessões ficam no banco, não na memória, senão quem entrou numa
+ *     instância não seria reconhecido por outra.
+ */
+
+const cfg = require("../config");
+const senha = require("../senha");
+const estoque = require("../estoque");
+const { VERSAO_SCHEMA } = require("../store");
+const porcionamento = require("../porcionamento");
+const baixa = require("../baixa");
+const zerar = require("../zerar");
+const {
+  CATEGORIAS_INICIAIS,
+  VERSAO_SEMENTE,
+  LOCAIS_INICIAIS,
+  VERSAO_LOCAIS,
+} = require("../sementes");
+const { PERFIS_INICIAIS, VERSAO_PERFIS } = require("../permissoes");
+const { uid, agora, num, qtd, dinheiro } = require("../util");
+
+const COL = {
+  config: "config",
+  funcionarios: "funcionarios",
+  perfis: "perfis",
+  categorias: "categorias",
+  locais: "locais",
+  fornecedores: "fornecedores",
+  produtos: "produtos",
+  etiquetas: "etiquetas",
+  recebimentos: "recebimentos",
+  contagens: "contagens",
+  movimentacoes: "movimentacoes",
+  faturamentos: "faturamentos",
+  sessoes: "sessoes",
+  fichas: "fichas",
+  auditoria: "auditoria",
+};
+
+const DOC_CONFIG = "geral";
+/** Produtos por transação na contagem — o limite do Firestore é 500 escritas. */
+const PRODUTOS_POR_TRANSACAO = 80;
+
+/**
+ * `opcoes.admin` existe para os testes conseguirem rodar este backend inteiro
+ * contra um Firestore de mentira, sem rede e sem credencial. Em produção não se
+ * passa nada e ele usa o firebase-admin de verdade.
+ */
+function criar(opcoes = {}) {
+  const admin = opcoes.admin || require("firebase-admin");
+  if (!admin.apps || admin.apps.length === 0) admin.initializeApp();
+  const db = admin.firestore();
+  db.settings({ ignoreUndefinedProperties: true });
+
+  const col = (nome) => db.collection(nome);
+  const semId = (doc) => {
+    const dados = doc.data();
+    return { ...dados, id: doc.id };
+  };
+  const daConsulta = (snap) => snap.docs.map(semId);
+
+  /* ------------------------------ Config ------------------------------ */
+
+  /**
+   * Cria as categorias iniciais na primeira vez. Precisa ser aqui (e não num
+   * passo de inicialização) porque na nuvem cada instância sobe sozinha e não há
+   * um "primeiro boot" único — a marca de versão no documento de config é o que
+   * garante que isso rode uma vez só, não importa quantas instâncias existam.
+   */
+  async function semear(cfgAtual) {
+    if (num(cfgAtual.sementeVersao) >= VERSAO_SEMENTE) return cfgAtual;
+
+    const existentes = await col(COL.categorias).get();
+    const jaTem = new Set(existentes.docs.map((d) => String(d.data().nome || "").toLowerCase()));
+    let ordem = existentes.size;
+    const lote = db.batch();
+    for (const nome of CATEGORIAS_INICIAIS) {
+      if (jaTem.has(nome.toLowerCase())) continue;
+      lote.set(col(COL.categorias).doc(uid()), {
+        nome,
+        ordem: ordem++,
+        ativo: true,
+        criadoEm: agora(),
+      });
+    }
+    lote.set(col(COL.config).doc(DOC_CONFIG), { sementeVersao: VERSAO_SEMENTE }, { merge: true });
+    await lote.commit();
+    return { ...cfgAtual, sementeVersao: VERSAO_SEMENTE };
+  }
+
+  /**
+   * Locais iniciais. Mesma mecânica da semente de categorias, e separada dela
+   * porque as duas listas crescem em ritmos diferentes — versão compartilhada
+   * faria acrescentar um local recriar categorias que a casa já desativou.
+   */
+  async function semearLocais(cfgAtual) {
+    if (num(cfgAtual.locaisVersao) >= VERSAO_LOCAIS) return cfgAtual;
+
+    const existentes = await col(COL.locais).get();
+    const jaTem = new Set(existentes.docs.map((d) => String(d.data().nome || "").toLowerCase()));
+    let ordem = existentes.size;
+    const lote = db.batch();
+    for (const nome of LOCAIS_INICIAIS) {
+      if (jaTem.has(nome.toLowerCase())) continue;
+      lote.set(col(COL.locais).doc(uid()), { nome, ordem: ordem++, ativo: true, criadoEm: agora() });
+    }
+    lote.set(col(COL.config).doc(DOC_CONFIG), { locaisVersao: VERSAO_LOCAIS }, { merge: true });
+    await lote.commit();
+    return { ...cfgAtual, locaisVersao: VERSAO_LOCAIS };
+  }
+
+  /** Mesma ideia da semente de categorias: a marca de versão no doc de config
+   *  garante que os perfis sejam criados uma vez só, com N instâncias no ar. */
+  async function semearPerfis(cfgAtual) {
+    if (num(cfgAtual.perfisVersao) >= VERSAO_PERFIS) return cfgAtual;
+    const existentes = await col(COL.perfis).get();
+    const jaTem = new Set(existentes.docs.map((d) => d.id));
+    const lote = db.batch();
+    for (const perfil of PERFIS_INICIAIS) {
+      if (jaTem.has(perfil.id)) continue;
+      const { id, ...corpo } = perfil;
+      lote.set(col(COL.perfis).doc(id), { ...corpo, criadoEm: agora() });
+    }
+    lote.set(col(COL.config).doc(DOC_CONFIG), { perfisVersao: VERSAO_PERFIS }, { merge: true });
+    await lote.commit();
+    return { ...cfgAtual, perfisVersao: VERSAO_PERFIS };
+  }
+
+  const config = {
+    async ler() {
+      const ref = col(COL.config).doc(DOC_CONFIG);
+      const doc = await ref.get();
+      if (!doc.exists) {
+        // Primeira subida: cria a configuração inicial
+        const inicial = {
+          nomeSistema: "Tag.go",
+          adminPinHash: senha.gerarHash(cfg.adminPinInicial),
+          adminPinPadrao: true,
+          sementeVersao: 0,
+          perfisVersao: 0,
+          atualizadoEm: agora(),
+        };
+        await ref.set(inicial);
+        return semearLocais(await semearPerfis(await semear(inicial)));
+      }
+      return semearLocais(await semearPerfis(await semear(doc.data())));
+    },
+    async salvar(patch) {
+      const ref = col(COL.config).doc(DOC_CONFIG);
+      await ref.set({ ...patch, atualizadoEm: agora() }, { merge: true });
+      return (await ref.get()).data();
+    },
+  };
+
+  /* ------------------------------ Sessões ------------------------------ */
+  // Ficam no banco para funcionarem com várias instâncias. Um cache curto na
+  // memória evita uma leitura no Firestore em cada clique da equipe.
+
+  const cacheSessoes = new Map();
+  const CACHE_MS = 45 * 1000;
+
+  const sessoes = {
+    async criar(sessao) {
+      await col(COL.sessoes).doc(sessao.token).set(sessao);
+      cacheSessoes.set(sessao.token, { sessao, ate: Date.now() + CACHE_MS });
+      return sessao;
+    },
+    async ler(token) {
+      const emCache = cacheSessoes.get(token);
+      if (emCache && emCache.ate > Date.now()) {
+        if (Date.parse(emCache.sessao.expiraEm) < Date.now()) return null;
+        return emCache.sessao;
+      }
+      const doc = await col(COL.sessoes).doc(token).get();
+      if (!doc.exists) {
+        cacheSessoes.delete(token);
+        return null;
+      }
+      const sessao = doc.data();
+      if (Date.parse(sessao.expiraEm) < Date.now()) {
+        await col(COL.sessoes).doc(token).delete().catch(() => {});
+        cacheSessoes.delete(token);
+        return null;
+      }
+      cacheSessoes.set(token, { sessao, ate: Date.now() + CACHE_MS });
+      return sessao;
+    },
+    async apagar(token) {
+      cacheSessoes.delete(token);
+      await col(COL.sessoes).doc(token).delete().catch(() => {});
+    },
+    async apagarDoUsuario(userId) {
+      cacheSessoes.clear();
+      const snap = await col(COL.sessoes).where("userId", "==", userId).get();
+      await Promise.all(snap.docs.map((d) => d.ref.delete()));
+    },
+  };
+
+  /* --------------------------- Coleções simples --------------------------- */
+
+  function colecao(nome, campoData) {
+    return {
+      async listar({ limite = 500 } = {}) {
+        let consulta = col(nome);
+        if (campoData) consulta = consulta.orderBy(campoData, "desc");
+        return daConsulta(await consulta.limit(limite).get());
+      },
+      async achar(id) {
+        const doc = await col(nome).doc(id).get();
+        return doc.exists ? semId(doc) : null;
+      },
+      async criar(item) {
+        const id = item.id || uid();
+        const { id: _ignorado, ...corpo } = item;
+        await col(nome).doc(id).set(corpo);
+        return { ...corpo, id };
+      },
+      async atualizar(id, patch) {
+        const ref = col(nome).doc(id);
+        const doc = await ref.get();
+        if (!doc.exists) return null;
+        const { id: _ignorado, ...corpo } = patch;
+        await ref.set(corpo, { merge: true });
+        return semId(await ref.get());
+      },
+      async excluir(id) {
+        await col(nome).doc(id).delete();
+        return true;
+      },
+    };
+  }
+
+  const funcionarios = {
+    ...colecao(COL.funcionarios),
+    async listar() {
+      return daConsulta(await col(COL.funcionarios).get());
+    },
+  };
+
+  const perfis = {
+    ...colecao(COL.perfis),
+    async listar() {
+      return daConsulta(await col(COL.perfis).get());
+    },
+  };
+
+  const produtos = {
+    ...colecao(COL.produtos),
+    async listar({ incluirInativos = false } = {}) {
+      const todos = daConsulta(await col(COL.produtos).get());
+      const lista = incluirInativos ? todos : todos.filter((p) => p.ativo !== false);
+      return lista.sort((a, b) => String(a.nome).localeCompare(String(b.nome), "pt-BR"));
+    },
+  };
+
+  /** Ver o comentário em src/dados/arquivo.js: a fila mora na própria etiqueta. */
+  const etiquetas = {
+    ...colecao(COL.etiquetas, "createdAt"),
+    async pendentesDeImpressao({ limite = 200 } = {}) {
+      // Um `where` sozinho, sem orderBy, não exige índice composto no Firestore
+      const snap = await col(COL.etiquetas)
+        .where("impressaoPendente", "==", true)
+        .limit(limite)
+        .get();
+      return daConsulta(snap).sort((a, b) =>
+        String(a.impressaoPedidaEm || "").localeCompare(String(b.impressaoPedidaEm || ""))
+      );
+    },
+    async marcarImpressao(ids, patch) {
+      if (!ids.length) return 0;
+      // Lote do Firestore aceita 500 escritas; 200 é o teto da fila, então cabe
+      const lote = db.batch();
+      for (const id of ids) lote.set(col(COL.etiquetas).doc(id), patch, { merge: true });
+      await lote.commit();
+      return ids.length;
+    },
+  };
+  const recebimentos = colecao(COL.recebimentos, "createdAt");
+  const contagens = colecao(COL.contagens, "createdAt");
+
+  /**
+   * FICHAS TÉCNICAS do Spec.go — mesmo molde de `produtos` acima: filtro
+   * específico (`cardapio`) sobre o genérico de `colecao()`. Custo nunca é
+   * guardado aqui; ver o comentário equivalente em src/dados/arquivo.js.
+   */
+  const fichas = {
+    ...colecao(COL.fichas),
+    async listar({ cardapio } = {}) {
+      const todas = daConsulta(await col(COL.fichas).get());
+      return cardapio ? todas.filter((f) => f.cardapio === cardapio) : todas;
+    },
+  };
+
+  /** Renomear categoria ou fornecedor propaga para os produtos que apontam para ele. */
+  async function propagarNome(campoId, campoNome, id, nome) {
+    const snap = await col(COL.produtos).where(campoId, "==", id).get();
+    if (snap.empty) return;
+    const lote = db.batch();
+    for (const doc of snap.docs) lote.update(doc.ref, { [campoNome]: nome });
+    await lote.commit();
+  }
+
+  async function contarEmUso(campoId, id) {
+    const snap = await col(COL.produtos).where(campoId, "==", id).get();
+    return snap.docs.filter((d) => d.data().ativo !== false).length;
+  }
+
+  const categorias = {
+    ...colecao(COL.categorias),
+    async listar({ incluirInativos = false } = {}) {
+      const todas = daConsulta(await col(COL.categorias).get());
+      return todas
+        .filter((c) => incluirInativos || c.ativo !== false)
+        .sort(
+          (a, b) =>
+            num(a.ordem) - num(b.ordem) || String(a.nome).localeCompare(String(b.nome), "pt-BR")
+        );
+    },
+    emUso: (id) => contarEmUso("categoriaId", id),
+    propagarNome: (id, nome) => propagarNome("categoriaId", "categoria", id, nome),
+  };
+
+  /**
+   * Os LOCAIS onde a mercadoria fica guardada.
+   *
+   * `emUso` conta duas coisas somadas — etiqueta ativa NAQUELE local e produto
+   * que o tem como padrão — porque as duas impedem que o local suma da lista.
+   * Desativar um local com mercadoria dentro deixaria aquele estoque sem
+   * endereço, e ele desapareceria da contagem por local sem nenhum aviso.
+   */
+  const locais = {
+    ...colecao(COL.locais),
+    async listar({ incluirInativos = false } = {}) {
+      const todos = daConsulta(await col(COL.locais).get());
+      return todos
+        .filter((l) => incluirInativos || l.ativo !== false)
+        .sort(
+          (a, b) =>
+            num(a.ordem) - num(b.ordem) || String(a.nome).localeCompare(String(b.nome), "pt-BR")
+        );
+    },
+    async emUso(id) {
+      const [etiquetas, produtos] = await Promise.all([
+        col(COL.etiquetas).where("localId", "==", id).get(),
+        col(COL.produtos).where("localId", "==", id).get(),
+      ]);
+      return (
+        etiquetas.docs.filter((d) => !d.data().baixaEm).length +
+        produtos.docs.filter((d) => d.data().ativo !== false).length
+      );
+    },
+    async propagarNome(id, nome) {
+      const [etiquetas, produtos] = await Promise.all([
+        col(COL.etiquetas).where("localId", "==", id).get(),
+        col(COL.produtos).where("localId", "==", id).get(),
+      ]);
+      const docs = [...etiquetas.docs, ...produtos.docs];
+      if (!docs.length) return;
+      /** O lote do Firestore aceita 500 operações; nomes de local mexem em muitas etiquetas. */
+      for (let i = 0; i < docs.length; i += 400) {
+        const lote = db.batch();
+        for (const doc of docs.slice(i, i + 400)) lote.update(doc.ref, { localNome: nome });
+        await lote.commit();
+      }
+    },
+  };
+
+  const fornecedores = {
+    ...colecao(COL.fornecedores),
+    async listar({ incluirInativos = false } = {}) {
+      const todos = daConsulta(await col(COL.fornecedores).get());
+      return todos
+        .filter((f) => incluirInativos || f.ativo !== false)
+        .sort((a, b) => String(a.nome).localeCompare(String(b.nome), "pt-BR"));
+    },
+    emUso: (id) => contarEmUso("fornecedorId", id),
+    propagarNome: (id, nome) => propagarNome("fornecedorId", "fornecedor", id, nome),
+  };
+
+  /**
+   * FATURAMENTO POR SEMANA.
+   *
+   * A SEMANA é o id do documento ("2026-08-04", a data em que ela fecha), e não
+   * um id sorteado. Isso resolve no banco, e não na aplicação, a regra que
+   * importa: lançar a mesma semana duas vezes CORRIGE em vez de criar uma
+   * segunda. Dois faturamentos para o mesmo período dariam dois CMV possíveis, e
+   * o relatório escolheria um sem ninguém saber qual.
+   *
+   * O mês não é lançado: é a soma das semanas que terminam nele. Ver src/semana.js.
+   */
+  const faturamentos = {
+    ...colecao(COL.faturamentos),
+    async listar() {
+      const todos = daConsulta(await col(COL.faturamentos).get());
+      return todos.sort((a, b) =>
+        String(b.semana || b.mes).localeCompare(String(a.semana || a.mes))
+      );
+    },
+    async daSemana(semana) {
+      const doc = await col(COL.faturamentos).doc(String(semana)).get();
+      return doc.exists ? { ...doc.data(), id: doc.id } : null;
+    },
+    async salvar(registro) {
+      const id = String(registro.semana);
+      const { id: _ignorado, ...corpo } = registro;
+      await col(COL.faturamentos).doc(id).set(corpo, { merge: true });
+      return { ...corpo, id };
+    },
+    async apagarSemana(semana) {
+      await col(COL.faturamentos).doc(String(semana)).delete();
+      return true;
+    },
+  };
+
+  /* --------------------------- Movimentações --------------------------- */
+
+  const movimentacoes = {
+    async consultar({ productId, tipo, desde, ate, limite = 300 } = {}) {
+      let consulta = col(COL.movimentacoes);
+      if (productId) consulta = consulta.where("productId", "==", productId);
+      if (tipo) consulta = consulta.where("tipo", "==", tipo);
+      if (desde) consulta = consulta.where("criadoEm", ">=", desde);
+      if (ate) consulta = consulta.where("criadoEm", "<=", `${ate}T23:59:59.999Z`);
+      const snap = await consulta.orderBy("criadoEm", "desc").limit(limite).get();
+      const lista = daConsulta(snap);
+      return { total: lista.length, movimentacoes: lista };
+    },
+  };
+
+  function gravarMovimentacao(transacao, registro) {
+    const { id, ...corpo } = registro;
+    transacao.set(col(COL.movimentacoes).doc(id), corpo);
+    return registro;
+  }
+
+  /* ---------------------------- Operações ---------------------------- */
+
+  const operacoes = {
+    async receber({ numeroNF, fornecedor, dataRecebimento, responsavel, itens }) {
+      const loteRecebimento = uid();
+
+      const resultado = await db.runTransaction(async (t) => {
+        const refs = itens.map((i) => col(COL.produtos).doc(i.productId));
+        const docs = await t.getAll(...refs);
+
+        // Valida tudo antes de escrever qualquer coisa
+        for (let i = 0; i < docs.length; i += 1) {
+          if (!docs[i].exists) return { erro: "Produto do item não encontrado" };
+          if (docs[i].data().ativo === false) {
+            return { erro: `${docs[i].data().nome} está desativado` };
+          }
+        }
+
+        const criados = [];
+        for (let i = 0; i < docs.length; i += 1) {
+          const produto = semId(docs[i]);
+          const quantidade = qtd(itens[i].quantidade);
+          const valorNF = dinheiro(itens[i].valorNF);
+          // Registro sanitário da chegada. Null quando não se mediu (produto seco).
+          const temperatura =
+            itens[i].temperatura === undefined ? null : itens[i].temperatura;
+          // Só contexto de compra — ver o comentário em src/routes/recebimentos.js
+          const marca = itens[i].marca || "";
+          const embalagem = itens[i].embalagem || "";
+
+          const calculo = estoque.calcularEntrada({
+            estoqueAntes: produto.estoqueAtual,
+            custoAntes: produto.custoMedio,
+            quantidade,
+            valorTotal: valorNF,
+          });
+
+          const registro = {
+            id: uid(),
+            loteRecebimento,
+            productId: produto.id,
+            productNome: produto.nome,
+            quantidade,
+            unidade: produto.unidade,
+            valorNF,
+            custoUnitario: calculo.custoUnitario,
+            custoMedioApos: calculo.custoDepois,
+            numeroNF: numeroNF || "—",
+            fornecedor: fornecedor || produto.fornecedor || "—",
+            dataRecebimento,
+            temperatura,
+            marca,
+            embalagem,
+            responsavel,
+            createdAt: agora(),
+          };
+
+          const mov = estoque.novaMovimentacao({
+            tipo: "entrada",
+            productId: produto.id,
+            productNome: produto.nome,
+            unidade: produto.unidade,
+            quantidade: calculo.quantidade,
+            estoqueAntes: calculo.estoqueAntes,
+            estoqueDepois: calculo.estoqueDepois,
+            custoUnitario: calculo.custoUnitario,
+            valor: valorNF,
+            motivo: `Recebimento NF ${registro.numeroNF}`,
+            origemTipo: "recebimento",
+            origemId: registro.id,
+            responsavel,
+          });
+          registro.movimentacaoId = mov.id;
+
+          t.update(refs[i], {
+            estoqueAtual: calculo.estoqueDepois,
+            custoMedio: calculo.custoDepois,
+          });
+          gravarMovimentacao(t, mov);
+          const { id: idRegistro, ...corpoRegistro } = registro;
+          t.set(col(COL.recebimentos).doc(idRegistro), corpoRegistro);
+
+          criados.push(registro);
+        }
+
+        return { criados, totalNF: dinheiro(criados.reduce((s, r) => s + r.valorNF, 0)) };
+      });
+
+      if (resultado.erro) return resultado;
+      return { ...resultado, produtos: await produtos.listar() };
+    },
+
+    async criarEtiqueta({ etiqueta, baixarEstoque }) {
+      return db.runTransaction(async (t) => {
+        const ref = col(COL.produtos).doc(etiqueta.productId);
+        const doc = await t.get(ref);
+        if (!doc.exists) return { erro: "Produto não encontrado" };
+        const produto = semId(doc);
+
+        const final = { ...etiqueta, baixouEstoque: false, movimentacaoId: null };
+        let aviso = null;
+
+        if (baixarEstoque && num(final.pesoQuantidade) > 0) {
+          const calculo = estoque.calcularSaida({
+            estoqueAntes: produto.estoqueAtual,
+            custoMedio: produto.custoMedio,
+            quantidade: final.pesoQuantidade,
+          });
+          const mov = estoque.novaMovimentacao({
+            tipo: "saida",
+            productId: produto.id,
+            productNome: produto.nome,
+            unidade: produto.unidade,
+            quantidade: -calculo.quantidade,
+            estoqueAntes: calculo.estoqueAntes,
+            estoqueDepois: calculo.estoqueDepois,
+            custoUnitario: calculo.custoUnitario,
+            valor: -calculo.valor,
+            motivo: "Manipulação (etiqueta)",
+            origemTipo: "etiqueta",
+            origemId: final.id,
+            responsavel: final.responsavel,
+          });
+
+          t.update(ref, { estoqueAtual: calculo.estoqueDepois });
+          gravarMovimentacao(t, mov);
+
+          final.baixouEstoque = true;
+          final.movimentacaoId = mov.id;
+          final.valorBaixa = calculo.valor;
+          produto.estoqueAtual = calculo.estoqueDepois;
+          if (calculo.estoqueNegativo) {
+            aviso = `Estoque de ${produto.nome} ficou negativo (${produto.estoqueAtual} ${produto.unidade}). Confira se falta lançar algum recebimento.`;
+          }
+        }
+
+        const { id, ...corpo } = final;
+        t.set(col(COL.etiquetas).doc(id), corpo);
+        return { etiqueta: final, produto, aviso };
+      });
+    },
+
+    /**
+     * Baixa uma ou VÁRIAS etiquetas. Ver src/baixa.js para a regra do desconto.
+     *
+     * Em fatias de 40 porque cada etiqueta pode mexer no produto e no livro, e o
+     * limite do Firestore é 500 escritas por transação. Uma contagem grande baixa
+     * centenas de etiquetas de uma vez.
+     */
+    /**
+     * MOVER etiquetas de local. Gêmea da versão em arquivo.js — ver o porquê lá.
+     *
+     * Em fatias pelo mesmo motivo da baixa: o Firestore aceita 500 escritas por
+     * transação, e cada etiqueta movida custa duas (a etiqueta e a movimentação).
+     * Uma bandeja saindo da câmara passa fácil de vinte volumes.
+     */
+    async moverLocal({ ids, destino, responsavel }) {
+      const movidas = [];
+      const recusadas = [];
+
+      for (let i = 0; i < ids.length; i += 40) {
+        const fatia = ids.slice(i, i + 40);
+        const resultado = await db.runTransaction(async (t) => {
+          const refs = fatia.map((id) => col(COL.etiquetas).doc(id));
+          const docs = await t.getAll(...refs);
+          const feitas = [];
+          const negadas = [];
+
+          for (const doc of docs) {
+            if (!doc.exists) {
+              negadas.push({ id: doc.id, motivo: "inexistente" });
+              continue;
+            }
+            const etiqueta = semId(doc);
+            if (etiqueta.baixaEm) {
+              negadas.push({ id: etiqueta.id, motivo: "ja-saiu", productNome: etiqueta.productNome });
+              continue;
+            }
+            if (etiqueta.localId === destino.id) {
+              negadas.push({ id: etiqueta.id, motivo: "ja-estava", productNome: etiqueta.productNome });
+              continue;
+            }
+
+            const anterior = etiqueta.localNome || "Sem local definido";
+            const campos = {
+              localId: destino.id,
+              localNome: destino.nome,
+              localMovidoEm: agora(),
+              localMovidoPor: responsavel,
+            };
+            t.set(col(COL.etiquetas).doc(etiqueta.id), campos, { merge: true });
+
+            gravarMovimentacao(
+              t,
+              estoque.novaMovimentacao({
+                tipo: "local",
+                productId: etiqueta.productId,
+                productNome: etiqueta.productNome,
+                unidade: etiqueta.unidade,
+                quantidade: 0,
+                estoqueAntes: 0,
+                estoqueDepois: 0,
+                custoUnitario: 0,
+                valor: 0,
+                motivo: `${anterior} → ${destino.nome}`,
+                origemTipo: "mudanca-local",
+                origemId: etiqueta.id,
+                responsavel,
+              })
+            );
+
+            feitas.push({ ...etiqueta, ...campos, localAnterior: anterior });
+          }
+          return { feitas, negadas };
+        });
+        movidas.push(...resultado.feitas);
+        recusadas.push(...resultado.negadas);
+      }
+
+      return { movidas, recusadas };
+    },
+
+    async baixarEtiquetas({
+      ids, motivo, motivoNome, contaComoPerda, responsavel, responsavelId, matricula,
+      origem, observacao, quando,
+    }) {
+      const campos = baixa.camposDeBaixa({
+        motivo, motivoNome, contaComoPerda, responsavel, responsavelId, matricula,
+        origem, observacao, quando,
+      });
+      const baixadas = [];
+      const movimentacoes = [];
+
+      for (let i = 0; i < ids.length; i += 40) {
+        const fatia = ids.slice(i, i + 40);
+        const resultado = await db.runTransaction(async (t) => {
+          const refs = fatia.map((id) => col(COL.etiquetas).doc(id));
+          const docs = await t.getAll(...refs);
+
+          const validas = docs
+            .filter((d) => d.exists && !semId(d).baixaEm)
+            .map((d) => semId(d));
+
+          // Os produtos precisam ser lidos ANTES de qualquer escrita
+          const idsDeProduto = [
+            ...new Set(validas.filter(baixa.deveDescontar).map((e) => e.productId)),
+          ];
+          const docsProduto = idsDeProduto.length
+            ? await t.getAll(...idsDeProduto.map((id) => col(COL.produtos).doc(id)))
+            : [];
+          const produtos = new Map(
+            docsProduto.filter((d) => d.exists).map((d) => [d.id, semId(d)])
+          );
+
+          const feitas = [];
+          const movs = [];
+          for (const etiqueta of validas) {
+            if (baixa.deveDescontar(etiqueta)) {
+              const produto = produtos.get(etiqueta.productId);
+              if (produto) {
+                const mov = baixa.movimentacaoDaBaixa({
+                  etiqueta, produto, motivoNome, responsavel, origem,
+                });
+                t.update(col(COL.produtos).doc(produto.id), { estoqueAtual: mov.estoqueDepois });
+                gravarMovimentacao(t, mov);
+                // O saldo em memória acompanha, para duas etiquetas do mesmo produto
+                produto.estoqueAtual = mov.estoqueDepois;
+                movs.push(mov);
+              }
+            }
+            t.set(col(COL.etiquetas).doc(etiqueta.id), campos, { merge: true });
+            feitas.push({ ...etiqueta, ...campos });
+          }
+          return { feitas, movs };
+        });
+        baixadas.push(...resultado.feitas);
+        movimentacoes.push(...resultado.movs);
+      }
+
+      return { baixadas, movimentacoes, quantidade: baixadas.length };
+    },
+
+    /**
+     * ZERAR o sistema. Ver src/zerar.js.
+     *
+     * Em lotes de 400 porque o Firestore não tem "apagar coleção": é preciso listar e
+     * apagar documento a documento, e o limite é 500 escritas por lote. Uma base de
+     * meses de teste passa fácil disso.
+     */
+    async zerar({ escopo }) {
+      const mapa = {
+        labels: COL.etiquetas,
+        recebimentos: COL.recebimentos,
+        contagens: COL.contagens,
+        movimentacoes: COL.movimentacoes,
+        products: COL.produtos,
+        categorias: COL.categorias,
+        locais: COL.locais,
+        fornecedores: COL.fornecedores,
+        faturamentos: COL.faturamentos,
+      };
+      const antes = {};
+
+      for (const chave of escopo.apaga) {
+        const nome = mapa[chave];
+        if (!nome) continue;
+        let apagados = 0;
+        for (;;) {
+          const snap = await col(nome).limit(400).get();
+          if (snap.empty) break;
+          const lote = db.batch();
+          for (const doc of snap.docs) lote.delete(doc.ref);
+          await lote.commit();
+          apagados += snap.size;
+          if (snap.size < 400) break;
+        }
+        antes[chave] = apagados;
+      }
+
+      if (escopo.zeraProdutos) {
+        const snap = await col(COL.produtos).get();
+        for (let i = 0; i < snap.docs.length; i += 400) {
+          const lote = db.batch();
+          for (const doc of snap.docs.slice(i, i + 400)) {
+            lote.update(doc.ref, { estoqueAtual: 0, custoMedio: 0 });
+          }
+          await lote.commit();
+        }
+      }
+
+      /**
+       * Sem categorias, o primeiro cadastro de produto travaria: a semente volta AGORA.
+       *
+       * Zerar a marca de versão não basta — ela só é conferida quando alguém lê a
+       * configuração, e nada garante que isso aconteça antes de a pessoa tentar
+       * cadastrar o primeiro produto. `config.ler()` roda a semente de propósito.
+       */
+      if (escopo.apagaCadastros) {
+        await col(COL.config).doc(DOC_CONFIG).set({ sementeVersao: 0 }, { merge: true });
+        await config.ler();
+      }
+
+      return { antes, escopo: escopo.id };
+    },
+
+    /** Devolve etiquetas à circulação. Ver o comentário em src/dados/arquivo.js. */
+    async restaurarEtiquetas({ ids, responsavel, motivo }) {
+      const campos = baixa.camposDeRestauro();
+      const restauradas = [];
+
+      for (let i = 0; i < ids.length; i += 40) {
+        const fatia = ids.slice(i, i + 40);
+        const feitas = await db.runTransaction(async (t) => {
+          const docs = await t.getAll(...fatia.map((id) => col(COL.etiquetas).doc(id)));
+          const validas = docs.filter((d) => d.exists && semId(d).baixaEm).map((d) => semId(d));
+
+          const idsDeProduto = [
+            ...new Set(validas.filter(baixa.deveDescontar).map((e) => e.productId)),
+          ];
+          const docsProduto = idsDeProduto.length
+            ? await t.getAll(...idsDeProduto.map((id) => col(COL.produtos).doc(id)))
+            : [];
+          const produtos = new Map(
+            docsProduto.filter((d) => d.exists).map((d) => [d.id, semId(d)])
+          );
+
+          const saida = [];
+          for (const etiqueta of validas) {
+            if (baixa.deveDescontar(etiqueta)) {
+              const produto = produtos.get(etiqueta.productId);
+              if (produto) {
+                const mov = baixa.movimentacaoDoRestauro({ etiqueta, produto, responsavel, motivo });
+                t.update(col(COL.produtos).doc(produto.id), { estoqueAtual: mov.estoqueDepois });
+                gravarMovimentacao(t, mov);
+                produto.estoqueAtual = mov.estoqueDepois;
+              }
+            }
+            t.set(col(COL.etiquetas).doc(etiqueta.id), campos, { merge: true });
+            saida.push({ ...etiqueta, ...campos });
+          }
+          return saida;
+        });
+        restauradas.push(...feitas);
+      }
+      return { restauradas, quantidade: restauradas.length };
+    },
+
+    /** Devolve ao estoque um item que saiu, com a quantidade que sobrou. Ver arquivo.js. */
+    async devolverEtiqueta({ id, pesoPadrao, percentual, responsavel, motivo }) {
+      return db.runTransaction(async (t) => {
+        const docE = await t.get(col(COL.etiquetas).doc(id));
+        if (!docE.exists) return { erro: "Etiqueta não encontrada" };
+        const etiqueta = semId(docE);
+        if (!etiqueta.baixaEm) return { erro: "Essa etiqueta não está fora do estoque." };
+
+        const quantidadeNova = baixa.quantidadeDoRetorno({ pesoPadrao, percentual });
+        const docP = await t.get(col(COL.produtos).doc(etiqueta.productId));
+        if (!docP.exists) return { erro: "Produto não encontrado" };
+        const produto = semId(docP);
+
+        if (!etiqueta.baixouEstoque) {
+          const mov = baixa.movimentacaoDoRestauro({
+            etiqueta, produto, responsavel, quantidadeNova,
+            motivo: motivo || `Devolvida ao estoque (${percentual}% de ${pesoPadrao})`,
+          });
+          t.update(col(COL.produtos).doc(produto.id), { estoqueAtual: mov.estoqueDepois });
+          gravarMovimentacao(t, mov);
+          produto.estoqueAtual = mov.estoqueDepois;
+        }
+
+        const campos = baixa.camposDoRetorno({ etiqueta, produto, quantidadeNova, pesoPadrao });
+        t.set(col(COL.etiquetas).doc(id), campos, { merge: true });
+        return { etiqueta: { ...etiqueta, ...campos }, produto, quantidadeNova };
+      });
+    },
+
+    /**
+     * PORCIONAR: a peça vira N porções. Ver src/porcionamento.js para as regras.
+     *
+     * Tudo dentro de UMA transação: se parasse no meio, ficariam porções órfãs sem
+     * origem ou uma peça baixada sem porção nenhuma — e o custo se perderia nos dois
+     * casos. As leituras vêm antes de qualquer escrita, como o Firestore exige.
+     */
+    async porcionar({
+      etiquetaMaeId, quantas, pesoCada, porcoes, validadeDias,
+      responsavel, responsavelId, rolo, dataISO, local, locais,
+    }) {
+      return db.runTransaction(async (t) => {
+        const refMae = col(COL.etiquetas).doc(etiquetaMaeId);
+        const docMae = await t.get(refMae);
+        if (!docMae.exists) return { erro: "Etiqueta de origem não encontrada." };
+        const mae = semId(docMae);
+
+        const refProduto = col(COL.produtos).doc(mae.productId);
+        const docProduto = await t.get(refProduto);
+        const produto = docProduto.exists ? semId(docProduto) : null;
+
+        const plano = porcionamento.planejar({
+          etiquetaMae: mae,
+          produto,
+          quantas,
+          pesoCada,
+          porcoes,
+          validadeDias,
+        });
+        if (plano.erro) return { erro: plano.erro };
+        if (!produto) return { erro: "Produto da etiqueta não encontrado" };
+
+        const filhas = porcionamento.montarFilhas({
+          mae,
+          produto,
+          plano,
+          responsavel,
+          responsavelId,
+          rolo,
+          dataISO,
+          local,
+          locais,
+        });
+
+        const novo = porcionamento.estoqueDepoisDaApara({
+          estoqueAtual: produto.estoqueAtual,
+          custoMedio: produto.custoMedio,
+          perda: plano.calculo.perdaDeProcesso,
+        });
+
+        /** Custo de ficha: preço de 1 unidade USÁVEL, medido pelo porcionamento (ver arquivo.js). */
+        const custoFicha = plano.calculo.custoPorUnidadeDeOrigem;
+        if (custoFicha > 0) {
+          t.update(refProduto, { custoFicha, custoFichaEm: dataISO });
+          produto.custoFicha = custoFicha;
+          produto.custoFichaEm = dataISO;
+        }
+
+        let movimentacao = null;
+        if (novo.mudou) {
+          movimentacao = porcionamento.movimentacaoDaApara({
+            produto,
+            plano,
+            novo,
+            responsavel,
+            maeId: mae.id,
+          });
+          // A apara tira peso e o custo médio sobe: o valor total fica igual
+          t.update(refProduto, {
+            estoqueAtual: novo.estoqueDepois,
+            custoMedio: novo.custoDepois,
+          });
+          gravarMovimentacao(t, movimentacao);
+          produto.estoqueAtual = novo.estoqueDepois;
+          produto.custoMedio = novo.custoDepois;
+        }
+
+        const baixa = porcionamento.baixaDaMae({ quantas: plano.quantas, responsavel });
+        t.set(refMae, baixa, { merge: true });
+
+        /**
+         * O lote do Firestore aguenta 500 escritas. O teto de 200 porções, mais a
+         * mãe, o produto e a movimentação, cabe com folga — mas o limite existe em
+         * src/porcionamento.js justamente por isso.
+         */
+        for (const filha of filhas) {
+          const { id: idFilha, ...corpo } = filha;
+          t.set(col(COL.etiquetas).doc(idFilha), corpo);
+        }
+
+        return {
+          mae: { ...mae, ...baixa },
+          porcoes: filhas,
+          produto,
+          calculo: plano.calculo,
+          rendimentoPorcento: plano.rendimentoPorcento,
+          estoque: novo.mudou
+            ? {
+                antes: qtd(novo.estoqueDepois + plano.calculo.perdaDeProcesso),
+                depois: novo.estoqueDepois,
+                custoDepois: novo.custoDepois,
+              }
+            : null,
+          movimentacaoId: movimentacao ? movimentacao.id : null,
+        };
+      });
+    },
+
+    async excluirEtiqueta({ id, responsavel, motivo, motivoNome }) {
+      return db.runTransaction(async (t) => {
+        const refEtiqueta = col(COL.etiquetas).doc(id);
+        const docEtiqueta = await t.get(refEtiqueta);
+        if (!docEtiqueta.exists) return { erro: "Etiqueta não encontrada" };
+        const etiqueta = semId(docEtiqueta);
+
+        let produto = null;
+        if (etiqueta.baixouEstoque && num(etiqueta.pesoQuantidade) > 0) {
+          const refProduto = col(COL.produtos).doc(etiqueta.productId);
+          const docProduto = await t.get(refProduto);
+          if (docProduto.exists) {
+            produto = semId(docProduto);
+            const calculo = estoque.calcularEntrada({
+              estoqueAntes: produto.estoqueAtual,
+              custoAntes: produto.custoMedio,
+              quantidade: etiqueta.pesoQuantidade,
+              valorTotal: num(etiqueta.pesoQuantidade) * num(produto.custoMedio),
+            });
+            gravarMovimentacao(
+              t,
+              estoque.novaMovimentacao({
+                tipo: "entrada",
+                productId: produto.id,
+                productNome: produto.nome,
+                unidade: produto.unidade,
+                quantidade: calculo.quantidade,
+                estoqueAntes: calculo.estoqueAntes,
+                estoqueDepois: calculo.estoqueDepois,
+                custoUnitario: calculo.custoUnitario,
+                valor: dinheiro(calculo.quantidade * calculo.custoUnitario),
+                // O motivo da exclusão vai no livro: sem ele, o estorno fica sem explicação
+              motivo: `Estorno de etiqueta excluída${motivoNome ? ` (${motivoNome})` : ""}`,
+                origemTipo: "etiqueta-estorno",
+                origemId: etiqueta.id,
+                responsavel,
+              })
+            );
+            t.update(refProduto, {
+              estoqueAtual: calculo.estoqueDepois,
+              custoMedio: calculo.custoDepois,
+            });
+            produto.estoqueAtual = calculo.estoqueDepois;
+            produto.custoMedio = calculo.custoDepois;
+          }
+        }
+
+        t.delete(refEtiqueta);
+        return { estornado: etiqueta.baixouEstoque === true, produto };
+      });
+    },
+
+    async registrarPerda({ productId, quantidade, motivo, responsavel }) {
+      return db.runTransaction(async (t) => {
+        const ref = col(COL.produtos).doc(productId);
+        const doc = await t.get(ref);
+        if (!doc.exists) return { erro: "Produto não encontrado" };
+        const produto = semId(doc);
+
+        const calculo = estoque.calcularSaida({
+          estoqueAntes: produto.estoqueAtual,
+          custoMedio: produto.custoMedio,
+          quantidade,
+        });
+        const mov = estoque.novaMovimentacao({
+          tipo: "saida",
+          productId: produto.id,
+          productNome: produto.nome,
+          unidade: produto.unidade,
+          quantidade: -calculo.quantidade,
+          estoqueAntes: calculo.estoqueAntes,
+          estoqueDepois: calculo.estoqueDepois,
+          custoUnitario: calculo.custoUnitario,
+          valor: -calculo.valor,
+          motivo,
+          origemTipo: "perda",
+          responsavel,
+        });
+
+        t.update(ref, { estoqueAtual: calculo.estoqueDepois });
+        gravarMovimentacao(t, mov);
+        produto.estoqueAtual = calculo.estoqueDepois;
+
+        return {
+          movimentacao: mov,
+          produto,
+          valorPerda: calculo.valor,
+          aviso: calculo.estoqueNegativo
+            ? `Estoque de ${produto.nome} ficou negativo (${produto.estoqueAtual} ${produto.unidade}).`
+            : null,
+        };
+      });
+    },
+
+    /**
+     * Contagem: uma transação por lote de produtos (o Firestore aceita no máximo
+     * 500 escritas por transação, e cada item gera duas).
+     */
+    async contar({ categoria, observacao, responsavel, itens }) {
+      const idContagem = uid();
+      const lotes = [];
+      for (let i = 0; i < itens.length; i += PRODUTOS_POR_TRANSACAO) {
+        lotes.push(itens.slice(i, i + PRODUTOS_POR_TRANSACAO));
+      }
+
+      const registro = {
+        id: idContagem,
+        categoria,
+        observacao,
+        responsavel,
+        itens: [],
+        totalItens: 0,
+        itensComDiferenca: 0,
+        totalQuebraValor: 0,
+        totalSobraValor: 0,
+        totalDiferencaValor: 0,
+        createdAt: agora(),
+      };
+
+      for (const lote of lotes) {
+        const parcial = await db.runTransaction(async (t) => {
+          const refs = lote.map((i) => col(COL.produtos).doc(i.productId));
+          const docs = await t.getAll(...refs);
+          const linhas = [];
+
+          for (let i = 0; i < docs.length; i += 1) {
+            if (!docs[i].exists) continue;
+            const produto = semId(docs[i]);
+            const calculo = estoque.calcularAjuste({
+              estoqueAntes: produto.estoqueAtual,
+              custoMedio: produto.custoMedio,
+              quantidadeContada: lote[i].quantidadeContada,
+            });
+
+            let movId = null;
+            if (calculo.diferenca !== 0) {
+              const mov = estoque.novaMovimentacao({
+                tipo: "ajuste",
+                productId: produto.id,
+                productNome: produto.nome,
+                unidade: produto.unidade,
+                quantidade: calculo.diferenca,
+                estoqueAntes: calculo.estoqueAntes,
+                estoqueDepois: calculo.estoqueDepois,
+                custoUnitario: calculo.custoUnitario,
+                valor: calculo.valorDiferenca,
+                motivo:
+                  calculo.diferenca < 0
+                    ? "Quebra apurada em contagem"
+                    : "Sobra apurada em contagem",
+                origemTipo: "contagem",
+                origemId: idContagem,
+                responsavel,
+              });
+              gravarMovimentacao(t, mov);
+              movId = mov.id;
+            }
+
+            t.update(refs[i], { estoqueAtual: calculo.estoqueDepois });
+
+            linhas.push({
+              productId: produto.id,
+              produtoNome: produto.nome,
+              unidade: produto.unidade,
+              quantidadeAnterior: calculo.estoqueAntes,
+              quantidadeContada: calculo.estoqueDepois,
+              diferenca: calculo.diferenca,
+              custoUnitario: calculo.custoUnitario,
+              valorDiferenca: calculo.valorDiferenca,
+              movimentacaoId: movId,
+            });
+          }
+
+          return linhas;
+        });
+
+        for (const linha of parcial) {
+          registro.itens.push(linha);
+          if (linha.diferenca !== 0) {
+            registro.itensComDiferenca += 1;
+            registro.totalDiferencaValor += linha.valorDiferenca;
+            if (linha.valorDiferenca < 0) registro.totalQuebraValor += linha.valorDiferenca;
+            else registro.totalSobraValor += linha.valorDiferenca;
+          }
+        }
+      }
+
+      if (registro.itens.length === 0) return { erro: "Nenhum produto válido na contagem" };
+
+      registro.totalItens = registro.itens.length;
+      registro.totalDiferencaValor = dinheiro(registro.totalDiferencaValor);
+      registro.totalQuebraValor = dinheiro(registro.totalQuebraValor);
+      registro.totalSobraValor = dinheiro(registro.totalSobraValor);
+      /**
+       * `totalFaltaValor` é o nome certo; `totalQuebraValor` fica ao lado dele.
+       *
+       * Faltar não é o mesmo que perder: o item pode ter sido consumido sem baixa,
+       * estragado, ou lançado errado — e as três coisas produzem a mesma falta. Chamar
+       * de quebra afirmava prejuízo sem prova, e inflava o número que a gerência usa
+       * para decidir. O nome antigo continua gravado porque bases já existentes têm
+       * histórico apoiado nele: tirar quebraria o passado para consertar a palavra.
+       */
+      registro.totalFaltaValor = registro.totalQuebraValor;
+
+      const { id, ...corpo } = registro;
+      await col(COL.contagens).doc(id).set(corpo);
+
+      return { registro, produtos: await produtos.listar() };
+    },
+
+    /** Igual ao backend de arquivo: excluir contagem desfaz os ajustes dela. */
+    async desfazerContagem({ id, responsavel }) {
+      const refContagem = col(COL.contagens).doc(id);
+      const doc = await refContagem.get();
+      if (!doc.exists) return { erro: "Contagem não encontrada" };
+      const contagem = semId(doc);
+
+      const comDiferenca = (contagem.itens || []).filter((i) => num(i.diferenca) !== 0);
+      const estornos = [];
+
+      for (let i = 0; i < comDiferenca.length; i += PRODUTOS_POR_TRANSACAO) {
+        const lote = comDiferenca.slice(i, i + PRODUTOS_POR_TRANSACAO);
+        const parcial = await db.runTransaction(async (t) => {
+          const refs = lote.map((it) => col(COL.produtos).doc(it.productId));
+          const docs = await t.getAll(...refs);
+          const feitos = [];
+
+          for (let j = 0; j < docs.length; j += 1) {
+            if (!docs[j].exists) continue;
+            const produto = semId(docs[j]);
+            const estoqueAntes = qtd(produto.estoqueAtual);
+            const voltarPara = qtd(lote[j].quantidadeAnterior);
+            const diferenca = qtd(voltarPara - estoqueAntes);
+            const custoUnitario = num(lote[j].custoUnitario);
+
+            gravarMovimentacao(
+              t,
+              estoque.novaMovimentacao({
+                tipo: "ajuste",
+                productId: produto.id,
+                productNome: produto.nome,
+                unidade: produto.unidade,
+                quantidade: diferenca,
+                estoqueAntes,
+                estoqueDepois: voltarPara,
+                custoUnitario,
+                valor: dinheiro(diferenca * custoUnitario),
+                motivo: "Estorno de contagem excluída",
+                origemTipo: "contagem-estorno",
+                origemId: contagem.id,
+                responsavel,
+              })
+            );
+            t.update(refs[j], { estoqueAtual: voltarPara });
+            feitos.push({ produtoNome: produto.nome, de: estoqueAntes, para: voltarPara });
+          }
+          return feitos;
+        });
+        estornos.push(...parcial);
+      }
+
+      await refContagem.delete();
+      return { contagem, estornos, produtos: await produtos.listar() };
+    },
+  };
+
+  /* ------------------------------ Backup ------------------------------ */
+
+  /**
+   * Mesmo formato do backend de arquivo — ver o comentário lá. Aqui cada coleção
+   * é uma leitura; num acervo de cozinha isso é barato e roda poucas vezes ao dia.
+   */
+  async function exportar() {
+    const [cfg, funcs, perfs, cats, locs, forns, prods, etiqs, recs, conts, movs, fats, fichs] =
+      await Promise.all([
+      config.ler(),
+      col(COL.funcionarios).get(),
+      col(COL.perfis).get(),
+      col(COL.categorias).get(),
+      col(COL.locais).get(),
+      col(COL.fornecedores).get(),
+      col(COL.produtos).get(),
+      col(COL.etiquetas).get(),
+      col(COL.recebimentos).get(),
+      col(COL.contagens).get(),
+      col(COL.movimentacoes).get(),
+      col(COL.faturamentos).get(),
+      col(COL.fichas).get(),
+    ]);
+    return {
+      /**
+       * A versão vem da constante, e não escrita à mão.
+       *
+       * Estava fixa em 4 enquanto a base já ia na 6. Backup tirado da nuvem se
+       * declarava mais antigo do que era, e restaurá-lo no computador da cozinha
+       * disparava uma migração desnecessária. Não corrompia nada — a migração é
+       * idempotente — mas mentia sobre a idade do arquivo, que é justamente o
+       * que alguém vai olhar quando precisar decidir qual backup restaurar.
+       */
+      schemaVersion: VERSAO_SCHEMA,
+      config: cfg,
+      funcionarios: daConsulta(funcs),
+      perfis: daConsulta(perfs),
+      categorias: daConsulta(cats),
+      locais: daConsulta(locs),
+      fornecedores: daConsulta(forns),
+      produtos: daConsulta(prods),
+      etiquetas: daConsulta(etiqs),
+      recebimentos: daConsulta(recs),
+      contagens: daConsulta(conts),
+      movimentacoes: daConsulta(movs),
+      faturamentos: daConsulta(fats),
+      fichas: daConsulta(fichs),
+      auditoria: daConsulta(await col(COL.auditoria).orderBy("quando", "desc").limit(20000).get()),
+    };
+  }
+
+  /* ------------------------------ Painel ------------------------------ */
+
+  async function resumo() {
+    const trintaDias = new Date(Date.now() - 30 * 86400000).toISOString();
+    const [listaProdutos, snapEtiquetas, snapMov, snapContagem] = await Promise.all([
+      produtos.listar(),
+      col(COL.etiquetas).where("baixaEm", "==", null).limit(3000).get(),
+      col(COL.movimentacoes).where("criadoEm", ">=", trintaDias).limit(5000).get(),
+      col(COL.contagens).orderBy("createdAt", "desc").limit(1).get(),
+    ]);
+
+    return {
+      produtos: listaProdutos,
+      etiquetasAtivas: daConsulta(snapEtiquetas),
+      movimentacoesRecentes: daConsulta(snapMov),
+      ultimaContagem: snapContagem.empty ? null : semId(snapContagem.docs[0]),
+    };
+  }
+
+  async function saude() {
+    // Uma leitura simples confirma que a credencial e a rede estão de pé
+    let ok = true;
+    let erro = null;
+    try {
+      await col(COL.config).doc(DOC_CONFIG).get();
+    } catch (err) {
+      ok = false;
+      erro = err.message;
+    }
+    const contar = async (nome) => (await col(nome).count().get()).data().count;
+    return {
+      ok,
+      backend: "firestore",
+      ultimoErroDeGravacao: erro,
+      projeto: process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || "—",
+      contagens: ok
+        ? {
+            produtos: await contar(COL.produtos),
+            etiquetas: await contar(COL.etiquetas),
+            recebimentos: await contar(COL.recebimentos),
+            movimentacoes: await contar(COL.movimentacoes),
+            // Ver o comentário no backend de arquivo: a tela de zerar precisa destas
+            contagens: await contar(COL.contagens),
+            categorias: await contar(COL.categorias),
+            locais: await contar(COL.locais),
+            fornecedores: await contar(COL.fornecedores),
+            faturamentos: await contar(COL.faturamentos),
+            fichas: await contar(COL.fichas),
+          }
+        : {},
+      sessoesAtivas: ok ? await contar(COL.sessoes) : 0,
+    };
+  }
+
+  return {
+    tipo: "firestore",
+    config,
+    sessoes,
+    funcionarios,
+    perfis,
+    categorias,
+    locais,
+    fornecedores,
+    produtos,
+    etiquetas,
+    recebimentos,
+    contagens,
+    movimentacoes,
+    faturamentos,
+    fichas,
+    operacoes,
+    auditoria: {
+      async registrar(entrada) {
+        const id = uid();
+        await col(COL.auditoria).doc(id).set(entrada);
+        return entrada;
+      },
+      async listar({ limite = 200, pessoa = "", acao = "", de = "", ate = "", resultado = "" } = {}) {
+        // Filtro de texto e de data é feito aqui, na leitura: o Firestore não faz "contém"
+        const snap = await col(COL.auditoria).orderBy("quando", "desc").limit(5000).get();
+        const p = pessoa.toLowerCase();
+        const a = acao.toLowerCase();
+        return daConsulta(snap)
+          .filter((e) => {
+            if (p && !String(e.pessoaNome || "").toLowerCase().includes(p)) return false;
+            if (a && !String(e.acao || "").toLowerCase().includes(a)) return false;
+            if (resultado && e.resultado !== resultado) return false;
+            if (de && e.quando < de) return false;
+            if (ate && e.quando > ate) return false;
+            return true;
+          })
+          .slice(0, limite);
+      },
+    },
+    exportar,
+    // Restauração completa ainda não existe no modo nuvem. Recusar com clareza é
+    // melhor que fingir que restaurou.
+    restaurarBackup: async () => {
+      throw new Error("A restauração pela tela ainda não está disponível no modo nuvem.");
+    },
+    resumo,
+    saude,
+    _db: db,
+    _COL: COL,
+  };
+}
+
+module.exports = { criar, COL };

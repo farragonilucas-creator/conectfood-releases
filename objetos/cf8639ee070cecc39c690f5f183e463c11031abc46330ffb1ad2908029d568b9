@@ -1,0 +1,220 @@
+"use strict";
+
+/**
+ * Cálculos de estoque, puros: recebem números e devolvem números.
+ * Não conhecem banco de dados nenhum — é o mesmo miolo usado tanto pelo
+ * backend de arquivo (data.json) quanto pelo Firestore.
+ */
+
+const { uid, agora, qtd, custo, dinheiro, num } = require("./util");
+
+const TIPOS = ["entrada", "saida", "ajuste"];
+
+/**
+ * Entrada de mercadoria: soma ao estoque e recalcula o custo médio ponderado.
+ *   novoCusto = (qtdAnterior × custoAnterior + qtdEntrada × custoEntrada) / total
+ */
+function calcularEntrada({ estoqueAntes, custoAntes, quantidade, valorTotal }) {
+  const quantidadeEntrada = qtd(quantidade);
+  if (quantidadeEntrada <= 0) throw new Error("Quantidade de entrada precisa ser maior que zero");
+
+  const antes = qtd(estoqueAntes);
+  const custoUnitario = custo(num(valorTotal) / quantidadeEntrada);
+  const estoqueDepois = qtd(antes + quantidadeEntrada);
+
+  // Estoque negativo anterior não deve envenenar o custo médio
+  const baseAnterior = Math.max(0, antes);
+  const custoDepois =
+    baseAnterior + quantidadeEntrada > 0
+      ? custo(
+          (baseAnterior * custo(custoAntes) + quantidadeEntrada * custoUnitario) /
+            (baseAnterior + quantidadeEntrada)
+        )
+      : custoUnitario;
+
+  return { estoqueAntes: antes, estoqueDepois, custoUnitario, custoDepois, quantidade: quantidadeEntrada };
+}
+
+/**
+ * Saída: manipulação (etiqueta), perda, descarte. Valoriza pelo custo médio
+ * atual, que não muda em saídas.
+ */
+function calcularSaida({ estoqueAntes, custoMedio, quantidade }) {
+  const quantidadeSaida = qtd(quantidade);
+  if (quantidadeSaida <= 0) throw new Error("Quantidade de saída precisa ser maior que zero");
+
+  const antes = qtd(estoqueAntes);
+  const custoUnitario = custo(custoMedio);
+  const estoqueDepois = qtd(antes - quantidadeSaida);
+
+  return {
+    estoqueAntes: antes,
+    estoqueDepois,
+    custoUnitario,
+    quantidade: quantidadeSaida,
+    valor: dinheiro(quantidadeSaida * custoUnitario),
+    estoqueNegativo: estoqueDepois < 0,
+  };
+}
+
+/**
+ * Ajuste de contagem: leva o estoque para o valor contado.
+ * A diferença é valorizada pelo custo médio — é a quebra (ou sobra) em reais.
+ */
+function calcularAjuste({ estoqueAntes, custoMedio, quantidadeContada }) {
+  const antes = qtd(estoqueAntes);
+  const contada = qtd(quantidadeContada);
+  const diferenca = qtd(contada - antes);
+  const custoUnitario = custo(custoMedio);
+
+  return {
+    estoqueAntes: antes,
+    estoqueDepois: contada,
+    diferenca,
+    custoUnitario,
+    valorDiferenca: dinheiro(diferenca * custoUnitario),
+  };
+}
+
+/**
+ * Monta o registro do livro de movimentações. `quantidade` vai com sinal:
+ * positivo entra, negativo sai. `valor` é o impacto em R$ no valor do estoque.
+ */
+function novaMovimentacao(dados) {
+  return {
+    id: dados.id || uid(),
+    tipo: dados.tipo,
+    productId: dados.productId,
+    productNome: dados.productNome,
+    unidade: dados.unidade || "",
+    quantidade: qtd(dados.quantidade),
+    estoqueAntes: qtd(dados.estoqueAntes),
+    estoqueDepois: qtd(dados.estoqueDepois),
+    custoUnitario: custo(dados.custoUnitario),
+    valor: dinheiro(dados.valor),
+    motivo: dados.motivo || "",
+    origemTipo: dados.origemTipo || "",
+    origemId: dados.origemId || "",
+    responsavel: dados.responsavel || "—",
+    criadoEm: dados.criadoEm || agora(),
+  };
+}
+
+/**
+ * Porcionamento: a caixa vira N porções.
+ *
+ * A conta que importa: **o valor da caixa vai inteiro para as porções**.
+ * Nenhum dinheiro desaparece no processo — o que a apara faz é concentrar o
+ * mesmo custo num peso menor. Registrar a apara também como perda em R$ seria
+ * contar a mesma coisa duas vezes: o valor sumiria da caixa e ainda apareceria
+ * embutido nas porções.
+ *
+ *   caixa de 10 kg a R$ 60/kg  =  R$ 600
+ *   40 porções de 220 g        =  8,8 kg  (rendimento 88%)
+ *   custo da porção            =  600 ÷ 40  =  R$ 15,00
+ *   custo por kg porcionado    =  R$ 68,18  (era R$ 60,00)
+ *
+ * É por isso que precificar prato pelo peso puro subestima o custo: a porção
+ * custa R$ 15,00, não os R$ 13,20 de 220 g a R$ 60.
+ */
+function calcularPorcionamento({ custoOrigem, quantidadeConsumida, quantas, pesoCada, linhas }) {
+  const consumida = qtd(quantidadeConsumida);
+  if (consumida <= 0) throw new Error("Quantidade consumida precisa ser maior que zero");
+
+  /**
+   * Uma peça vira porções de VÁRIOS TAMANHOS na mesma operação.
+   *
+   * Dez quilos de filé viram 20 porções de 120 g, 10 de 180 g e 5 de 400 g — é
+   * assim que a cozinha corta de verdade, porque o cardápio tem pratos de
+   * tamanhos diferentes saindo da mesma peça. O formato antigo (`quantas` e
+   * `pesoCada`) continua funcionando e vira uma linha só.
+   */
+  const grupos = (Array.isArray(linhas) && linhas.length > 0
+    ? linhas
+    : [{ quantas, pesoCada }]
+  )
+    .map((l) => ({ quantas: Math.floor(num(l.quantas)), pesoCada: qtd(l.pesoCada), nome: l.nome || "", localId: l.localId || null }))
+    .filter((l) => l.quantas > 0);
+
+  if (grupos.length === 0) throw new Error("Informe quantas porções foram geradas");
+
+  const numeroDePorcoes = grupos.reduce((s, l) => s + l.quantas, 0);
+  const valorConsumido = dinheiro(consumida * custo(custoOrigem));
+
+  const peso = grupos.reduce((s, l) => s + l.quantas * l.pesoCada, 0);
+  const pesoAproveitado = peso > 0 ? qtd(peso) : null;
+
+  /**
+   * O CUSTO É DIVIDIDO POR PESO, não por unidade — e é isto que muda com
+   * tamanhos misturados.
+   *
+   * Dividir o valor da peça pelo NÚMERO de porções só funciona quando todas são
+   * iguais. Com 120 g e 400 g na mesma tábua, a divisão por unidade daria o mesmo
+   * custo às duas: a pequena sairia caríssima e a grande de graça, e o preço de
+   * cada prato do cardápio ficaria errado em direções opostas — o erro mais
+   * difícil de perceber, porque a média continua certa.
+   *
+   * Achando primeiro o custo do QUILO APROVEITÁVEL, cada porção recebe o que
+   * corresponde ao peso dela. Com tamanho único o resultado é idêntico ao de
+   * antes, então a conta antiga é um caso particular desta.
+   */
+  const custoPorUnidadeDeOrigem =
+    pesoAproveitado && pesoAproveitado > 0 ? custo(valorConsumido / pesoAproveitado) : null;
+
+  const porTamanho = grupos.map((l) => {
+    const custoDaPorcao =
+      custoPorUnidadeDeOrigem !== null
+        ? custo(l.pesoCada * custoPorUnidadeDeOrigem)
+        : custo(valorConsumido / numeroDePorcoes);
+    return {
+      nome: l.nome,
+      localId: l.localId || null,
+      quantas: l.quantas,
+      pesoCada: l.pesoCada,
+      pesoTotal: qtd(l.quantas * l.pesoCada),
+      custoPorPorcao: custoDaPorcao,
+      valorTotal: dinheiro(l.quantas * custoDaPorcao),
+    };
+  });
+
+  const rendimento = pesoAproveitado !== null ? pesoAproveitado / consumida : null;
+  const perdaDeProcesso = pesoAproveitado !== null ? qtd(consumida - pesoAproveitado) : null;
+
+  return {
+    quantidadeConsumida: consumida,
+    quantas: numeroDePorcoes,
+    valorConsumido,
+    /**
+     * Média por porção. Só faz sentido quando os tamanhos são iguais — com
+     * tamanhos misturados, o que vale é `porTamanho`. Continua sendo devolvido
+     * porque a operação de tamanho único depende dele.
+     */
+    custoPorPorcao: custo(valorConsumido / numeroDePorcoes),
+    porTamanho,
+    tamanhosDiferentes: porTamanho.length > 1,
+    pesoAproveitado,
+    perdaDeProcesso,
+    // guardado como fração (0,88) para a tela decidir como mostrar
+    rendimento: rendimento === null ? null : Math.round(rendimento * 10000) / 10000,
+    custoPorUnidadeDeOrigem,
+  };
+}
+
+/** Valor total do estoque em R$, considerando só produtos ativos. */
+function valorEmEstoque(produtos) {
+  return dinheiro(
+    produtos
+      .filter((p) => p.ativo !== false)
+      .reduce((soma, p) => soma + qtd(p.estoqueAtual) * custo(p.custoMedio), 0)
+  );
+}
+
+module.exports = {
+  TIPOS,
+  calcularEntrada,
+  calcularSaida,
+  calcularAjuste,
+  calcularPorcionamento,
+  novaMovimentacao,
+  valorEmEstoque,
+};

@@ -1,0 +1,970 @@
+/**
+ * PORCIONAMENTO — a peça vira N porções.
+ *
+ * A tela é desenhada para a bancada, não para o escritório: bipa a etiqueta da peça,
+ * digita quantas porções saíram e o peso de cada, confere o custo e confirma. O
+ * sistema faz o resto — baixa a peça, cria as porções ligadas a ela, ajusta o estoque
+ * e manda as etiquetas para a impressora de uma vez.
+ *
+ * O custo aparece ANTES de confirmar, e isso é o ponto da tela. Porcionar é onde o
+ * custo real do prato se decide: uma peça de R$ 60/kg que rende 88% entrega porção a
+ * R$ 68,18/kg, e quem precifica pelo peso comprado perde essa diferença em todo prato
+ * que vende. Ver a explicação da conta em src/estoque.js.
+ */
+
+import { api } from "../api.js";
+import { estado } from "../state.js";
+import { recarregar } from "../bus.js";
+import { imprimirFolha, lembrarQR, nomeParaEtiqueta } from "../folha.js";
+import { abrir as abrirCamera, suporte as suporteCamera } from "../camera.js";
+import * as leitor from "../leitor.js";
+import { el, esc, brl, qtdBR, formatBR, toast, simbolo } from "../util.js";
+
+/** A etiqueta-mãe escolhida. Sem ela não há o que porcionar. */
+let mae = null;
+/**
+ * AS LINHAS DE PORÇÃO.
+ *
+ * Uma peça vira porções de vários tamanhos na mesma tábua: 20 de 120 g, 10 de
+ * 180 g e 5 de 400 g, porque o cardápio tem pratos diferentes saindo do mesmo
+ * filé. Um par "quantas × peso" só dava conta do caso mais simples, e a cozinha
+ * acabava lançando três porcionamentos separados da mesma peça — o que quebra a
+ * conta do rendimento, já que cada um enxergaria só um pedaço.
+ *
+ * TODO PESO É DIGITADO — nenhum campo é calculado e travado. O botão "o que
+ * sobrou" PREENCHE o peso restante para poupar a conta de cabeça, e a partir daí
+ * o número é editável como qualquer outro: se a balança disser 5,7 kg e a conta
+ * der 5,84, quem manda é a balança.
+ */
+let linhas = [linhaVazia()];
+
+function linhaVazia() {
+  return { nome: "", quantas: "", pesoCada: "", localId: "" };
+}
+let validadeDias = "";
+/**
+ * PARA ONDE VÃO AS PORÇÕES. Vazio = fica onde a peça estava.
+ *
+ * O padrão acerta na maioria das vezes — a peça volta para a mesma câmara em
+ * forma de porção. Mas não sempre: sai do congelador e as porções vão para a
+ * geladeira da cozinha, prontas para o serviço. Sem poder dizer isso aqui, a
+ * contagem procuraria mercadoria numa sala onde ela ficou dez minutos.
+ */
+let localDestino = "";
+/** O que o servidor calculou para os números atuais. Null = ainda não deu para calcular. */
+let plano = null;
+let erroPlano = "";
+let calculando = false;
+let resultado = null;
+let filtroBusca = "";
+
+/**
+ * Em espera: etiquetas que saíram da prateleira para porcionar, mas ainda não deram
+ * baixa nem movimentaram o estoque. Ficam aqui até virar porção ou voltar ao estoque.
+ */
+function esperaHTML() {
+  const lista = estado.etiquetas.filter((l) => l.emEspera && !l.baixaEm);
+  if (lista.length === 0) return "";
+  const admin = estado.pode("etiquetas.baixar") || estado.pode("etiquetas.criar");
+  return `
+    <div class="card" style="margin-bottom:16px;border-left:4px solid #b7791f;">
+      <div style="font-weight:600;margin-bottom:4px;">Em espera para porcionar (${lista.length})</div>
+      <div class="subtle" style="margin-bottom:10px;">Ainda não saíram do estoque: não deram baixa e continuam contando no valor.</div>
+      ${lista.map((l) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-top:1px solid #eee;flex-wrap:wrap;">
+          <div>
+            <strong>${esc(nomeParaEtiqueta(l))}</strong>
+            <span class="subtle"> · ${qtdBR(l.pesoQuantidade || 0)} ${esc(l.unidade || "")} · veio de ${esc(l.emEspera.localNome || l.localNome || "sem local")} · desde ${esc(String(l.emEspera.em || "").slice(11, 16))} por ${esc(l.emEspera.por || "")}</span>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-primary btn-sm" data-espera-porcionar="${esc(l.id)}">Porcionar</button>
+            ${admin ? `<button type="button" class="btn btn-ghost btn-sm" data-espera-voltar="${esc(l.id)}">Voltar ao estoque</button>` : ""}
+          </div>
+        </div>`).join("")}
+    </div>`;
+}
+
+/* ------------------------------ Câmera ------------------------------ */
+
+let camera = null;
+let erroCamera = null;
+let abrindoCamera = false;
+/** Mesmo motivo da contagem: o <video> sobrevive ao redesenho, senão a câmera reinicia. */
+let videoEl = null;
+
+/* ------------------- O LEITOR DE MÃO NO PORCIONAMENTO -------------------
+ *
+ * Mesma história da contagem: a câmera não abre no tablet pela rede local
+ * (o navegador só a entrega em https) e o leitor USB/Bluetooth não tem esse
+ * problema, porque para o navegador ele é TECLADO.
+ *
+ * Aqui pesa mais que na contagem. O porcionamento EXIGE bipar a peça — ver o
+ * aviso em `escolherHTML`: escolher de uma lista pelo nome é onde se troca a
+ * peça errada, e com ela a origem e o custo da porção. Sem câmera e sem
+ * leitor, o único caminho que restava era digitar dez caracteres hexa à mão,
+ * de pé, segurando uma peça de carne.
+ *
+ * As regras são as mesmas do posto e da contagem, e vêm do mesmo módulo.
+ * ------------------------------------------------------------------------ */
+
+/** A escuta ativa enquanto esta tela está na frente. */
+let escuta = null;
+
+/** A janela perdeu o foco? Ver o aviso em `escolherHTML`. */
+let semFoco = false;
+
+function videoDaCamera() {
+  if (videoEl) return videoEl;
+  videoEl = document.createElement("video");
+  videoEl.id = "pc_video";
+  videoEl.className = "cam-video";
+  videoEl.muted = true;
+  videoEl.setAttribute("playsinline", "true");
+  return videoEl;
+}
+
+function pararCamera() {
+  if (camera) {
+    camera.parar();
+    camera = null;
+  }
+}
+
+async function ligarCamera() {
+  if (camera || abrindoCamera) return;
+  abrindoCamera = true;
+  erroCamera = null;
+  try {
+    camera = await abrirCamera({
+      video: videoDaCamera(),
+      aoLer: (codigo) => escolherPorCodigo(codigo),
+      aoErro: (e) => {
+        erroCamera = e.texto;
+        camera = null;
+      },
+    });
+  } finally {
+    abrindoCamera = false;
+  }
+  render();
+}
+
+/* --------------------- A escuta do leitor --------------------- */
+
+function focarLeitor({ respeitarQuemDigita = false } = {}) {
+  const campo = el("pc_codigo");
+  if (!campo) return;
+
+  if (respeitarQuemDigita) {
+    const agora = document.activeElement;
+    const escrevendo =
+      agora &&
+      agora !== campo &&
+      (agora.tagName === "INPUT" || agora.tagName === "TEXTAREA" || agora.isContentEditable);
+    if (escrevendo) return;
+  }
+
+  try {
+    campo.focus({ preventScroll: true });
+  } catch {
+    campo.focus();
+  }
+}
+
+/**
+ * Liga a escuta uma vez só. `render()` roda a cada passo da tela, e religar a
+ * cada desenho acumularia ouvintes — a mesma bipada escolheria a peça duas
+ * vezes, disparando duas consultas ao servidor pela mesma etiqueta.
+ */
+function ligarLeitor() {
+  if (escuta) return;
+
+  escuta = leitor.ligar({
+    campoDoLeitor: "pc_codigo",
+
+    /**
+     * Só ouve com a aba na frente E com a peça ainda por escolher.
+     *
+     * A segunda condição é o que importa aqui: depois de escolhida a peça, a
+     * tela vira um formulário de pesos, e uma bipada acidental trocaria a peça
+     * inteira — apagando os pesos já digitados. Ver `escolher`.
+     */
+    ativo: () => {
+      const secao = el("tab-porcionamento");
+      return Boolean(secao && !secao.hidden && !mae);
+    },
+
+    aoLer(codigo) {
+      limparCampo();
+      escolherPorCodigo(codigo);
+    },
+
+    /** Formato estranho: o servidor recusa e explica o que é aquela etiqueta. */
+    aoTexto(cru) {
+      limparCampo();
+      escolherPorCodigo(cru);
+    },
+  });
+
+  window.addEventListener("blur", () => {
+    semFoco = true;
+    pintarAvisoDeFoco();
+  });
+  window.addEventListener("focus", () => {
+    semFoco = false;
+    pintarAvisoDeFoco();
+    if (!mae) focarLeitor({ respeitarQuemDigita: true });
+  });
+}
+
+/**
+ * Mexe só no aviso. `render()` aqui apagaria os pesos em digitação a cada toque
+ * na tela do tablet, que é quando o foco se perde e volta.
+ */
+function pintarAvisoDeFoco() {
+  const secao = el("tab-porcionamento");
+  if (!secao || secao.hidden || mae) return;
+  const existente = el("pc_focar");
+  if (semFoco === Boolean(existente)) return;
+  render();
+}
+
+function limparCampo() {
+  const campo = el("pc_codigo");
+  if (campo) campo.value = "";
+}
+
+/* --------------------------- Escolha da mãe --------------------------- */
+
+async function escolherPorCodigo(codigo) {
+  try {
+    const r = await api.post("/api/labels/ler", { codigo });
+    escolher(r.etiqueta);
+    // Achou: a câmera já cumpriu o papel e libera a tela
+    pararCamera();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function escolher(etiqueta) {
+  if (etiqueta.baixaEm) {
+    toast("Essa etiqueta já saiu de circulação.", "warn");
+    return;
+  }
+  mae = etiqueta;
+  resultado = null;
+  plano = null;
+  erroPlano = "";
+
+  /**
+   * As porções padrão do produto já entram preenchidas.
+   *
+   * É onde o erro de digitação mora: peso escrito na correria vira 1,80 kg em
+   * vez de 0,180 kg e estoura o rendimento. Com os tamanhos da casa cadastrados,
+   * a pessoa só informa QUANTAS saíram de cada.
+   */
+  const prod = estado.produtos.find((p) => p.id === etiqueta.productId);
+  const padrao = (prod && prod.porcoesPadrao) || [];
+  linhas = padrao.length
+    ? padrao.map((t) => ({ nome: t.nome || "", quantas: "", pesoCada: String(t.pesoCada) }))
+    : [linhaVazia()];
+  // Sugere a validade de manipulação do produto: manipular reinicia o prazo
+  const produto = estado.produtos.find((p) => p.id === etiqueta.productId);
+  validadeDias = produto ? String(produto.validadeManipuladaDias ?? 3) : "3";
+  render();
+}
+
+/* --------------------------- Cálculo ao vivo --------------------------- */
+
+/**
+ * Pede o cálculo ao SERVIDOR em vez de repetir a conta aqui.
+ *
+ * A regra do custo concentrado vive em src/estoque.js. Se a tela calculasse por conta
+ * própria para mostrar "ao vivo", existiriam duas contas — e a que a pessoa vê antes
+ * de confirmar não seria necessariamente a que grava.
+ */
+/**
+ * As linhas prontas para o servidor — só as que a pessoa preencheu.
+ *
+ * Nenhum peso é calculado aqui: tudo que vai para o servidor foi digitado. O
+ * botão "o que sobrou" preenche o campo, e a partir daí ele é um número como
+ * qualquer outro, que a pessoa pode corrigir.
+ */
+function linhasPreenchidas() {
+  return linhas
+    .filter((l) => Number(l.quantas) > 0 && Number(l.pesoCada) > 0)
+    .map((l) => ({
+      nome: l.nome || "",
+      quantas: Number(l.quantas),
+      pesoCada: Number(l.pesoCada),
+      // Cada linha pode ir para um lugar; vazio = o local de baixo ("onde vão ficar")
+      localId: l.localId || "",
+    }));
+}
+
+async function calcular() {
+  const porcoes = linhasPreenchidas();
+  if (!mae || porcoes.length === 0) {
+    plano = null;
+    erroPlano = "";
+    pintarResumo();
+    return;
+  }
+  calculando = true;
+  pintarResumo();
+  try {
+    plano = await api.post("/api/labels/porcionar", {
+      etiquetaMaeId: mae.id,
+      porcoes,
+      validadeDias: validadeDias === "" ? undefined : Number(validadeDias),
+      simular: true,
+    });
+    erroPlano = "";
+  } catch (err) {
+    plano = null;
+    erroPlano = err.message;
+  } finally {
+    calculando = false;
+    pintarResumo();
+  }
+}
+
+/** Redesenha só o resumo: redesenhar a tela toda tiraria o foco do campo. */
+function pintarResumo() {
+  const alvo = el("pc_resumo");
+  if (alvo) alvo.innerHTML = resumoHTML();
+  const botao = el("pc_confirmar");
+  if (botao) botao.disabled = !plano || !plano.ok;
+}
+
+function resumoHTML() {
+  if (calculando) return `<div class="subtle">calculando…</div>`;
+  if (erroPlano) return `<div class="msg error">${esc(erroPlano)}</div>`;
+  if (!plano) {
+    return `<div class="subtle">Informe quantas porções saíram e o peso de cada uma.</div>`;
+  }
+
+  const c = plano.calculo;
+  const rendimentoBaixo = plano.rendimentoPorcento !== null && plano.rendimentoPorcento < 70;
+
+  /**
+   * Com tamanhos misturados, "custo de cada porção" não existe como número
+   * único: a de 400 g custa mais que a de 120 g. Mostrar a média nesse caso
+   * seria dar à cozinha um número que não serve para precificar nenhum prato.
+   * Então o quadro grande passa a mostrar o custo do QUILO APROVEITÁVEL, e a
+   * tabela abaixo abre porção por porção.
+   */
+  const misturado = c.tamanhosDiferentes === true;
+
+  return `
+    <div class="stats" style="grid-template-columns:repeat(2,1fr);">
+      <div class="stat" style="border-color:var(--cappuccino);background:var(--cappuccino-fundo);">
+        <div class="num" style="color:var(--cappuccino-texto);">
+          ${brl(misturado ? c.custoPorUnidadeDeOrigem : c.custoPorPorcao)}</div>
+        <div class="lbl" style="color:var(--cappuccino-texto);">
+          ${misturado ? `custo do ${esc(mae.unidade || "kg")} aproveitável` : "custo de cada porção"}</div>
+      </div>
+      <div class="stat" style="border-color:${rendimentoBaixo ? "var(--vencida-c)" : "var(--fresca-c)"};
+        background:${rendimentoBaixo ? "var(--vencida-bg)" : "var(--fresca-bg)"};">
+        <div class="num" style="color:${rendimentoBaixo ? "var(--vencida-c)" : "var(--fresca-c)"};">
+          ${plano.rendimentoPorcento}%</div>
+        <div class="lbl" style="color:${rendimentoBaixo ? "var(--vencida-c)" : "var(--fresca-c)"};">rendimento</div>
+      </div>
+    </div>
+
+    ${
+      c.porTamanho && c.porTamanho.length > 1
+        ? `<table class="simple" style="margin-top:12px;">
+             <thead><tr>
+               <th>Tamanho</th><th class="num">Qtd</th>
+               <th class="num">Cada</th><th class="num">Custo un.</th><th class="num">Total</th>
+             </tr></thead>
+             <tbody>
+               ${c.porTamanho
+                 .map(
+                   (t) => `<tr>
+                     <td>${esc(t.nome || "—")}</td>
+                     <td class="num">${t.quantas}</td>
+                     <td class="num">${qtdBR(t.pesoCada)} ${esc(mae.unidade || "")}</td>
+                     <td class="num"><strong>${brl(t.custoPorPorcao)}</strong></td>
+                     <td class="num">${brl(t.valorTotal)}</td>
+                   </tr>`
+                 )
+                 .join("")}
+             </tbody>
+           </table>`
+        : ""
+    }
+
+    <table class="simple" style="margin-top:12px;">
+      <tbody>
+        <tr><td>Peça</td><td class="num">${qtdBR(c.quantidadeConsumida)} ${esc(mae.unidade || "")} · ${brl(c.valorConsumido)}</td></tr>
+        <tr><td>Aproveitado</td><td class="num">${qtdBR(c.pesoAproveitado)} ${esc(mae.unidade || "")}</td></tr>
+        <tr><td>Apara</td><td class="num">${qtdBR(c.perdaDeProcesso)} ${esc(mae.unidade || "")}</td></tr>
+        <tr><td>Custo por ${esc(mae.unidade || "unidade")} porcionado</td>
+            <td class="num"><strong>${brl(c.custoPorUnidadeDeOrigem)}</strong></td></tr>
+        <tr><td>Validade das porções</td><td class="num">${formatBR(plano.validade)} (${plano.validadeDias} dias)</td></tr>
+      </tbody>
+    </table>
+
+    ${
+      plano.precisaConfirmar
+        ? `<div class="msg warn" style="margin-top:12px;">
+             <strong>Confira antes de imprimir.</strong> ${esc(plano.aviso || "")}
+           </div>`
+        : ""
+    }
+
+    <div class="msg ${rendimentoBaixo ? "warn" : "ok"}" style="margin-top:12px;">
+      ${rendimentoBaixo
+        ? `Rendimento de ${plano.rendimentoPorcento}% é baixo para uma peça. Confira se o peso de cada
+           porção está certo — ou se a limpeza tirou mais do que devia.`
+        : `Nada de dinheiro desaparece: os ${brl(c.valorConsumido)} da peça vão inteiros para as
+           ${c.quantas} porções${misturado ? ", cada uma levando o que corresponde ao peso dela" : ""}.
+           A apara não é prejuízo, é o mesmo custo concentrado num peso menor.`}
+    </div>
+
+    <div class="subtle" style="margin-top:10px;">
+      O custo médio de ${esc(mae.productNome)} sobe de ${brl(plano.custoMedioAtual)} para
+      <strong>${brl(plano.custoMedioDepois)}</strong> por ${esc(mae.unidade || "unidade")}, e o estoque
+      passa a ${qtdBR(plano.estoqueDepois)}. É o quilo aproveitável custando o que realmente custa.
+    </div>`;
+}
+
+/* ------------------------------ Tela ------------------------------ */
+
+export function render() {
+  const alvo = el("tab-porcionamento");
+
+  const candidatas = estado.etiquetas
+    .filter((l) => !l.baixaEm && Number(l.pesoQuantidade) > 0)
+    .filter((l) => ["volume", "porcao", "manipulacao", "descongelo"].includes(l.tipo))
+    .filter((l) =>
+      filtroBusca
+        ? String(l.productNome).toLowerCase().includes(filtroBusca.toLowerCase()) ||
+          String(l.id).toLowerCase().includes(filtroBusca.toLowerCase())
+        : true
+    )
+    .slice(0, 40);
+
+  const s = suporteCamera();
+
+  alvo.innerHTML = `
+    <h2 class="section">🔪 Porcionamento</h2>
+    ${esperaHTML()}
+    <div class="subtle" style="margin-bottom:16px;">
+      A peça sai de circulação e vira N porções, cada uma com etiqueta e QR próprios, ligadas
+      à peça de origem. É o que permite depois perguntar de qual caixa e de qual nota veio
+      aquela porção.
+    </div>
+
+    <div class="grid2">
+      <div>
+        ${mae ? maeEscolhidaHTML() : escolherHTML(candidatas, s)}
+      </div>
+
+      <div>
+        ${mae ? `
+          <h3 class="section" style="font-size:13px;color:var(--muted);">Quanto rendeu</h3>
+          <div class="card">
+            ${linhasHTML()}
+            <label class="field"><span>Onde as porções vão ficar</span>
+              <select id="pc_local">
+                <option value="">${mae.localNome
+                  ? `onde a peça estava — ${esc(mae.localNome)}`
+                  : "— sem local —"}</option>
+                ${estado.locais.map((l) =>
+                  `<option value="${l.id}" ${localDestino === l.id ? "selected" : ""}>${esc(l.nome)}</option>`
+                ).join("")}
+              </select>
+            </label>
+            <label class="field"><span>Validade das porções (dias)</span>
+              <input id="pc_validade" type="number" min="0" max="365" step="1" value="${esc(validadeDias)}"/></label>
+            <div class="subtle" style="margin:-8px 0 14px;">
+              Conta a partir de hoje, não da chegada da peça: manipular reinicia o prazo, e
+              porção exposta à faca e ao ar dura menos que a peça inteira.
+            </div>
+
+            <div id="pc_resumo">${resumoHTML()}</div>
+
+            <label class="check-line" for="pc_imprimir" style="margin-top:14px;">
+              <input type="checkbox" id="pc_imprimir" checked/>
+              <span>Imprimir as etiquetas
+                <span class="hint">Todas de uma vez, num único trabalho de impressão.</span></span>
+            </label>
+
+            <div id="pc_msg"></div>
+            <button type="button" class="btn btn-primary" id="pc_confirmar" ${plano && plano.ok ? "" : "disabled"}>
+              ✓ Confirmar porcionamento
+            </button>
+          </div>` : `
+          <h3 class="section" style="font-size:13px;color:var(--muted);">Como funciona</h3>
+          <div class="card">
+            <ol style="margin:0;padding-left:20px;font-size:13px;line-height:1.7;">
+              <li>Bipe o QR da etiqueta da peça, ou escolha na lista ao lado.</li>
+              <li>Informe quantas porções saíram e o peso de cada uma.</li>
+              <li>Confira o custo da porção e o rendimento.</li>
+              <li>Confirme — as etiquetas saem na impressora.</li>
+            </ol>
+            <div class="subtle" style="margin-top:14px;">
+              A etiqueta da peça é baixada automaticamente. Ela não é apagada: fica no histórico
+              dizendo em quantas porções virou, e cada porção aponta de volta para ela.
+            </div>
+          </div>`}
+
+        ${resultado ? resultadoHTML() : ""}
+      </div>
+    </div>
+  `;
+
+  ligarEventos(candidatas);
+}
+
+/**
+ * O quadro das porções — uma linha por tamanho.
+ *
+ * Cada linha é "quantas × peso", e um botão acrescenta outra. É o formato que
+ * corresponde ao que acontece na tábua: o mesmo filé vira porções de tamanhos
+ * diferentes conforme o prato, numa passada só.
+ *
+ * A linha marcada como RESTO não pede peso: o servidor calcula o que sobrou da
+ * peça. É para o dia em que foi preciso parar no meio do corte e o pedaço que
+ * restou precisa de etiqueta em vez de virar apara.
+ */
+function linhasHTML() {
+  const unidade = esc(mae.unidade || "");
+  const emGramas = unidade === "kg";
+
+  return `
+    <div style="margin-bottom:6px;font-size:13px;font-weight:600;">Quanto rendeu</div>
+    <div class="subtle" style="margin-bottom:10px;">
+      Uma linha por tamanho de porção. O custo é dividido por PESO, então a porção grande
+      carrega mais que a pequena — é isso que faz o preço de cada prato ficar certo.
+    </div>
+
+    <table class="simple" style="margin-bottom:8px;">
+      <thead>
+        <tr>
+          <th style="width:26%;">Tamanho</th>
+          <th style="width:14%;">Quantas</th>
+          <th style="width:22%;">Peso de cada${emGramas ? " (g)" : ` (${unidade})`}</th>
+          <th style="width:26%;">Vai para</th>
+          <th style="width:12%;"></th>
+        </tr>
+      </thead>
+      <tbody>
+        ${linhas
+          .map(
+            (l, i) => `
+          <tr>
+            <td>
+              <input data-linha="${i}" data-campo="nome" value="${esc(l.nome)}"
+                     placeholder="ex: média" style="width:100%;"/>
+            </td>
+            <td>
+              <input data-linha="${i}" data-campo="quantas" type="number" min="1" max="200" step="1"
+                     inputmode="numeric" value="${esc(l.quantas)}" style="width:100%;"/>
+            </td>
+            <td>
+              <input data-linha="${i}" data-campo="pesoCada" type="number" min="0" step="any"
+                     inputmode="decimal" style="width:100%;"
+                     value="${esc(emGramas && l.pesoCada !== "" ? Math.round(Number(l.pesoCada) * 1000) : l.pesoCada)}"/>
+            </td>
+            <td>
+              <select data-linha="${i}" data-campo="localId" style="width:100%;">
+                <option value="">o local de baixo</option>
+                ${estado.locais.map((loc) =>
+                  `<option value="${loc.id}" ${l.localId === loc.id ? "selected" : ""}>${esc(loc.nome)}</option>`
+                ).join("")}
+              </select>
+            </td>
+            <td class="num">
+              ${
+                linhas.length > 1
+                  ? `<button type="button" class="icon-btn danger" data-remover="${i}" title="Remover linha">✕</button>`
+                  : ""
+              }
+            </td>
+          </tr>`
+          )
+          .join("")}
+      </tbody>
+    </table>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
+      <button type="button" class="btn btn-outline btn-sm" id="pc_addLinha">＋ outro tamanho</button>
+      <button type="button" class="btn btn-outline btn-sm" id="pc_addResto">＋ o que sobrou</button>
+      <span class="subtle" style="font-size:12px;">
+        ${sobraHTML()}
+      </span>
+    </div>`;
+}
+
+/**
+ * Quanto ainda falta lançar da peça.
+ *
+ * Aparece o tempo todo ao lado dos botões, porque é a conta que a pessoa faria
+ * de cabeça enquanto corta. Vendo o número descer a cada linha, ela percebe o
+ * peso digitado errado na hora — e não depois, no aviso de rendimento.
+ */
+function sobraHTML() {
+  const usado = linhas.reduce(
+    (s, l) => s + (Number(l.quantas) || 0) * (Number(l.pesoCada) || 0),
+    0
+  );
+  const sobra = Number(mae.pesoQuantidade) - usado;
+  const emGramas = (mae.unidade || "") === "kg";
+  if (Math.abs(sobra) < 0.0005) return `peça toda lançada`;
+
+  const mostrar = emGramas
+    ? `${Math.round(Math.abs(sobra) * 1000)} g`
+    : `${qtdBR(Math.abs(sobra))} ${esc(mae.unidade || "")}`;
+
+  return sobra > 0
+    ? `faltam <strong>${mostrar}</strong> da peça`
+    : `<span class="neg">passou <strong>${mostrar}</strong> do peso da peça</span>`;
+}
+
+function escolherHTML(candidatas, s) {
+  return `
+    <h3 class="section" style="font-size:13px;color:var(--muted);">De qual peça?</h3>
+    <div class="card">
+      ${semFoco ? `
+        <div class="msg error c-semfoco" id="pc_focar" style="margin-bottom:12px;cursor:pointer;">
+          <strong>Clique aqui antes de bipar.</strong> Esta janela não está em primeiro plano,
+          e o leitor escreve fora dela — a leitura se perde sem aviso nenhum.
+        </div>` : ""}
+
+      <!--
+        O CAMPO DO LEITOR VEM PRIMEIRO E COM O CURSOR DENTRO.
+
+        A peça precisa ser bipada (ver o aviso mais abaixo), e no tablet a
+        câmera não abre. Sem este campo em destaque, o único caminho era
+        digitar dez caracteres hexa à mão, de pé, com a peça na outra mão.
+      -->
+      <label class="field c-leitor">
+        <span>Passe a etiqueta da peça no leitor</span>
+        <input id="pc_codigo" placeholder="bipe aqui — ou digite o código impresso"
+               autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"/>
+      </label>
+      <div class="subtle" style="margin:-4px 0 12px;">
+        Leitor USB ou Bluetooth, sem instalar nada: para o navegador ele é um teclado.
+      </div>
+
+      <details style="margin-bottom:12px;" ${camera ? "open" : ""}>
+        <summary class="subtle" style="cursor:pointer;">📷 usar a câmera em vez do leitor</summary>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;">
+          ${camera
+            ? `<button type="button" class="btn btn-outline btn-sm" id="pc_camOff">parar a câmera</button>`
+            : `<button type="button" class="btn btn-dark btn-sm" id="pc_camOn" ${s.ok ? "" : "disabled"}>abrir a câmera</button>`}
+        </div>
+        ${!s.ok ? `<div class="msg warn">${esc(s.texto)}</div>` : ""}
+        ${erroCamera ? `<div class="msg error">${esc(erroCamera)}</div>` : ""}
+        <div style="${camera ? "" : "display:none;"}margin-bottom:12px;">
+          <div id="pc_camBox"></div>
+        </div>
+      </details>
+
+      <div class="search" style="margin-bottom:10px;">🔎
+        <input id="pc_busca" placeholder="Buscar por produto ou código…" value="${esc(filtroBusca)}"/></div>
+
+      <div class="subtle" style="margin-bottom:8px;">
+        <strong>A peça precisa ser bipada ou digitada.</strong> Escolher de uma lista pelo nome é
+        onde se troca a peça errada — duas caixas do mesmo produto, notas diferentes, custos
+        diferentes. O código identifica AQUELA peça, e é dele que a porção herda a origem.
+        A lista abaixo é só consulta, para achar o código.
+      </div>
+
+      <div class="last-created" style="max-height:340px;overflow-y:auto;">
+        ${candidatas.length === 0
+          ? `<div class="subtle">Nenhuma etiqueta com peso em circulação. Etiquete a peça com o peso antes de porcionar.</div>`
+          : candidatas.map((l) => `
+              <div class="plain-row">
+                <div>
+                  <div class="name">${esc(l.productNome)}</div>
+                  <div class="meta">${qtdBR(l.pesoQuantidade)} ${esc(l.unidade || "")}
+                    ${l.valorEtiqueta ? `· ${brl(l.valorEtiqueta)}` : ""}
+                    · vence ${formatBR(l.validade)}</div>
+                </div>
+                <div class="codigo-copiar" style="margin:0;font-size:12px;">${esc(l.id)}</div>
+              </div>`).join("")}
+      </div>
+    </div>`;
+}
+
+function maeEscolhidaHTML() {
+  return `
+    <h3 class="section" style="font-size:13px;color:var(--muted);">Peça escolhida</h3>
+    <div class="card">
+      <div class="font-display" style="font-size:16px;">${esc(mae.productNome)}</div>
+      <table class="simple" style="margin-top:10px;">
+        <tbody>
+          <tr><td>Peso</td><td class="num">${qtdBR(mae.pesoQuantidade)} ${esc(mae.unidade || "")}</td></tr>
+          <tr><td>Valor</td><td class="num">${mae.valorEtiqueta ? brl(mae.valorEtiqueta) : "—"}</td></tr>
+          <tr><td>Lote / NF</td><td class="num">${esc(mae.lote || "—")}</td></tr>
+          <tr><td>Fornecedor</td><td class="num">${esc(mae.fornecedor || "—")}</td></tr>
+          <tr><td>Vence</td><td class="num">${formatBR(mae.validade)}</td></tr>
+          <tr><td>Código</td><td class="num">#${esc(mae.id)}</td></tr>
+        </tbody>
+      </table>
+      <button type="button" class="btn btn-ghost btn-sm" id="pc_trocar" style="margin-top:12px;">
+        trocar de peça</button>
+    </div>`;
+}
+
+function resultadoHTML() {
+  const r = resultado;
+  return `
+    <div class="card" style="margin-top:16px;border-color:var(--fresca-c);background:var(--fresca-bg);">
+      <div class="font-display" style="margin-bottom:8px;color:var(--fresca-c);">
+        ✓ ${r.porcoes.length} porções criadas
+      </div>
+      <div style="font-size:13px;">
+        ${esc(r.mae.productNome)} · ${brl(r.calculo.custoPorPorcao)} cada · rendimento ${r.rendimentoPorcento}%
+      </div>
+      <div class="subtle" style="margin-top:6px;">
+        A etiqueta #${esc(r.mae.id)} foi baixada como “porcionada em ${r.porcoes.length}”.
+        ${r.estoque
+          ? `Estoque de ${esc(r.mae.productNome)}: ${qtdBR(r.estoque.antes)} → ${qtdBR(r.estoque.depois)},
+             custo médio agora ${brl(r.estoque.custoDepois)}.`
+          : ""}
+      </div>
+      ${r.impressao && r.impressao.ok === false
+        ? `<div class="msg warn" style="margin-top:10px;">
+             As porções existem, mas a impressão falhou: ${esc(r.impressao.erro)}</div>`
+        : ""}
+      ${r.impressao && r.impressao.naFila
+        ? `<div class="msg ok" style="margin-top:10px;">${esc(r.impressao.aviso)}</div>`
+        : ""}
+      <button type="button" class="btn btn-outline btn-sm" id="pc_reimprimir" style="margin-top:10px;">
+        🖨 Abrir a caixa de impressão</button>
+    </div>`;
+}
+
+function ligarEventos(candidatas) {
+  const alvo = el("tab-porcionamento");
+
+  const camOn = el("pc_camOn");
+  if (camOn) camOn.addEventListener("click", ligarCamera);
+  const camOff = el("pc_camOff");
+  if (camOff) camOff.addEventListener("click", () => { pararCamera(); render(); });
+
+  ligarLeitor();
+
+  const avisoFoco = el("pc_focar");
+  if (avisoFoco) avisoFoco.addEventListener("click", () => focarLeitor());
+
+  /**
+   * O cursor volta para o campo do leitor a cada desenho — a tela se redesenha
+   * a cada passo, e sem isso só a primeira bipada funcionaria.
+   *
+   * Só enquanto a peça não foi escolhida: depois disso quem precisa do foco são
+   * os campos de peso das porções, e roubá-lo seria pior que não ter foco.
+   */
+  if (!mae) focarLeitor({ respeitarQuemDigita: true });
+
+  alvo.querySelectorAll("[data-espera-porcionar]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const etiqueta = estado.etiquetas.find((l) => l.id === b.dataset.esperaPorcionar);
+      if (etiqueta) escolher(etiqueta);
+    })
+  );
+  alvo.querySelectorAll("[data-espera-voltar]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        await api.patch(`/api/labels/${b.dataset.esperaVoltar}/voltar-estoque`, {});
+        await recarregar();
+        toast("Etiqueta voltou ao estoque, no lugar de origem.");
+      } catch (e) {
+        toast(e.message || "Não foi possível devolver", "error");
+        b.disabled = false;
+      }
+    })
+  );
+
+  const busca = el("pc_busca");
+  if (busca) {
+    busca.addEventListener("input", (e) => {
+      filtroBusca = e.target.value;
+      render();
+      const campo = el("pc_busca");
+      if (campo) { campo.focus(); campo.setSelectionRange(campo.value.length, campo.value.length); }
+    });
+  }
+
+  const trocar = el("pc_trocar");
+  if (trocar) {
+    trocar.addEventListener("click", () => {
+      mae = null;
+      linhas = [linhaVazia()];
+      plano = null;
+      resultado = null;
+      /** O destino era palpite da peça anterior — a peça nova traz o dela. */
+      localDestino = "";
+      render();
+    });
+  }
+
+  /**
+   * Digitar recalcula SEM redesenhar a tela — redesenhar tiraria o foco do campo
+   * no meio da digitação. Só acrescentar ou remover linha redesenha.
+   */
+  alvo.querySelectorAll("[data-linha]").forEach((campo) => {
+    campo.addEventListener("input", (e) => {
+      const i = Number(e.target.dataset.linha);
+      const nome = e.target.dataset.campo;
+      let valor = e.target.value;
+
+      /**
+       * A tela fala em GRAMAS, o sistema guarda em quilos.
+       *
+       * A cozinha diz "porção de 180", nunca "de 0,180" — e pedir o número em
+       * quilos é onde nasce o erro de vírgula que vira 1,80 kg e estoura o
+       * rendimento. A conversão fica num lugar só, aqui.
+       */
+      if (nome === "pesoCada" && (mae.unidade || "") === "kg" && valor !== "") {
+        valor = String(Number(valor) / 1000);
+      }
+      linhas[i][nome] = valor;
+      calcular();
+    });
+  });
+
+  alvo.querySelectorAll("[data-remover]").forEach((botao) => {
+    botao.addEventListener("click", () => {
+      linhas.splice(Number(botao.dataset.remover), 1);
+      if (linhas.length === 0) linhas = [linhaVazia()];
+      render();
+      calcular();
+    });
+  });
+
+  const addLinha = el("pc_addLinha");
+  if (addLinha) {
+    addLinha.addEventListener("click", () => {
+      linhas.push(linhaVazia());
+      render();
+    });
+  }
+
+  /**
+   * "O que sobrou" PREENCHE o campo, e não o deixa em branco para o servidor
+   * calcular.
+   *
+   * A diferença importa: o peso preenchido continua editável. Se a balança disser
+   * 5,7 kg e a conta der 5,84, quem manda é a balança — e antes, com o valor
+   * calculado e travado, a pessoa não tinha como corrigir. Sugerir poupa a conta
+   * de cabeça sem tirar dela a última palavra.
+   */
+  const addResto = el("pc_addResto");
+  if (addResto) {
+    addResto.addEventListener("click", () => {
+      const usado = linhas.reduce(
+        (s, l) => s + (Number(l.quantas) || 0) * (Number(l.pesoCada) || 0),
+        0
+      );
+      const sobra = Number(mae.pesoQuantidade) - usado;
+      if (sobra <= 0) {
+        toast("As porções já usam a peça inteira.", "warn");
+        return;
+      }
+      linhas.push({
+        nome: "resto",
+        quantas: "1",
+        pesoCada: String(Math.round(sobra * 1000) / 1000),
+      });
+      render();
+      calcular();
+    });
+  }
+  const campoLocal = el("pc_local");
+  if (campoLocal) {
+    /** Sem `calcular()`: o destino não muda peso, custo nem rendimento. */
+    campoLocal.addEventListener("change", (e) => { localDestino = e.target.value; });
+  }
+
+  const campoValidade = el("pc_validade");
+  if (campoValidade) {
+    campoValidade.addEventListener("input", (e) => { validadeDias = e.target.value; calcular(); });
+  }
+
+  const confirmar = el("pc_confirmar");
+  if (confirmar) confirmar.addEventListener("click", () => enviar(confirmar));
+
+  const reimprimir = el("pc_reimprimir");
+  if (reimprimir && resultado) {
+    reimprimir.addEventListener("click", () => imprimirFolha(resultado.porcoes));
+  }
+
+  const caixa = el("pc_camBox");
+  if (caixa && camera && videoEl) {
+    caixa.appendChild(videoEl);
+    videoEl.play().catch(() => {});
+  }
+}
+
+/**
+ * Envia. Se o servidor devolver 409, ele não recusou — ele PERGUNTOU.
+ *
+ * A conferência acontece no servidor (ver src/routes/etiquetas.js) e volta com o
+ * motivo por escrito. A tela repete esse motivo na pergunta em vez de escrever
+ * um texto próprio: se um dia a regra mudar, a pergunta muda junto, sem alguém
+ * ter que lembrar de atualizar os dois lugares.
+ */
+async function enviar(botao, confirmado = false) {
+  botao.disabled = true;
+  const msg = el("pc_msg");
+  const imprimir = el("pc_imprimir") ? el("pc_imprimir").checked : false;
+
+  try {
+    const r = await api.post("/api/labels/porcionar", {
+      etiquetaMaeId: mae.id,
+      porcoes: linhasPreenchidas(),
+      validadeDias: validadeDias === "" ? undefined : Number(validadeDias),
+      localId: localDestino,
+      confirmado,
+      imprimir,
+    });
+
+    resultado = r;
+    if (r.primeiroQr && r.porcoes.length) lembrarQR(r.porcoes[0].id, r.primeiroQr);
+
+    // A peça saiu de circulação: limpa a escolha para o próximo porcionamento
+    mae = null;
+    linhas = [linhaVazia()];
+    plano = null;
+    localDestino = "";
+    pararCamera();
+    await recarregar();
+
+    toast(`${r.porcoes.length} porções criadas a ${brl(r.calculo.custoPorPorcao)} cada.`);
+
+    // A caixa de impressão vai por último: ela trava a página enquanto está aberta
+    if (imprimir && (!r.impressao || r.impressao.ok === false)) {
+      await imprimirFolha(r.porcoes);
+    }
+  } catch (err) {
+    /**
+     * 409 não é erro: é o servidor perguntando se está certo mesmo.
+     *
+     * A pergunta é feita UMA vez. Se a pessoa confirmar, o mesmo pedido volta
+     * com `confirmado: true` e passa. Repetir a pergunta a cada tentativa
+     * ensinaria a clicar em "sim" no automático — e aí o aviso não protege mais
+     * nada.
+     */
+    if (err.status === 409 && !confirmado) {
+      botao.disabled = false;
+      if (confirm(`${err.message}\n\nImprimir as etiquetas assim mesmo?`)) {
+        return enviar(botao, true);
+      }
+      if (msg) {
+        msg.innerHTML = `<div class="msg warn">Nada foi gravado. Ajuste os pesos e tente de novo.</div>`;
+      }
+      return;
+    }
+    if (msg) msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}

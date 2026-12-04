@@ -1,0 +1,963 @@
+import { api } from "../api.js";
+import { estado, acharProduto } from "../state.js";
+import { recarregar } from "../bus.js";
+import { imprimirFolha, lembrarQR } from "../folha.js";
+import { el, esc, brl, qtdBR, hoje, CONSERVACOES, toast, debounce , simbolo} from "../util.js";
+
+const cabecalho = { numeroNF: "", fornecedor: "", dataRecebimento: hoje() };
+/**
+ * Como imprimir. Começa no navegador, mas o servidor recomenda o destino certo
+ * conforme o aparelho — ver `destinoEscolhidoPelaPessoa` abaixo.
+ */
+let destinoImpressao = "navegador";
+/**
+ * Quem escolheu o destino: a pessoa ou o sistema.
+ *
+ * Enquanto for o sistema, o destino segue a recomendação do servidor — que depende
+ * de ONDE a tela está aberta. No computador da cozinha, a caixa do navegador
+ * imprime bem. No celular ela não enxerga a etiquetadora USB, e o único caminho que
+ * imprime é pedir ao computador. Um padrão fixo estaria errado em um dos dois.
+ */
+let destinoEscolhidoPelaPessoa = false;
+/** Etiquetas do último recebimento, para reimprimir sem lançar de novo. */
+let ultimasEtiquetas = [];
+let configImpressao = { configurada: false, impressora: "", lido: false };
+/**
+ * A configuração da impressora era lida uma vez e ficava em cache pela sessão.
+ * Quem abrisse esta tela ANTES de escolher a impressora seguia com a informação
+ * velha, e a impressão não acontecia sem dizer o motivo. Agora a leitura é
+ * refeita quando os dados mudam.
+ */
+let versaoDaConfig = -1;
+let carrinho = [];
+let filtro = "todos";
+let categoriaFiltro = "";
+let busca = "";
+/** Rascunho por produto — não se perde ao filtrar ou buscar. */
+const rascunho = {};
+
+/* ---------- notas da SEFAZ ----------
+   A nota vem do módulo fiscal já com os itens. O servidor casa cada item com o
+   estoque; o que ele não tem certeza vira "pendente", e a pessoa resolve numa
+   tela por item. Enquanto houver pendente, a nota não finaliza — senão ela seria
+   marcada como recebida sem os itens que faltaram. */
+let notas = null;           // lista de notas para receber (null = ainda não buscou)
+let carregandoNotas = false;
+let notaAberta = null;
+/** Item do carrinho que está sendo corrigido (quantidade e valor), ou null. */
+let editandoItem = null;      // nota que está sendo recebida agora
+let pendentes = [];         // itens da nota ainda sem vínculo
+let vinculo = null;         // { item, modo: "escolher" | "criar" } — tela por item
+
+export async function render() {
+  const alvo = el("tab-recebimento");
+
+  if (!configImpressao.lido || versaoDaConfig !== estado.versao) {
+    try {
+      configImpressao = { ...(await api.get("/api/impressao")), lido: true };
+      versaoDaConfig = estado.versao;
+      if (!destinoEscolhidoPelaPessoa && configImpressao.destinoRecomendado) {
+        destinoImpressao = configImpressao.destinoRecomendado;
+      }
+    } catch {
+      configImpressao = { configurada: false, impressora: "", lido: true };
+    }
+  }
+
+  if (estado.produtos.length === 0) {
+    alvo.innerHTML = `<div class="empty">${simbolo()}
+      <div class="big">Cadastre um produto primeiro</div>
+      <div>Vá em "Produtos" para adicionar itens ao catálogo.</div></div>`;
+    return;
+  }
+
+  const lista = estado.produtos
+    .filter((p) => (filtro === "todos" ? true : p.conservacao === filtro))
+    .filter((p) => (categoriaFiltro ? p.categoriaId === categoriaFiltro : true))
+    .filter((p) => p.nome.toLowerCase().includes(busca.toLowerCase()));
+
+  const totalCarrinho = carrinho.reduce((s, i) => s + Number(i.valorNF), 0);
+
+  alvo.innerHTML = `
+    <h2 class="section">🚚 Recebimento de mercadoria</h2>
+    ${nfePainel()}
+    <div class="card" style="margin-bottom:16px;">
+      <div class="row3">
+        <label class="field"><span>Número da NF</span><input id="r_nf" value="${esc(cabecalho.numeroNF)}" placeholder="opcional"/></label>
+        <label class="field"><span>Fornecedor da nota</span>
+          <select id="r_forn">
+            <option value="">— escolher —</option>
+            ${estado.fornecedores.map((f) =>
+              `<option value="${esc(f.nome)}" ${cabecalho.fornecedor === f.nome ? "selected" : ""}>${esc(f.nome)}</option>`
+            ).join("")}
+          </select>
+        </label>
+        <label class="field"><span>Data de recebimento</span><input id="r_data" type="date" value="${cabecalho.dataRecebimento}"/></label>
+      </div>
+      <div class="subtle">O valor da NF é o <strong>total daquele item</strong> na nota (não o preço unitário) —
+        é ele que valoriza o estoque e alimenta o custo médio.</div>
+    </div>
+
+    <div class="toolbar">
+      <div class="search">🔎 <input id="r_busca" placeholder="Buscar produto…" value="${esc(busca)}"/></div>
+      <div class="chip-group">
+        <button type="button" class="chip ${filtro === "todos" ? "active" : ""}" data-cf="todos">Todos</button>
+        ${CONSERVACOES.map((c) =>
+          `<button type="button" class="chip ${filtro === c.id ? "active" : ""}" data-cf="${c.id}">${c.icon} ${c.label}</button>`
+        ).join("")}
+      </div>
+      <select id="r_cat" class="chip" style="max-width:200px;">
+        <option value="">Todas as categorias</option>
+        ${estado.categorias.map((c) =>
+          `<option value="${c.id}" ${categoriaFiltro === c.id ? "selected" : ""}>${esc(c.nome)}</option>`
+        ).join("")}
+      </select>
+    </div>
+
+    <!-- A tabela ocupa a largura do cartão e os cabeçalhos quebram linha: antes ela
+         era mais larga que a tela e a rolagem escondia as primeiras colunas. -->
+    <div class="card" style="overflow-x:auto;">
+      <table class="simple tabela-recebimento" style="width:100%;table-layout:auto;">
+        <thead><tr style="white-space:normal;">
+          <th>Produto</th><th class="num">Estoque</th><th class="num">Custo médio</th>
+          <th>Qtd. recebida</th><th>Valor NF (R$)</th><th class="num">Unitário</th>
+          <th title="Opcional — só aparece no relatório de Compras">Marca</th>
+          <th title="Opcional — como veio descrito na nota. Só aparece no relatório de Compras">Embalagem</th>
+          <th title="Temperatura medida na chegada">Temp. °C</th><th>Etiquetas</th>
+          <th title="Onde este volume vai ser guardado">Onde guardar</th><th></th>
+        </tr></thead>
+        <tbody>
+          ${lista.length === 0 ? `<tr><td colspan="12" class="subtle" style="text-align:center;">Nenhum produto nesse filtro.</td></tr>` :
+            lista.map((p) => {
+              const d = rascunho[p.id] || {};
+              const unit = Number(d.qtd) > 0 && d.val !== "" && d.val !== undefined
+                ? Number(d.val) / Number(d.qtd) : null;
+              return `<tr>
+                <td>${esc(p.nome)} <span class="subtle">(${esc(p.unidade)})</span></td>
+                <td class="num">${qtdBR(p.estoqueAtual)}</td>
+                <td class="num">${p.custoMedio > 0 ? brl(p.custoMedio) : "—"}</td>
+                <td><input class="qty-input" type="number" min="0" step="any" data-qtd="${p.id}" value="${esc(d.qtd ?? "")}" placeholder="0"/></td>
+                <td><input class="val-input" type="number" min="0" step="0.01" data-val="${p.id}" value="${esc(d.val ?? "")}" placeholder="0,00"/></td>
+                <td class="num" id="unit_${p.id}">${unit !== null ? brl(unit) : "—"}</td>
+                <td><input class="qty-input" type="text" maxlength="80" data-marca="${p.id}"
+                  value="${esc(d.marca ?? "")}" placeholder="opcional" style="width:74px;"/></td>
+                <td><input class="qty-input" type="text" maxlength="120" data-embalagem="${p.id}"
+                  value="${esc(d.embalagem ?? "")}" placeholder="opcional" style="width:84px;"/></td>
+                <td><input class="qty-input" type="number" min="-40" max="60" step="0.1" data-temp="${p.id}"
+                  value="${esc(d.temp ?? "")}" placeholder="${p.conservacao === "seco" ? "—" : "0,0"}"
+                  style="width:56px;" ${p.conservacao === "seco" ? "" : ""}
+                  title="Temperatura medida na chegada. Registro sanitário para refrigerado e congelado."/></td>
+                <td><input class="qty-input" type="number" min="0" max="200" step="1" data-etq="${p.id}"
+                  value="${esc(d.etq ?? "")}" placeholder="1" style="width:52px;"
+                  title="Quantos volumes chegaram. Em branco = 1 etiqueta. Zero = não etiquetar."/></td>
+                <td>
+                  <!-- Já vem com o local padrão do produto: nota de trinta itens não
+                       pode exigir trinta escolhas, ou ninguém preenche. -->
+                  <select data-local="${p.id}" style="max-width:120px;">
+                    <option value="">— sem local —</option>
+                    ${estado.locais.map((l) => {
+                      const escolhido = d.local !== undefined ? d.local : (p.localId || "");
+                      return `<option value="${l.id}" ${escolhido === l.id ? "selected" : ""}>${esc(l.nome)}</option>`;
+                    }).join("")}
+                  </select>
+                </td>
+                <td><button type="button" class="btn btn-outline btn-sm" data-add="${p.id}">＋</button></td>
+              </tr>`;
+            }).join("")}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="cart-box">
+      <div class="font-display" style="font-weight:600;font-size:13px;margin-bottom:6px;">
+        Itens deste recebimento (${carrinho.length})
+      </div>
+      ${carrinho.length === 0 ? `<div class="subtle">Nenhum item adicionado ainda.</div>` :
+        carrinho.map((it, i) => editandoItem === i ? `
+          <div class="cart-row" style="flex-wrap:wrap;gap:8px;">
+            <strong style="flex:1 1 100%;">${esc(it.productNome)}</strong>
+            <label class="field" style="margin:0;"><span>Quantidade (${esc(it.unidade)})</span>
+              <input id="ei_qtd" type="number" min="0" step="any" value="${esc(String(it.quantidade))}"/></label>
+            <label class="field" style="margin:0;"><span>Valor do item na NF (R$)</span>
+              <input id="ei_valor" type="number" min="0" step="0.01" value="${esc(String(it.valorNF))}"/></label>
+            <button type="button" class="btn btn-primary btn-sm" data-salvar-item="${i}">Salvar correção</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cancelar-item="${i}">cancelar</button>
+          </div>` : `
+          <div class="cart-row">
+            <span>${esc(it.productNome)} · ${qtdBR(it.quantidade)} ${esc(it.unidade)} · ${brl(it.valorNF)}
+              <span class="subtle">(${brl(it.valorNF / it.quantidade)}/${esc(it.unidade)})</span>
+              ${it.marca ? `<span class="subtle">· ${esc(it.marca)}</span>` : ""}
+              ${it.embalagem ? `<span class="subtle">· ${esc(it.embalagem)}</span>` : ""}
+              ${it.temperatura !== null
+                ? `<span class="badge" style="background:var(--nevoa);color:var(--muted2);">
+                     ${qtdBR(it.temperatura)} °C</span>`
+                : ""}
+              ${it.etiquetas > 0
+                ? `<span class="badge" style="background:var(--cappuccino-fundo);color:var(--cappuccino-texto);">
+                     ${it.etiquetas} etiqueta${it.etiquetas > 1 ? "s" : ""} de ${qtdBR(it.quantidade / it.etiquetas)} ${esc(it.unidade)}
+                   </span>`
+                : `<span class="subtle">sem etiqueta</span>`}
+            </span>
+            <span style="display:flex;gap:6px;">
+              <button type="button" class="icon-btn" title="Corrigir quantidade ou valor" data-editar-item="${i}">✏</button>
+              <button type="button" class="icon-btn danger" data-tirar="${i}">🗑</button>
+            </span>
+          </div>`).join("") +
+        `<div class="cart-total"><span>Total da nota</span><span>${brl(totalCarrinho)}</span></div>`}
+      ${carrinho.length > 0 && carrinho.some((i) => i.etiquetas > 0) ? `
+        <div style="border-top:1px solid var(--line-suave);margin-top:10px;padding-top:10px;">
+          <label class="field" style="margin:0;"><span>Lote da nota (opcional)</span>
+            <input id="r_lote" placeholder="usa o número da NF se vazio"/></label>
+          <div class="subtle" style="margin:-8px 0 0;">
+            Etiqueta 60 × 60 mm — a medida do rolo da cozinha.
+          </div>
+          <label class="field" style="margin:10px 0 0;"><span>Como imprimir</span>
+            <select id="r_destino">
+              <option value="navegador" ${destinoImpressao === "navegador" ? "selected" : ""}>
+                Abrir a caixa de impressão do navegador</option>
+              <option value="cozinha" ${destinoImpressao === "cozinha" ? "selected" : ""}>
+                Direto na impressora da cozinha${configImpressao.configurada ? ` (${esc(configImpressao.impressora)})` : " — não configurada"}</option>
+              <option value="nao" ${destinoImpressao === "nao" ? "selected" : ""}>
+                Só salvar, imprimo depois</option>
+            </select>
+          </label>
+          ${!configImpressao.configurada ? `
+            <div class="msg warn" style="margin-top:10px;">
+              <strong>Nenhuma impressora está escolhida no sistema.</strong>
+              Escolher a impressora no Windows não basta: o sistema precisa saber qual usar.
+              <div style="margin-top:6px;">
+                No <strong>computador da cozinha</strong>, entre como administrador e vá em
+                <strong>Configurações → Impressora de etiquetas</strong>: escolha a impressora,
+                escolha o rolo e clique em <strong>Salvar</strong>. É uma vez só.
+              </div>
+              <div class="subtle" style="margin-top:6px;">
+                Enquanto isso, use “Abrir a caixa de impressão do navegador” — funciona daqui mesmo.
+              </div>
+            </div>` : ""}
+          ${configImpressao.noServidor === false && configImpressao.configurada ? `
+            <div class="subtle" style="margin-top:6px;">
+              📱 Você está em outro aparelho. A caixa do navegador do celular não enxerga a
+              etiquetadora USB — quem imprime é o computador da cozinha.
+            </div>` : ""}
+          <div class="subtle" style="margin-top:6px;">
+            ${destinoImpressao === "navegador"
+              ? `${carrinho.reduce((s2, i) => s2 + (i.etiquetas || 0), 0)} etiqueta(s) vão aparecer na caixa de
+                 impressão, uma por página, no tamanho exato. Funciona em qualquer impressora, e no celular também.`
+              : destinoImpressao === "cozinha"
+                ? (configImpressao.configurada
+                    ? `Sai direto por ${esc(configImpressao.impressora)}, sem caixa de diálogo. Mais fiel, mas
+                       depende da etiquetadora entender TSPL — confira com a etiqueta de teste em Configurações.`
+                    : `Nenhuma impressora escolhida. O administrador configura em Configurações → Impressora de etiquetas.`)
+                : `As etiquetas ficam salvas na aba Etiquetas, com o QR, para imprimir quando quiser.`}
+          </div>
+        </div>` : ""}
+      ${carrinho.length > 0 ? `<button type="button" class="btn btn-primary" id="r_finalizar" style="margin-top:10px;" ${pendentes.length ? "disabled" : ""}>
+        Finalizar recebimento (${carrinho.length} ${carrinho.length === 1 ? "item" : "itens"})</button>
+        ${pendentes.length ? `<div class="subtle" style="margin-top:6px;">Resolva os ${pendentes.length} item(ns) pendente(s) da nota para finalizar.</div>` : ""}` : ""}
+    </div>
+    <div id="r_msg" style="margin-top:12px;"></div>
+  `;
+
+  el("r_nf").addEventListener("input", (e) => { cabecalho.numeroNF = e.target.value; });
+  el("r_forn").addEventListener("change", (e) => { cabecalho.fornecedor = e.target.value; });
+  el("r_data").addEventListener("change", (e) => { cabecalho.dataRecebimento = e.target.value || hoje(); });
+
+  el("r_busca").addEventListener("input", debounce((e) => {
+    busca = e.target.value;
+    render();
+    const campo = el("r_busca");
+    if (campo) { campo.focus(); campo.setSelectionRange(campo.value.length, campo.value.length); }
+  }));
+
+  alvo.querySelectorAll("[data-cf]").forEach((b) =>
+    b.addEventListener("click", () => { filtro = b.dataset.cf; render(); })
+  );
+  el("r_cat").addEventListener("change", (e) => { categoriaFiltro = e.target.value; render(); });
+
+  // Guarda o que está sendo digitado e atualiza o unitário na hora
+  const atualizarUnitario = (id) => {
+    const d = rascunho[id] || {};
+    const alvoUnit = el(`unit_${id}`);
+    if (!alvoUnit) return;
+    const q = Number(d.qtd);
+    const v = Number(d.val);
+    alvoUnit.textContent = q > 0 && d.val !== "" && d.val !== undefined && Number.isFinite(v) ? brl(v / q) : "—";
+  };
+  alvo.querySelectorAll("[data-qtd]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      rascunho[inp.dataset.qtd] = { ...(rascunho[inp.dataset.qtd] || {}), qtd: inp.value };
+      atualizarUnitario(inp.dataset.qtd);
+    })
+  );
+  alvo.querySelectorAll("[data-val]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      rascunho[inp.dataset.val] = { ...(rascunho[inp.dataset.val] || {}), val: inp.value };
+      atualizarUnitario(inp.dataset.val);
+    })
+  );
+  alvo.querySelectorAll("[data-marca]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      rascunho[inp.dataset.marca] = { ...(rascunho[inp.dataset.marca] || {}), marca: inp.value };
+    })
+  );
+  alvo.querySelectorAll("[data-embalagem]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      rascunho[inp.dataset.embalagem] = { ...(rascunho[inp.dataset.embalagem] || {}), embalagem: inp.value };
+    })
+  );
+  alvo.querySelectorAll("[data-local]").forEach((sel) =>
+    sel.addEventListener("change", () => {
+      const id = sel.dataset.local;
+      rascunho[id] = { ...(rascunho[id] || {}), local: sel.value };
+    })
+  );
+  alvo.querySelectorAll("[data-temp]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      rascunho[inp.dataset.temp] = { ...(rascunho[inp.dataset.temp] || {}), temp: inp.value };
+    })
+  );
+  alvo.querySelectorAll("[data-etq]").forEach((inp) =>
+    inp.addEventListener("input", () => {
+      rascunho[inp.dataset.etq] = { ...(rascunho[inp.dataset.etq] || {}), etq: inp.value };
+    })
+  );
+
+  const campoDestino = el("r_destino");
+  if (campoDestino) {
+    campoDestino.addEventListener("change", (e) => {
+      destinoImpressao = e.target.value;
+      destinoEscolhidoPelaPessoa = true;
+      render();
+    });
+  }
+
+  alvo.querySelectorAll("[data-add]").forEach((b) => b.addEventListener("click", () => adicionar(b.dataset.add)));
+  alvo.querySelectorAll("[data-tirar]").forEach((b) =>
+    b.addEventListener("click", () => { carrinho.splice(Number(b.dataset.tirar), 1); render(); })
+  );
+  alvo.querySelectorAll("[data-editar-item]").forEach((b) =>
+    b.addEventListener("click", () => { editandoItem = Number(b.dataset.editarItem); render(); })
+  );
+  alvo.querySelectorAll("[data-cancelar-item]").forEach((b) =>
+    b.addEventListener("click", () => { editandoItem = null; render(); })
+  );
+  alvo.querySelectorAll("[data-salvar-item]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const i = Number(b.dataset.salvarItem);
+      const quantidade = Number(el("ei_qtd").value);
+      const valorNF = Number(el("ei_valor").value);
+      if (!(quantidade > 0)) return toast("A quantidade tem que ser maior que zero.", "error");
+      if (!(valorNF >= 0)) return toast("Informe o valor do item.", "error");
+      carrinho[i] = { ...carrinho[i], quantidade, valorNF };
+      editandoItem = null;
+      render();
+      toast("Item corrigido.");
+    })
+  );
+
+  alvo.querySelectorAll("[data-abrir-nota]").forEach((b) =>
+    b.addEventListener("click", () => abrirNota(b.dataset.abrirNota))
+  );
+  alvo.querySelectorAll("[data-resolver]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const it = pendentes.find((p) => p.n === Number(b.dataset.resolver));
+      if (it) abrirVinculo(it);
+    })
+  );
+  alvo.querySelectorAll("[data-nfe-toggle]").forEach((b) =>
+    b.addEventListener("click", () => { nfeRecolhido = !nfeRecolhido; render(); })
+  );
+  alvo.querySelectorAll("[data-nfe-buscar]").forEach((b) =>
+    b.addEventListener("click", () => buscarNaSefaz(b))
+  );
+  alvo.querySelectorAll("[data-desconsiderar]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const nota = (notas || []).find((n) => n.chave === b.dataset.desconsiderar);
+      if (nota) abrirDesconsiderar(nota);
+    })
+  );
+  const fecharNotaBtn = el("r_fechar_nota");
+  if (fecharNotaBtn) fecharNotaBtn.addEventListener("click", fecharNota);
+
+  const finalizar = el("r_finalizar");
+  if (finalizar) finalizar.addEventListener("click", () => enviar(finalizar));
+}
+
+function adicionar(id) {
+  const produto = acharProduto(id);
+  const d = rascunho[id] || {};
+  const msg = el("r_msg");
+  const quantidade = Number(d.qtd);
+  const valor = d.val;
+
+  if (!quantidade || quantidade <= 0) {
+    msg.innerHTML = `<div class="msg error">Informe a quantidade recebida de ${esc(produto.nome)}.</div>`;
+    return;
+  }
+  if (valor === "" || valor === undefined || Number(valor) < 0 || !Number.isFinite(Number(valor))) {
+    msg.innerHTML = `<div class="msg error">Informe o valor da NF de ${esc(produto.nome)} (obrigatório).</div>`;
+    return;
+  }
+
+  const unitario = Number(valor) / quantidade;
+  const medio = Number(produto.custoMedio || 0);
+
+  // Confere se o preço fugiu muito do histórico: normalmente é erro de digitação
+  if (medio > 0 && Math.abs(unitario - medio) / medio > 0.35) {
+    const variacao = Math.round(((unitario - medio) / medio) * 100);
+    const segue = confirm(
+      `Atenção: ${produto.nome} está entrando a ${brl(unitario)}/${produto.unidade}, ` +
+      `${variacao > 0 ? "+" : ""}${variacao}% em relação ao custo médio atual (${brl(medio)}).\n\n` +
+      `Confere a quantidade e o valor da nota. Adicionar assim mesmo?`
+    );
+    if (!segue) return;
+  }
+
+  /**
+   * Campo em branco vira UMA etiqueta, não zero.
+   *
+   * Antes o padrão era zero, e era a causa mais silenciosa de "não imprimiu":
+   * quem não notava a coluna Etiquetas lançava o recebimento, nada era etiquetado
+   * e nada tinha o que imprimir — sem erro nenhum na tela. Uma etiqueta por item é
+   * o caso comum (chegou uma caixa, etiqueta a caixa). Quem realmente não quer
+   * etiquetar digita 0 de propósito.
+   */
+  const etiquetas =
+    d.etq === "" || d.etq === undefined || d.etq === null
+      ? 1
+      : Math.max(0, Math.floor(Number(d.etq) || 0));
+
+  const jaTem = carrinho.findIndex((i) => i.productId === id);
+  const item = {
+    productId: id,
+    productNome: produto.nome,
+    unidade: produto.unidade,
+    quantidade,
+    valorNF: Number(valor),
+    // Opcionais — só aparecem depois no relatório de Compras
+    marca: (d.marca || "").trim(),
+    embalagem: (d.embalagem || "").trim(),
+    // Quantos volumes chegaram: é quantas etiquetas serão geradas
+    etiquetas,
+    /**
+     * Temperatura da chegada. Vazio vira null — e não zero: 0 °C é temperatura
+     * legítima de câmara fria, e confundir "não medi" com "medi e deu zero"
+     * inventaria um registro sanitário que ninguém fez.
+     */
+    temperatura: d.temp === "" || d.temp === undefined || d.temp === null ? null : Number(d.temp),
+    /** Onde este volume vai ficar. Vazio herda o padrão do produto no servidor. */
+    localId: d.local !== undefined ? d.local : (produto.localId || ""),
+    localNome: (estado.locais.find((l) => l.id === (d.local !== undefined ? d.local : produto.localId)) || {}).nome || "",
+  };
+  if (jaTem >= 0) carrinho[jaTem] = item;
+  else carrinho.push(item);
+
+  delete rascunho[id];
+  msg.innerHTML = "";
+  render();
+}
+
+/**
+ * Antes de gravar o recebimento: a pessoa precisa olhar a unidade de cada item.
+ * Unidade errada (kg no lugar de g, por exemplo) estraga o estoque e o custo sem
+ * aparecer em lugar nenhum, então só libera com a confirmação marcada.
+ */
+function conferirUnidades(itens) {
+  return new Promise((resolver) => {
+    const anterior = document.getElementById("conferencia-unidades");
+    if (anterior) anterior.remove();
+    const caixa = document.createElement("div");
+    caixa.id = "conferencia-unidades";
+    caixa.className = "motivo-fundo no-print";
+    caixa.innerHTML = `
+      <div class="motivo-cartao" role="dialog" aria-modal="true" aria-label="Conferir unidades">
+        <div class="motivo-titulo">Conferiu as unidades?</div>
+        <div class="motivo-sub">Confira cada item antes de finalizar. Depois de gravado, a unidade só muda por correção.</div>
+        <div style="max-height:260px;overflow:auto;margin:10px 0;">
+          ${itens
+            .map(
+              (it) => `<div class="cart-row"><span>${esc(it.productNome)} · <strong>${qtdBR(it.quantidade)} ${esc(it.unidade)}</strong></span></div>`
+            )
+            .join("")}
+        </div>
+        <label style="display:flex;gap:8px;align-items:center;margin:8px 0 12px;">
+          <input type="checkbox" id="conferi_unidades" /> <span>Conferi a unidade de todos os itens</span>
+        </label>
+        <button type="button" class="btn btn-primary" id="conferi_confirmar" disabled>Finalizar recebimento</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="conferi_cancelar" style="margin-top:10px;">voltar e revisar</button>
+      </div>`;
+    document.body.appendChild(caixa);
+    const marcar = el("conferi_unidades");
+    const confirmar = el("conferi_confirmar");
+    const fechar = (ok) => {
+      caixa.remove();
+      document.removeEventListener("keydown", aoTeclar);
+      resolver(ok);
+    };
+    const aoTeclar = (e) => {
+      if (e.key === "Escape") fechar(false);
+    };
+    document.addEventListener("keydown", aoTeclar);
+    marcar.addEventListener("change", () => (confirmar.disabled = !marcar.checked));
+    confirmar.addEventListener("click", () => fechar(true));
+    el("conferi_cancelar").addEventListener("click", () => fechar(false));
+    caixa.addEventListener("click", (e) => {
+      if (e.target === caixa) fechar(false);
+    });
+  });
+}
+
+async function enviar(botao) {
+  if (!(await conferirUnidades(carrinho))) return;
+  botao.disabled = true;
+  try {
+    const campoLote = el("r_lote");
+    const chaveAtual = notaAberta ? notaAberta.chave : "";
+    const resposta = await api.post("/api/recebimentos/batch", {
+      numeroNF: cabecalho.numeroNF,
+      fornecedor: cabecalho.fornecedor,
+      dataRecebimento: cabecalho.dataRecebimento,
+      chaveNfe: chaveAtual,
+      itens: carrinho,
+      lote: campoLote ? campoLote.value.trim() : "",
+      // Só o caminho "cozinha" imprime pelo servidor. Se faltar impressora, o
+      // servidor explica em vez de ficar em silêncio.
+      imprimir: destinoImpressao === "cozinha",
+    });
+    carrinho = [];
+    cabecalho.numeroNF = "";
+    cabecalho.fornecedor = "";
+    cabecalho.dataRecebimento = hoje();
+    if (chaveAtual && notas) {
+      const n = notas.find((x) => x.chave === chaveAtual);
+      if (n) n.recebida = { em: new Date().toISOString() };
+    }
+    notaAberta = null;
+    pendentes = [];
+    await recarregar();
+
+    ultimasEtiquetas = resposta.etiquetas || [];
+    const quantasEtiquetas = ultimasEtiquetas.length;
+    // O QR do primeiro já vem na resposta: aproveita para não pedir de novo
+    if (quantasEtiquetas > 0 && resposta.primeiroQr) {
+      lembrarQR(ultimasEtiquetas[0].id, resposta.primeiroQr);
+    }
+
+    /**
+     * Toda combinação tem uma frase. Impressão que não acontece precisa dizer por
+     * quê — silêncio faz a pessoa achar que a impressora está com defeito quando o
+     * problema era a coluna Etiquetas em zero.
+     */
+    const partes = (resposta.avisos || []).map((a) => `<div class="msg warn">${esc(a)}</div>`);
+    const reimprimir = `<div style="margin-top:8px;">
+      <button type="button" class="btn btn-outline btn-sm" id="r_reimprimir">🖨 Abrir a caixa de impressão</button>
+    </div>`;
+
+    if (quantasEtiquetas === 0) {
+      partes.push(`<div class="msg warn">
+        Recebimento lançado, mas <strong>nenhuma etiqueta foi gerada</strong> — a coluna
+        “Etiquetas” estava em 0 nos itens. Dá para etiquetar depois na aba Etiquetas.</div>`);
+    } else if (resposta.impressao && resposta.impressao.ok === false) {
+      partes.push(`<div class="msg warn">
+        As ${quantasEtiquetas} etiquetas foram criadas, mas a impressão direta falhou:
+        ${esc(resposta.impressao.erro)}<br/>Imprima pelo navegador — as etiquetas já existem.
+        ${reimprimir}</div>`);
+    } else if (resposta.impressao && resposta.impressao.ok === true) {
+      // naFila = o servidor está na nuvem e o agente da cozinha vai buscar o lote
+      partes.push(
+        resposta.impressao.naFila
+          ? `<div class="msg ${resposta.impressao.agenteOuvindo ? "ok" : "warn"}">
+               ${esc(resposta.impressao.aviso)}</div>`
+          : `<div class="msg ok">
+               ${resposta.impressao.quantidade} etiqueta(s) enviadas para ${esc(configImpressao.impressora || "a impressora")}.</div>`
+      );
+    } else if (destinoImpressao === "navegador") {
+      partes.push(`<div class="msg ok">
+        ${quantasEtiquetas} etiqueta(s) criadas. A caixa de impressão vai abrir.
+        Se não abrir, use o botão. ${reimprimir}</div>`);
+    } else {
+      partes.push(`<div class="msg warn">
+        As ${quantasEtiquetas} etiquetas foram criadas e <strong>ficaram salvas sem imprimir</strong>,
+        como você escolheu. Elas estão na aba Etiquetas, com o QR. ${reimprimir}</div>`);
+    }
+    el("r_msg").innerHTML = partes.join("");
+
+    const botaoFolha = el("r_reimprimir");
+    if (botaoFolha) {
+      botaoFolha.addEventListener("click", () => imprimirFolha(ultimasEtiquetas));
+    }
+
+    toast(
+      quantasEtiquetas > 0
+        ? `Recebimento de ${brl(resposta.totalNF)} registrado, com ${quantasEtiquetas} etiqueta(s).`
+        : `Recebimento de ${brl(resposta.totalNF)} registrado.`
+    );
+
+    // Abre a caixa de impressão por último: ela trava a página enquanto está aberta,
+    // então tudo que era para aparecer na tela já está no lugar quando ela sobe.
+    if (destinoImpressao === "navegador" && quantasEtiquetas > 0) {
+      await imprimirFolha(ultimasEtiquetas);
+    }
+  } catch (err) {
+    el("r_msg").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/* ---------- desconsiderar nota: exige senha de administrador ---------- */
+
+function abrirDesconsiderar(nota) {
+  let t = document.getElementById("nfe-desc");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "nfe-desc";
+    t.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:1000;padding:16px;";
+    document.body.appendChild(t);
+  }
+  t.innerHTML = `
+    <div style="background:var(--branco, #fff);max-width:460px;width:100%;border-radius:12px;padding:20px;">
+      <div class="font-display" style="font-weight:600;font-size:16px;">Desconsiderar esta nota?</div>
+      <div class="card" style="margin:12px 0;background:var(--nevoa);">
+        <div style="font-weight:600;">${esc(nota.emitenteNome)}</div>
+        <div class="subtle">Nota ${esc(nota.numero)} · ${brl(nota.valor)}</div>
+      </div>
+      <div class="subtle" style="margin-bottom:10px;">
+        Ela sai da lista e não poderá ser recebida. O XML continua guardado e o registro de
+        acessos anota quem fez. Para confirmar, digite a <strong>senha de administrador</strong>.
+      </div>
+      <label class="field"><span>Senha de administrador</span>
+        <input id="d_pin" type="password" autocomplete="off" inputmode="numeric"/></label>
+      <label class="field" style="margin-top:8px;"><span>Motivo (opcional)</span>
+        <input id="d_motivo" maxlength="200" placeholder="ex.: nota duplicada, cancelada pelo fornecedor"/></label>
+      <div id="d_msg" style="margin-top:10px;"></div>
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-top:14px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-outline" id="d_cancelar">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="d_confirmar">Desconsiderar nota</button>
+      </div>
+    </div>`;
+
+  const fechar = () => { const x = document.getElementById("nfe-desc"); if (x) x.remove(); };
+  document.getElementById("d_cancelar").addEventListener("click", fechar);
+  document.getElementById("d_confirmar").addEventListener("click", async () => {
+    const pin = document.getElementById("d_pin").value;
+    const motivo = document.getElementById("d_motivo").value.trim();
+    const botao = document.getElementById("d_confirmar");
+    const msg = document.getElementById("d_msg");
+    if (!pin) { msg.innerHTML = `<div class="msg error">Digite a senha de administrador.</div>`; return; }
+    botao.disabled = true;
+    try {
+      await api.post(`/api/recebimentos/nfe/${encodeURIComponent(nota.chave)}/desconsiderar`, { pin, motivo });
+      notas = (notas || []).filter((n) => n.chave !== nota.chave);
+      fechar();
+      toast("Nota desconsiderada.");
+      render();
+    } catch (err) {
+      msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+      botao.disabled = false;
+    }
+  });
+}
+
+/* ---------- notas da SEFAZ: lista, abertura e vínculo por item ---------- */
+
+function unidadeDaNota(u) {
+  const mapa = { KG: "kg", G: "g", GR: "g", L: "l", LT: "l", ML: "ml" };
+  // Unidade de contagem (UN, PC, CX...) não existe mais no cadastro: a tela pede para escolher.
+  return mapa[String(u || "").trim().toUpperCase()] || "";
+}
+
+function dataCurta(iso) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+}
+
+/**
+ * Puxa as notas novas da SEFAZ na hora, sem precisar ir ao Financeiro. Quando a
+ * SEFAZ bloqueia a consulta por intervalo, a mensagem diz até que horas esperar.
+ */
+async function buscarNaSefaz(botao) {
+  botao.disabled = true;
+  const textoOriginal = botao.textContent;
+  botao.textContent = "Buscando…";
+  try {
+    const r = await api.post("/api/recebimentos/nfe/buscar", {});
+    toast(r.novas ? `${r.novas} nota(s) nova(s) ou completada(s).` : "Nenhuma nota nova na SEFAZ.");
+    notas = null; // a lista é lida de novo, com o que acabou de chegar
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+    botao.disabled = false;
+    botao.textContent = textoOriginal;
+  }
+}
+
+function carregarNotasSeNecessario() {
+  if (carregandoNotas || notas !== null) return;
+  carregandoNotas = true;
+  api.get("/api/recebimentos/nfe")
+    .then((r) => { notas = r.notas || []; })
+    .catch(() => { notas = []; })
+    .finally(() => { carregandoNotas = false; render(); });
+}
+
+function nfePainel() {
+  if (notas === null) {
+    carregarNotasSeNecessario();
+    return `<div class="card" style="margin-bottom:16px;"><div class="subtle">Buscando notas baixadas da SEFAZ…</div></div>`;
+  }
+
+  const pendentesLista = notas.filter((n) => !n.recebida);
+  const recolhido = nfeRecolhido && !notaAberta;
+  const cabecalho = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div class="font-display" style="font-weight:600;">📥 Notas da SEFAZ
+        <span class="subtle" style="font-weight:400;">${notaAberta ? "· nota aberta" : `· ${pendentesLista.length} para receber`}</span>
+      </div>
+      ${notaAberta ? "" : `<div style="display:flex;gap:8px;">
+        <button type="button" class="btn btn-outline btn-sm" data-nfe-buscar title="Pede à SEFAZ as notas emitidas para a empresa e atualiza a lista">Buscar na SEFAZ</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-nfe-toggle>${recolhido ? "▸ Mostrar" : "▾ Recolher"}</button>
+      </div>`}
+    </div>`;
+  if (recolhido) return `<div class="card" style="margin-bottom:16px;">${cabecalho}</div>`;
+
+  let corpo;
+  if (notaAberta) {
+    corpo = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div><strong>Nota ${esc(notaAberta.numero)}</strong> · ${esc(notaAberta.emitenteNome)} · ${brl(notaAberta.valor)}</div>
+        <button type="button" class="btn btn-outline btn-sm" id="r_fechar_nota">Fechar nota</button>
+      </div>
+      ${pendentes.length
+        ? `<div class="msg warn" style="margin-top:10px;">
+             ${pendentes.length} item(ns) ainda sem vínculo com o estoque. Toque em cada um para escolher o produto.
+             <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
+               ${pendentes.map((p) => `<button type="button" class="btn btn-outline btn-sm" data-resolver="${p.n}">${esc(p.descricao)}</button>`).join("")}
+             </div>
+           </div>`
+        : `<div class="msg ok" style="margin-top:10px;">Todos os itens desta nota estão vinculados. Confira a tabela abaixo e finalize.</div>`}`;
+  } else {
+    // Só as que ainda faltam receber: notas já recebidas saem da frente
+    const lista = pendentesLista.slice(0, 30);
+    corpo = lista.length === 0
+      ? `<div class="subtle">Nenhuma nota pendente. Notas novas aparecem aqui depois de buscadas no módulo Financeiro.</div>`
+      : `<table class="simple"><thead><tr>
+           <th>Fornecedor</th><th>Nota</th><th>Emissão</th><th class="num">Valor</th><th></th>
+         </tr></thead><tbody>
+           ${lista.map((n) => `<tr>
+             <td>${esc(n.emitenteNome)}</td>
+             <td>${esc(n.numero)}</td>
+             <td>${esc(dataCurta(n.emissao) || n.emissao)}</td>
+             <td class="num">${brl(n.valor)}</td>
+             <td style="white-space:nowrap;">
+               <button type="button" class="btn btn-primary btn-sm" data-abrir-nota="${esc(n.chave)}">Abrir e receber</button>
+               <button type="button" class="btn btn-ghost btn-sm" data-desconsiderar="${esc(n.chave)}">Desconsiderar</button>
+             </td>
+           </tr>`).join("")}
+         </tbody></table>`;
+  }
+
+  return `<div class="card" style="margin-bottom:16px;">
+    ${cabecalho}
+    <div style="margin-top:10px;">${corpo}</div>
+  </div>`;
+}
+
+/** Recolhido por padrão: a lista de notas só aparece quando a pessoa abre o painel. */
+let nfeRecolhido = true;
+
+async function abrirNota(chave) {
+  if (carrinho.length > 0 && !confirm("Abrir esta nota descarta os itens que já estão no recebimento. Continuar?")) return;
+  try {
+    const d = await api.get(`/api/recebimentos/nfe/${encodeURIComponent(chave)}`);
+    notaAberta = d;
+    carrinho = [];
+    cabecalho.numeroNF = d.numero || "";
+    const forn = estado.fornecedores.find((f) => f.nome.toLowerCase() === String(d.emitenteNome || "").toLowerCase());
+    cabecalho.fornecedor = forn ? forn.nome : "";
+    pendentes = [];
+    for (const it of d.itens) {
+      if (it.casamento.status === "certo") carrinho.push(itemDaNota(it, it.casamento.produtoId, false));
+      else pendentes.push(it);
+    }
+    render();
+    if (pendentes.length) abrirVinculo(pendentes[0]);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function fecharNota() {
+  if (carrinho.length > 0 && !confirm("Fechar a nota descarta os itens que já estão no recebimento. Continuar?")) return;
+  notaAberta = null;
+  pendentes = [];
+  carrinho = [];
+  cabecalho.numeroNF = "";
+  cabecalho.fornecedor = "";
+  render();
+}
+
+/** Item da nota já no formato do carrinho. `aprender` = a pessoa confirmou o vínculo agora. */
+function itemDaNota(it, produtoId, aprender) {
+  const produto = acharProduto(produtoId) || {};
+  const local = estado.locais.find((l) => l.id === produto.localId);
+  return {
+    productId: produtoId,
+    productNome: produto.nome || it.descricao,
+    unidade: produto.unidade || unidadeDaNota(it.unidade),
+    quantidade: Number(it.quantidade) || 0,
+    valorNF: Number(it.valorTotal) || 0,
+    etiquetas: 1,
+    temperatura: null,
+    localId: produto.localId || "",
+    localNome: local ? local.nome : "",
+    daNota: true,
+    ean: it.ean || "",
+    apelido: it.descricao || "",
+    aprender: !!aprender,
+    // Guarda a descrição exata da nota — é o mesmo dado que o lançamento manual
+    // pede no campo "embalagem", só que a NFe já traz pronto.
+    embalagem: it.descricao || "",
+  };
+}
+
+function abrirVinculo(it) {
+  vinculo = { item: it, modo: "escolher" };
+  desenharVinculo();
+}
+
+function fecharVinculo() {
+  const t = document.getElementById("nfe-vinculo");
+  if (t) t.remove();
+  vinculo = null;
+  render();
+}
+
+function telaVinculo() {
+  let t = document.getElementById("nfe-vinculo");
+  if (!t) {
+    t = document.createElement("div");
+    t.id = "nfe-vinculo";
+    t.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:1000;padding:16px;";
+    document.body.appendChild(t);
+  }
+  return t;
+}
+
+function desenharVinculo() {
+  if (!vinculo || !notaAberta) return;
+  const t = telaVinculo();
+  const it = vinculo.item;
+  const pos = pendentes.indexOf(it) + 1;
+  const cands = it.casamento.candidatos || [];
+  const unidadeProd = (cands[0] && cands[0].unidade) || unidadeDaNota(it.unidade);
+
+  const cabeca = `
+    <div class="font-display" style="font-weight:600;font-size:16px;">Qual produto é este?</div>
+    <div class="subtle" style="margin-top:4px;">Item ${pos} de ${pendentes.length} · Nota ${esc(notaAberta.numero)} · ${esc(notaAberta.emitenteNome)}</div>`;
+
+  const motivoHtml = it.casamento.motivo
+    ? `<div class="msg warn" style="margin-top:8px;">${esc(it.casamento.motivo)}</div>`
+    : "";
+  const itemNota = `
+    <div class="card" style="margin:12px 0;background:var(--nevoa);">
+      <div style="font-weight:600;">${esc(it.descricao)}</div>
+      <div class="subtle">${qtdBR(it.quantidade)} ${esc(it.unidade)} · ${brl(it.valorTotal)} · ${it.ean ? `EAN ${esc(it.ean)}` : "sem código de barras"}</div>
+      ${motivoHtml}
+    </div>`;
+
+  const qtd = `
+    <label class="field"><span>Quantidade a receber (em ${esc(unidadeProd)})</span>
+      <input id="v_qtd" type="number" min="0" step="any" value="${esc(it.quantidade)}"/></label>`;
+
+  let corpo;
+  if (vinculo.modo === "criar") {
+    corpo = `
+      <div class="subtle">Cria o produto no estoque e já vincula este item.</div>
+      <label class="field"><span>Nome do produto</span>
+        <input id="v_nome" value="${esc(it.casamento.sugestaoNome || it.descricao)}"/></label>
+      <div class="row3">
+        <label class="field"><span>Unidade</span>
+          <select id="v_unid">
+            ${!unidadeDaNota(it.unidade) ? '<option value="" selected>— escolher —</option>' : ""}
+            ${["kg", "g", "l", "ml"].map((u) => `<option value="${u}" ${u === unidadeDaNota(it.unidade) ? "selected" : ""}>${u}</option>`).join("")}
+          </select></label>
+        <label class="field"><span>Conservação</span>
+          <select id="v_cons">
+            ${CONSERVACOES.map((c) => `<option value="${c.id}" ${c.id === "seco" ? "selected" : ""}>${esc(c.label)}</option>`).join("")}
+          </select></label>
+      </div>
+      ${qtd}
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-outline" data-modo="escolher">← Voltar</button>
+        <button type="button" class="btn btn-primary" id="v_criar">Criar e vincular</button>
+      </div>`;
+  } else {
+    corpo = `
+      <div class="subtle">Escolha o produto do estoque que corresponde a este item:</div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0;">
+        ${cands.map((c) => `<button type="button" class="btn btn-outline" data-cand="${esc(c.produtoId)}" style="text-align:left;">
+          ${esc(c.nome)} <span class="subtle">(${esc(c.unidade)})</span></button>`).join("")}
+        <button type="button" class="btn btn-outline" data-modo="criar" style="text-align:left;">➕ Não está no estoque — criar produto novo</button>
+      </div>
+      ${qtd}
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-outline" id="v_pular">Pular, decido depois</button>
+      </div>`;
+  }
+
+  t.innerHTML = `<div style="background:var(--branco, #fff);max-width:520px;width:100%;max-height:90vh;overflow:auto;border-radius:12px;padding:20px;">
+    ${cabeca}${itemNota}${corpo}
+  </div>`;
+
+  t.querySelectorAll("[data-cand]").forEach((b) => b.addEventListener("click", () => confirmarProduto(b.dataset.cand)));
+  t.querySelectorAll("[data-modo]").forEach((b) =>
+    b.addEventListener("click", () => { vinculo.modo = b.dataset.modo; desenharVinculo(); })
+  );
+  const pular = document.getElementById("v_pular");
+  if (pular) pular.addEventListener("click", fecharVinculo);
+  const criar = document.getElementById("v_criar");
+  if (criar) criar.addEventListener("click", () => criarProdutoNovo(it, criar));
+}
+
+/** Vincula o item ao produto escolhido e passa para o próximo pendente. */
+function confirmarProduto(produtoId) {
+  const it = vinculo.item;
+  const campo = document.getElementById("v_qtd");
+  const quantidade = Number(campo ? campo.value : it.quantidade);
+  if (!(quantidade > 0)) { toast("Informe uma quantidade maior que zero.", "error"); return; }
+  if (carrinho.some((c) => c.productId === produtoId)) {
+    toast("Este produto já está nesta nota. Ajuste a quantidade na tabela.", "error");
+    return;
+  }
+
+  const novo = itemDaNota(it, produtoId, true);
+  novo.quantidade = quantidade;
+  carrinho.push(novo);
+  pendentes = pendentes.filter((p) => p !== it);
+
+  if (pendentes.length) {
+    vinculo = { item: pendentes[0], modo: "escolher" };
+    desenharVinculo();
+    render();
+  } else {
+    fecharVinculo();
+  }
+}
+
+async function criarProdutoNovo(it, botao) {
+  const nome = (document.getElementById("v_nome").value || "").trim();
+  const unidade = document.getElementById("v_unid").value;
+  const conservacao = document.getElementById("v_cons").value;
+  if (!nome) { toast("Dê um nome ao produto.", "error"); return; }
+  if (!unidade) { toast("Escolha a unidade de medida (kg, g, l ou ml).", "error"); return; }
+
+  botao.disabled = true;
+  try {
+    const criado = await api.post("/api/products", { nome, unidade, conservacao, ean: it.ean || "" });
+    await recarregar();
+    confirmarProduto(criado.id);
+  } catch (err) {
+    toast(err.message, "error");
+    botao.disabled = false;
+  }
+}
