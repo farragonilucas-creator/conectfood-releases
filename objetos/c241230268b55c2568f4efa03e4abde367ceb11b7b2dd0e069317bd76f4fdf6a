@@ -1,0 +1,307 @@
+/* Posto de ponto do ConectFOOD (Time.go). Sem sessão: cada um se identifica
+ * com o próprio código de acesso. A CSP não aceita script inline, por isso este arquivo. */
+(function () {
+'use strict';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const $ = id => document.getElementById(id);
+const NOMES = { entrada:'Entrada', pausa_inicio:'Iniciar pausa', pausa_fim:'Voltar da pausa', saida:'Saída' };
+const ESTADOS = { fora:'Você está fora do expediente.', trabalhando:'Você está em expediente.', pausa:'Você está em pausa.' };
+let pin = '', pessoa = null, ocupado = false, timer = null, desvio = 0, camOk = false;
+let credencial = null;            // { pin } ou { qr } — o que identificou a pessoa
+let ultimoQr = '', ultimoQrEm = 0; // o mesmo crachá não é lido de novo logo em seguida
+let rostoPronto = false, rostoOcupado = false, rostoFalhas = 0, rostoPausaAte = 0; // reconhecimento facial
+const CRACHA = /CFPONTO1.?([0-9a-f]{20})/i;
+const MINPIN = 6, MAXPIN = 10; // mesmo limite do cadastro (src/routes/funcionarios.js)
+
+// relógio usa a hora do servidor (não a do aparelho)
+async function sincronizar() {
+  try { const t0 = Date.now(); const r = await fetch('/api/ponto/posto/hora').then(r => r.json()); desvio = r.agora - (t0 + Date.now()) / 2; } catch {}
+}
+function tic() {
+  const d = new Date(Date.now() + desvio);
+  $('relogio').textContent = d.toLocaleTimeString('pt-BR');
+  $('data').textContent = d.toLocaleDateString('pt-BR', { weekday:'long', day:'numeric', month:'long', year:'numeric' });
+}
+sincronizar(); setInterval(sincronizar, 5 * 60e3); setInterval(tic, 250); tic();
+
+// câmera
+async function ligarCamera() {
+  const aviso = $('semcam');
+  const mostrar = (titulo, dica) => {
+    camOk = false;
+    aviso.innerHTML = `<b>${titulo}</b><span>Sem a foto o ponto não pode ser registrado.</span><small>${dica}</small><button type="button" id="tentarCamera">Tentar de novo</button>`;
+    aviso.style.display = 'flex';
+    document.querySelector('.guia').style.display = 'none';
+    $('tentarCamera').onclick = ligarCamera;
+  };
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return irParaEnderecoSeguro(mostrar);
+  }
+  let s = null, erro = null;
+  for (const pedido of [{ width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }, true]) {
+    try { s = await navigator.mediaDevices.getUserMedia({ video: pedido, audio: false }); break; }
+    catch (e) { erro = e; if (e.name !== 'OverconstrainedError' && e.name !== 'NotFoundError') break; }
+  }
+  if (s) {
+    $('video').srcObject = s; camOk = true; aviso.style.display = 'none';
+    document.querySelector('.guia').style.display = '';
+    return;
+  }
+  const n = erro && erro.name;
+  if (n === 'NotAllowedError' || n === 'SecurityError') {
+    mostrar('O navegador bloqueou a câmera.', 'Clique no <b>cadeado</b> (ou no ícone de câmera) ao lado do endereço, em cima, marque <b>Câmera: Permitir</b> e toque em Tentar de novo. No Windows, confira também em Configurações › Privacidade › Câmera se o navegador tem permissão.');
+  } else if (n === 'NotFoundError' || n === 'OverconstrainedError') {
+    mostrar('Nenhuma câmera encontrada.', 'Conecte a webcam no USB (ou confira se ela aparece no app Câmera do Windows) e toque em Tentar de novo.');
+  } else if (n === 'NotReadableError' || n === 'AbortError' || n === 'TrackStartError') {
+    mostrar('A câmera está ocupada por outro programa.', 'Feche o que estiver usando a webcam (Teams, WhatsApp, Zoom, app Câmera, outra aba com o posto) e toque em Tentar de novo.');
+  } else {
+    mostrar('Não consegui ligar a câmera.', 'Erro: ' + esc((erro && (erro.name + ' ' + erro.message)) || 'desconhecido') + '. Toque em Tentar de novo ou recarregue a página.');
+  }
+}
+/**
+ * PELO ENDEREÇO DA REDE (http://10.0.0.x:3000) O NAVEGADOR NÃO DÁ A CÂMERA.
+ * Se o servidor já tem o endereço seguro ligado e este aparelho confia no
+ * certificado, vai direto para o https. Se não, diz exatamente o que falta.
+ */
+async function irParaEnderecoSeguro(mostrar) {
+  const host = location.hostname;
+  let porta = 3443;
+  try { porta = (await fetch('/api/ponto/posto/hora').then(r => r.json())).httpsPorta || 3443; } catch {}
+  const destino = `https://${host}:${porta}/ponto/posto.html`;
+  const ctrl = new AbortController(); const prazo = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    // no-cors: só interessa se a conexão segura fecha (certificado confiável)
+    await fetch(`https://${host}:${porta}/health`, { mode: 'no-cors', cache: 'no-store', signal: ctrl.signal });
+    clearTimeout(prazo);
+    location.replace(destino);
+    return;
+  } catch { clearTimeout(prazo); }
+  let temCertificado = false;
+  try { temCertificado = (await fetch('/conectfood.cer', { method: 'HEAD', cache: 'no-store' })).ok; } catch {}
+  if (temCertificado) {
+    mostrar('Falta este computador confiar no certificado.',
+      `1. <a href="/conectfood.cer" style="color:var(--verde)">Baixe o certificado</a> e abra o arquivo.<br>` +
+      `2. <b>Instalar Certificado → Máquina Local → Colocar no repositório: Autoridades de Certificação Raiz Confiáveis → Concluir</b>.<br>` +
+      `3. Feche e abra o navegador e entre em <b>${esc(destino)}</b>.`);
+  } else {
+    mostrar('O endereço seguro ainda não está ligado no servidor.',
+      `No <b>servidor</b>: menu Iniciar → ConectFOOD → <b>Ligar a câmera dos tablets e do posto (https)</b>. Depois volte aqui e toque em Tentar de novo.`);
+  }
+}
+
+ligarCamera();
+
+function foto() {
+  const v = $('video');
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth || 640; c.height = v.videoHeight || 480;
+  const g = c.getContext('2d');
+  g.drawImage(v, 0, 0, c.width, c.height);
+  // carimbo de data/hora na própria foto
+  const txt = new Date(Date.now() + desvio).toLocaleString('pt-BR');
+  g.fillStyle = 'rgba(0,0,0,.55)'; g.fillRect(0, c.height - 30, c.width, 30);
+  g.fillStyle = '#fff'; g.font = '16px sans-serif'; g.fillText((pessoa ? pessoa.nome + ' · ' : '') + txt, 10, c.height - 10);
+  return c.toDataURL('image/jpeg', 0.82);
+}
+
+// teclado
+const teclas = ['1','2','3','4','5','6','7','8','9','limpar','0','⌫'];
+$('teclado').innerHTML = teclas.map(t => `<button data-t="${t}" class="${t.length > 1 ? 'fraco' : ''}">${t === 'limpar' ? 'Limpar' : t}</button>`).join('');
+$('teclado').onclick = e => { const t = e.target.closest('button')?.dataset.t; if (t) tecla(t); };
+// Leitor de QR USB ("pistola") funciona como teclado: digita o conteúdo e manda Enter.
+let bufferLeitor = '', bufferEm = 0;
+document.addEventListener('keydown', e => {
+  if ($('etapaPin').classList.contains('oculto')) { if (e.key === 'Escape') reiniciar(); return; }
+  if (Date.now() - bufferEm > 1500) bufferLeitor = '';
+  bufferEm = Date.now();
+  if (e.key === 'Enter') {
+    const m = bufferLeitor.match(CRACHA);
+    bufferLeitor = '';
+    if (m) { pin = ''; desenharPin(); return lerCracha(m[0]); }
+    return confirmarPin();
+  }
+  if (e.key.length === 1) bufferLeitor += e.key;
+  if (/^\d$/.test(e.key)) tecla(e.key); else if (e.key === 'Backspace') tecla('⌫'); else if (e.key === 'Escape') tecla('limpar');
+});
+function desenharPin() { $('bolinhas').innerHTML = Array.from({ length: Math.max(MINPIN, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join(''); }
+desenharPin();
+function tecla(t) {
+  if (ocupado) return;
+  mostrarErro('');
+  if (t === 'limpar') pin = ''; else if (t === '⌫') pin = pin.slice(0, -1); else if (pin.length < MAXPIN) pin += t;
+  desenharPin();
+  $('confirmar').disabled = pin.length < MINPIN;
+}
+$('confirmar').onclick = () => confirmarPin();
+
+async function api(url, corpo) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corpo) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Falha de comunicação com o servidor');
+  return j;
+}
+function mostrarErro(m) { $('erro').textContent = m; $('erro').style.display = m ? 'block' : 'none'; }
+function etapa(n) { for (const e of ['etapaPin','etapaAcao','etapaOk']) $(e).classList.toggle('oculto', e !== n); }
+function reiniciar() { clearTimeout(timer); rostoPausaAte = Math.max(rostoPausaAte, Date.now() + 4000); pin = ''; pessoa = null; credencial = null; ocupado = false; desenharPin(); $('confirmar').disabled = true; etapa('etapaPin'); }
+
+async function confirmarPin() {
+  if (ocupado || pin.length < MINPIN) return;
+  return identificarCom({ pin });
+}
+
+function lerCracha(conteudo) {
+  if (ocupado || $('etapaPin').classList.contains('oculto')) return;
+  if (conteudo === ultimoQr && Date.now() - ultimoQrEm < 8000) return;
+  ultimoQr = conteudo; ultimoQrEm = Date.now();
+  return identificarCom({ qr: conteudo });
+}
+
+async function identificarCom(cred) {
+  ocupado = true;
+  mostrarErro('');
+  try {
+    pessoa = await api('/api/ponto/posto/identificar', cred);
+    credencial = cred;
+    $('saudacao').textContent = 'Olá, ' + pessoa.apelido;
+    $('estadoTxt').textContent = (cred.rosto ? 'Reconheci você pelo rosto. Se não for você, toque em "Não sou eu". ' : '') + ESTADOS[pessoa.estado] + ' O que vai registrar?';
+    const ajustes = pessoa.ajustes || [];
+    const blocoAjustes = ajustes.length ? '<p class="aviso-ajuste">O gerente propôs ' + (ajustes.length === 1 ? 'um ajuste' : ajustes.length + ' ajustes') + ' no seu horário. Aceite só se estiver certo — a foto fica registrada.</p>' + ajustes.map(a => `<button class="ajuste" data-aj="${esc(a.id)}">Aceitar: ${esc(a.tipoNome)} ${esc(a.data.split('-').reverse().join('/'))} às ${esc(a.hora)}<span>›</span><small>${esc(a.motivo)}</small></button>`).join('') : '';
+    $('acoes').innerHTML = blocoAjustes + pessoa.proximas.map((t, i) => `<button class="${i === 0 ? 'principal' : ''}" data-t="${t}">${NOMES[t]} <span>›</span></button>`).join('') + '<button class="cancelar" data-t="">Não sou eu / cancelar</button>';
+    $('marcadas').innerHTML = pessoa.hoje.length ? 'Marcações de hoje: ' + pessoa.hoje.map(h => `${esc(h.tipo)} <b>${esc(h.hora)}</b>`).join(' · ') : 'Nenhuma marcação hoje.';
+    etapa('etapaAcao');
+    ocupado = false;
+    // Pelo crachá, com uma única marcação possível (entrada / volta da pausa), registra direto.
+    if (cred.qr && pessoa.proximas.length === 1 && !ajustes.length) {
+      $('estadoTxt').textContent = `${ESTADOS[pessoa.estado]} Registrando ${NOMES[pessoa.proximas[0]].toLowerCase()} — olhe para a câmera.`;
+      return registrar(pessoa.proximas[0]);
+    }
+    timer = setTimeout(reiniciar, 20000);
+  } catch (e) {
+    if (cred.rosto) { ocupado = false; throw e; } // rosto não reconhecido: quem chamou decide (sem tela de erro)
+    mostrarErro(e.message); pin = ''; desenharPin(); $('confirmar').disabled = true; ocupado = false; }
+}
+$('acoes').onclick = e => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.aj) return registrar(null, b.dataset.aj); if (!b.dataset.t) return reiniciar(); registrar(b.dataset.t); };
+
+/** Registra uma batida (tipo) ou aceita um ajuste proposto (ajusteId). Mesma foto e mesma contagem. */
+async function registrar(tipo, ajusteId) {
+  if (ocupado) return;
+  if (!camOk) return mostrarErro('Câmera indisponível — não é possível registrar sem a foto.');
+  ocupado = true; clearTimeout(timer);
+  $('acoes').querySelectorAll('button').forEach(b => b.disabled = true);
+  const cont = $('contagem'); cont.style.display = 'flex';
+  for (const n of [3, 2, 1]) { cont.textContent = n; await new Promise(r => setTimeout(r, 650)); }
+  cont.style.display = 'none';
+  const img = foto();
+  $('flash').style.opacity = .9; setTimeout(() => $('flash').style.opacity = 0, 120);
+  try {
+    const { comprovante: c } = ajusteId
+      ? await api('/api/ponto/posto/ajustes/aceitar', { ...credencial, id: ajusteId, foto: img })
+      : await api('/api/ponto/posto/registrar', { ...credencial, tipo, foto: img });
+    $('okTipo').textContent = ajusteId ? c.tipo + ' ajustada e aceita' : c.tipo + ' registrada';
+    $('okHora').textContent = c.hora.slice(0, 5);
+    $('okDet').innerHTML = `${esc(c.nome)} · matrícula ${esc(c.matricula)}<br>${c.data} ${c.hora} · NSR ${c.nsr}<br><span style="font-size:12px">${esc(c.empresa)} · CNPJ ${esc(c.cnpj)} · ${c.hash}</span>`;
+    etapa('etapaOk');
+    rostoPausaAte = Date.now() + 12000; // a pessoa ainda está na frente da câmera: não reconhecer de novo
+    timer = setTimeout(reiniciar, 6000);
+    ocupado = false;
+  } catch (e) {
+    ocupado = false; mostrarErro(e.message);
+    $('acoes').querySelectorAll('button').forEach(b => b.disabled = false);
+    timer = setTimeout(reiniciar, 12000);
+  }
+}
+
+$('telaCheia').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+
+
+/* ---------- leitura do crachá pela câmera ----------
+ * BarcodeDetector é nativo no Chrome do Android e do Mac; no Windows não existe,
+ * e aí entra o jsQR (arquivo jsQR.js ao lado). Lê uns 3 quadros por segundo, num
+ * quadro reduzido — o suficiente para um crachá a um palmo da câmera. */
+const quadro = document.createElement('canvas');
+const ctxQuadro = quadro.getContext('2d', { willReadFrequently: true });
+let detector = null;
+try { if ('BarcodeDetector' in window) detector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch { detector = null; }
+async function lerQuadro() {
+  const v = $('video');
+  if (!camOk || ocupado || $('etapaPin').classList.contains('oculto') || !v.videoWidth) return;
+  const w = 480, h = Math.round(v.videoHeight * (w / v.videoWidth));
+  quadro.width = w; quadro.height = h;
+  ctxQuadro.drawImage(v, 0, 0, w, h);
+  let texto = '';
+  try {
+    if (detector) {
+      const r = await detector.detect(quadro);
+      texto = (r[0] && r[0].rawValue) || '';
+    } else if (typeof window.jsQR === 'function') {
+      const img = ctxQuadro.getImageData(0, 0, w, h);
+      const r = window.jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+      texto = (r && r.data) || '';
+    }
+  } catch { texto = ''; }
+  const m = texto.match(CRACHA);
+  if (m) { pin = ''; desenharPin(); lerCracha(m[0]); }
+}
+setInterval(lerQuadro, 330);
+
+/* ---------- reconhecimento facial ----------
+ * Só liga se o servidor tiver rostos cadastrados (Time.go → Rostos). O modelo
+ * (face-api, ~7 MB, na pasta face/) roda AQUI no aparelho e gera a assinatura do
+ * rosto; quem compara é o servidor. Não reconheceu em 3 tentativas: pede o crachá
+ * ou o código, que continuam funcionando o tempo todo. */
+const DICA_PADRAO = 'Aproxime o QR do crachá';
+function dica(txt, classe) { const d = $('dicaQr'); if (!d) return; d.textContent = txt; d.className = 'dica-qr' + (classe ? ' ' + classe : ''); }
+function carregarScript(src) {
+  return new Promise((ok, falha) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => falha(new Error('não carregou ' + src)); document.head.appendChild(s); });
+}
+async function prepararRosto() {
+  let n = 0;
+  try { n = (await fetch('/api/ponto/posto/hora').then(r => r.json())).rostos || 0; } catch {}
+  if (!n) return;
+  dica('Preparando o reconhecimento facial…');
+  try {
+    await carregarScript('face/face-api.js');
+    const fa = window.faceapi;
+    await Promise.all([
+      fa.nets.tinyFaceDetector.loadFromUri('face/modelos'),
+      fa.nets.faceLandmark68Net.loadFromUri('face/modelos'),
+      fa.nets.faceRecognitionNet.loadFromUri('face/modelos'),
+    ]);
+    rostoPronto = true;
+    dica('Olhe para a câmera — ou mostre o crachá');
+    setInterval(tentarRosto, 900);
+  } catch (e) {
+    console.warn('[posto] reconhecimento facial indisponível:', e && e.message);
+    dica(DICA_PADRAO);
+  }
+}
+async function tentarRosto() {
+  const v = $('video');
+  if (!rostoPronto || rostoOcupado || !camOk || ocupado || pin.length || !v.videoWidth) return;
+  if ($('etapaPin').classList.contains('oculto') || Date.now() < rostoPausaAte) return;
+  rostoOcupado = true;
+  try {
+    const fa = window.faceapi;
+    const r = await fa.detectSingleFace(v, new fa.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.6 }))
+      .withFaceLandmarks().withFaceDescriptor();
+    if (!r) { rostoFalhas = 0; dica('Olhe para a câmera — ou mostre o crachá'); return; }
+    if (r.detection.box.width < v.videoWidth * 0.18) { dica('Chegue mais perto da câmera', 'rosto-aviso'); return; }
+    dica('Reconhecendo…', 'rosto-ok');
+    try {
+      await identificarCom({ rosto: Array.from(r.descriptor) });
+      rostoFalhas = 0;
+      dica('Olhe para a câmera — ou mostre o crachá');
+    } catch (e) {
+      rostoFalhas++;
+      if (rostoFalhas >= 3) {
+        rostoFalhas = 0; rostoPausaAte = Date.now() + 8000;
+        dica('Não reconheci seu rosto — mostre o crachá ou digite o código', 'rosto-aviso');
+      }
+    }
+  } catch (e) {
+    console.warn('[posto] rosto:', e && e.message);
+  } finally { rostoOcupado = false; }
+}
+prepararRosto();
+})();

@@ -1,0 +1,731 @@
+/**
+ * ANÁLISE — a tela do dono, não a da cozinha.
+ *
+ * Todas as outras telas do sistema servem ao turno: etiquetar, receber, bipar,
+ * contar. Esta serve a uma conversa que acontece uma vez por mês, sentado, e que
+ * decide preço de prato e onde apertar. Por isso ela é a única que começa por um
+ * número grande em vez de por uma lista.
+ *
+ * O NÚMERO É O CMV. A conta é a clássica — estoque inicial + compras − estoque
+ * final, dividido pelo faturamento — e ela aparece aberta, parcela por parcela,
+ * de propósito: um CMV de 34% que a pessoa não sabe de onde veio é um número que
+ * ela não vai usar para decidir nada.
+ *
+ * A PERDA APARECE AO LADO, nunca subtraída. Ela já está dentro do CMV: comida no
+ * lixo custou e não vendeu, e é por isso que desperdício faz o CMV subir. Mostrar
+ * separado responde a pergunta seguinte, que é a única que leva a ação —
+ * "o CMV está alto por causa do preço de compra ou do que a gente está jogando
+ * fora?".
+ */
+
+import { api, baixarArquivo } from "../api.js";
+import { el, esc, brl, qtdBR, toast } from "../util.js";
+import { estado } from "../state.js";
+import { recarregar } from "../bus.js";
+
+/**
+ * O PERÍODO PADRÃO NÃO É ESCOLHIDO AQUI.
+ *
+ * Ele vem do servidor, que sabe em que dia a semana do Tag.go fecha (a contagem é
+ * terça, mas isso é configurável) e devolve a última semana JÁ FECHADA. A tela
+ * poderia calcular, mas aí existiriam duas contas do que é "a semana passada" —
+ * e a do navegador usaria o fuso do aparelho, que num tablet mal configurado
+ * jogaria o corte um dia para o lado.
+ *
+ * `null` = ainda não sei, deixa o servidor decidir na primeira chamada.
+ */
+let periodo = null;
+let dados = null;
+let carregando = false;
+let erro = "";
+/** As semanas com faturamento lançado ou esperando lançamento. */
+let semanas = [];
+let categoriasCmv = [];
+let diaDaContagem = 2;
+
+/* ------------------------------ Carregar ------------------------------ */
+
+async function carregar() {
+  carregando = true;
+  erro = "";
+  pintar();
+  try {
+    const filtro = periodo ? `?de=${periodo.de}&ate=${periodo.ate}` : "";
+    const [r, f, c] = await Promise.all([
+      api.get(`/api/relatorios/analise${filtro}`),
+      api.get("/api/relatorios/faturamento?semanas=12"),
+      api.get("/api/relatorios/cmv-categorias"),
+    ]);
+    dados = r;
+    categoriasCmv = c.categorias || [];
+    // O servidor devolve o período que usou — inclusive quando ele escolheu sozinho
+    periodo = { de: r.periodo.de, ate: r.periodo.ate };
+    semanas = f.semanas || [];
+    diaDaContagem = f.diaDaContagem;
+  } catch (err) {
+    erro = err.message;
+    dados = null;
+  } finally {
+    carregando = false;
+    pintar();
+  }
+}
+
+/* ------------------------------ Pedaços ------------------------------ */
+
+/**
+ * A barra de proporção.
+ *
+ * Uma linha colorida diz "para onde foi o dinheiro" numa olhada; a mesma
+ * informação em tabela exige somar mentalmente para comparar. Como são poucas
+ * fatias e elas somam 100%, a barra é honesta — não é gráfico de pizza com
+ * dezoito fatias de 2%.
+ */
+function barraDeDestinos(destinos) {
+  const total = destinos.reduce((s, d) => s + d.valor, 0);
+  if (total <= 0) return "";
+
+  const cor = {
+    consumo: "var(--pistache)",
+    porcionamento: "var(--cappuccino)",
+    perda: "var(--fruto)",
+    contagem: "#8a5a2b",
+    outros: "var(--muted)",
+  };
+
+  return `
+    <div style="display:flex;height:22px;border-radius:6px;overflow:hidden;margin:10px 0 8px;">
+      ${destinos
+        .map(
+          (d) =>
+            `<div title="${esc(d.nome)}: ${brl(d.valor)}"
+                  style="width:${(d.valor / total) * 100}%;background:${cor[d.id] || "var(--muted)"};"></div>`
+        )
+        .join("")}
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;">
+      ${destinos
+        .map(
+          (d) => `<span style="display:inline-flex;align-items:center;gap:6px;">
+            <i style="width:10px;height:10px;border-radius:2px;background:${cor[d.id] || "var(--muted)"};display:inline-block;"></i>
+            ${esc(d.nome)} · <strong>${brl(d.valor)}</strong>
+            <span class="subtle">(${Math.round((d.valor / total) * 100)}%)</span>
+          </span>`
+        )
+        .join("")}
+    </div>`;
+}
+
+/**
+ * O gráfico de barras mês a mês, desenhado com div.
+ *
+ * Sem biblioteca de gráfico de propósito: são duas séries e poucos meses, e uma
+ * dependência de 300 KB para isso atrasaria o carregamento de todas as telas do
+ * sistema, inclusive as que a cozinha usa o dia inteiro.
+ */
+function graficoMensal(meses) {
+  if (meses.length === 0) return `<div class="empty">Sem movimento no período.</div>`;
+  const teto = Math.max(...meses.map((m) => Math.max(m.compras || 0, m.cmv || 0)), 1);
+
+  return `
+    <div style="display:flex;align-items:flex-end;gap:14px;height:170px;padding:10px 0;overflow-x:auto;">
+      ${meses
+        .map(
+          (m) => `
+        <div style="flex:0 0 auto;min-width:56px;text-align:center;">
+          <div style="display:flex;align-items:flex-end;justify-content:center;gap:3px;height:130px;">
+            <div title="Compras: ${brl(m.compras)}"
+                 style="width:18px;background:var(--cappuccino);border-radius:3px 3px 0 0;
+                        height:${Math.max(2, ((m.compras || 0) / teto) * 130)}px;"></div>
+            <div title="CMV: ${brl(m.cmv)}"
+                 style="width:18px;background:var(--grao);border-radius:3px 3px 0 0;
+                        height:${Math.max(2, ((m.cmv || 0) / teto) * 130)}px;"></div>
+          </div>
+          <div class="subtle" style="font-size:11px;margin-top:6px;">${esc(m.mes.slice(5))}/${esc(m.mes.slice(2, 4))}</div>
+          <div style="font-size:11px;font-weight:600;">
+            ${m.cmvPorcento === null || m.cmvPorcento === undefined ? "—" : `${qtdBR(m.cmvPorcento)}%`}
+          </div>
+        </div>`
+        )
+        .join("")}
+    </div>
+    <div class="subtle" style="font-size:12px;">
+      <i style="width:10px;height:10px;background:var(--cappuccino);display:inline-block;border-radius:2px;"></i> compras
+      &nbsp;&nbsp;
+      <i style="width:10px;height:10px;background:var(--grao);display:inline-block;border-radius:2px;"></i> CMV
+      &nbsp;&nbsp; o número embaixo é o CMV %
+    </div>`;
+}
+
+/**
+ * O bloco do CMV.
+ *
+ * A conta aparece na horizontal, com os sinais, porque é assim que ela é
+ * explicada de viva voz — e quem vê a soma escrita entende por que o número deu
+ * aquilo sem precisar de legenda.
+ */
+function blocoDoCmv(c) {
+  const semFaturamento = c.cmvPorcento === null;
+
+  return `
+    <div class="card" style="border-color:var(--grao);">
+      <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:16px;">
+        <div>
+          <div class="subtle" style="font-size:12px;">CMV do período</div>
+          <div style="font-size:38px;font-weight:700;line-height:1.1;">${brl(c.cmv)}</div>
+        </div>
+        <div style="margin-left:auto;text-align:right;">
+          <div class="subtle" style="font-size:12px;">sobre o faturamento</div>
+          <div style="font-size:38px;font-weight:700;line-height:1.1;
+                      color:${semFaturamento ? "var(--muted)" : "var(--grao)"};">
+            ${semFaturamento ? "—" : `${qtdBR(c.cmvPorcento)}%`}
+          </div>
+        </div>
+      </div>
+
+      <table class="simple" style="margin-top:16px;">
+        <tbody>
+          <tr><td>Estoque inicial</td><td class="num">${brl(c.estoqueInicial)}</td></tr>
+          <tr><td>( + ) Compras do período</td><td class="num">${brl(c.compras)}</td></tr>
+          <tr><td>( − ) Estoque final</td><td class="num">${brl(c.estoqueFinal)}</td></tr>
+          <tr style="border-top:2px solid var(--line);">
+            <td><strong>( = ) CMV</strong></td>
+            <td class="num"><strong>${brl(c.cmv)}</strong></td>
+          </tr>
+          <tr><td>Faturamento</td>
+              <td class="num">${c.faturamento === null ? "<span class='neg'>não lançado</span>" : brl(c.faturamento)}</td></tr>
+        </tbody>
+      </table>
+
+      ${
+        semFaturamento
+          ? `<div class="msg warn" style="margin-top:12px;">
+               ${
+                 dados.faturamentoOrigem === "periodo-quebrado"
+                   ? `O período escolhido corta uma semana ao meio, e o faturamento é lançado por
+                      semana. Use os atalhos acima para pegar semanas inteiras — ou baixe o Excel e
+                      digite o faturamento lá, que a planilha recalcula.`
+                   : `Falta lançar o faturamento ${
+                       (dados.semanasSemLancamento || []).length
+                         ? `de: ${dados.semanasSemLancamento.map((s) => s.rotulo).join(" · ")}`
+                         : "do período"
+                     }. Com uma semana faltando o total já não vale — somar as outras daria um
+                      CMV% alto por falta de receita, não por excesso de custo.`
+               }
+             </div>`
+          : ""
+      }
+
+      <div class="subtle" style="margin-top:12px;border-top:1px solid var(--line-suave);padding-top:10px;">
+        O CMV mede o buraco, não o caminho: é tudo que saiu do estoque, tenha sido registrado
+        item a item ou não. Por isso ele não depende de a equipe ter dado baixa direito —
+        e é justamente por isso que ele serve de conferência para o resto do sistema.
+      </div>
+    </div>`;
+}
+
+/** A perda, ao lado do CMV e nunca subtraída dele. */
+function blocoDaPerda(c) {
+  return `
+    <div class="card" style="margin-top:16px;border-color:var(--fruto);">
+      <div class="font-display" style="margin-bottom:4px;">Quanto disso foi desperdício</div>
+      <div class="subtle" style="margin-bottom:12px;">
+        Já está dentro do CMV acima. Não se subtrai — serve para saber a causa.
+      </div>
+
+      <div class="stats" style="grid-template-columns:repeat(3,1fr);">
+        <div class="stat">
+          <div class="num" style="color:var(--fruto-texto);">${brl(c.perda)}</div>
+          <div class="lbl">perdido no período</div>
+        </div>
+        <div class="stat">
+          <div class="num">${c.perdaPorcentoDoCmv === null ? "—" : `${qtdBR(c.perdaPorcentoDoCmv)}%`}</div>
+          <div class="lbl">do CMV</div>
+        </div>
+        <div class="stat">
+          <div class="num">${c.perdaPorcentoDoFaturamento === null ? "—" : `${qtdBR(c.perdaPorcentoDoFaturamento)}%`}</div>
+          <div class="lbl">do faturamento</div>
+        </div>
+      </div>
+
+      ${
+        c.perdaPorMotivo.length
+          ? `<table class="simple" style="margin-top:12px;">
+               <tbody>
+                 ${c.perdaPorMotivo
+                   .map((p) => `<tr><td>${esc(p.motivo)}</td><td class="num">${brl(p.valor)}</td></tr>`)
+                   .join("")}
+               </tbody>
+             </table>`
+          : `<div class="msg ok" style="margin-top:12px;">Nenhuma perda registrada no período.</div>`
+      }
+    </div>`;
+}
+
+/**
+ * O lançamento do faturamento, SEMANA a semana.
+ *
+ * A semana em curso aparece em cinza e sem campo: lançar faturamento de semana
+ * que ainda não acabou daria um CMV% baixo por falta de receita, não por
+ * eficiência — e é o tipo de número errado que ninguém questiona porque é bom.
+ */
+function blocoDoFaturamento() {
+  const hoje = new Date().toISOString().slice(0, 10);
+
+  return `
+    <div class="card" style="margin-top:16px;">
+      <div class="font-display" style="margin-bottom:4px;">Faturamento por semana</div>
+      <div class="subtle" style="margin-bottom:12px;">
+        É a única informação que não vem da cozinha — vem do caixa. A semana do Tag.go fecha
+        na <strong>${esc(dados ? dados.diaDaContagemNome || "terça-feira" : "terça-feira")}</strong>,
+        no dia da contagem, então toda semana tem sete dias e uma pode ser comparada com a outra.
+      </div>
+      <table class="simple">
+        <tbody>
+          ${semanas
+            .map((s) => {
+              const emCurso = s.ate > hoje;
+              return `<tr style="${emCurso ? "opacity:.55;" : ""}">
+                <td>
+                  ${esc(s.rotulo)}
+                  ${emCurso ? `<span class="subtle" style="font-size:11px;"> · em curso</span>` : ""}
+                </td>
+                <td class="num" style="width:190px;">
+                  ${
+                    emCurso
+                      ? `<span class="subtle">aguarde fechar</span>`
+                      : `<input class="fat-campo" data-semana="${esc(s.semana)}" inputmode="decimal"
+                                style="width:150px;text-align:right;"
+                                value="${s.valor === null ? "" : String(s.valor).replace(".", ",")}"
+                                placeholder="R$ 0,00"/>`
+                  }
+                </td>
+              </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>
+      <div id="an_fatMsg" style="margin-top:10px;"></div>
+    </div>`;
+}
+
+/**
+ * A SÉRIE SEMANAL — o gráfico que responde "está melhorando ou piorando".
+ *
+ * Um CMV de 34% sozinho não diz se está bom: depende da casa, do cardápio, da
+ * época. O que decide alguma coisa é ele ter sido 31% e ter virado 34% — aí
+ * existe uma pergunta com resposta. Por isso a série tem lugar de destaque e o
+ * número solto não.
+ *
+ * A marca embaixo diz quais semanas tiveram CONTAGEM. O CMV não depende dela
+ * (o estoque das pontas vem das etiquetas), mas semana conferida é semana em que
+ * o etiquetado foi comparado com a prateleira — e isso muda o quanto se confia
+ * no número.
+ */
+function graficoSemanal(linhas) {
+  if (linhas.length === 0) return `<div class="empty">Sem semanas no período.</div>`;
+  const teto = Math.max(...linhas.map((s) => Math.max(s.compras || 0, s.cmv || 0)), 1);
+
+  return `
+    <div style="display:flex;align-items:flex-end;gap:10px;height:190px;padding:10px 0;overflow-x:auto;">
+      ${linhas
+        .map(
+          (s) => `
+        <div style="flex:0 0 auto;min-width:52px;text-align:center;">
+          <div style="display:flex;align-items:flex-end;justify-content:center;gap:3px;height:130px;">
+            <div title="Compras: ${brl(s.compras)}"
+                 style="width:16px;background:var(--cappuccino);border-radius:3px 3px 0 0;
+                        height:${Math.max(2, ((s.compras || 0) / teto) * 130)}px;"></div>
+            <div title="CMV: ${brl(s.cmv)}"
+                 style="width:16px;background:var(--grao);border-radius:3px 3px 0 0;
+                        height:${Math.max(2, ((s.cmv || 0) / teto) * 130)}px;"></div>
+          </div>
+          <div class="subtle" style="font-size:10px;margin-top:6px;line-height:1.2;">
+            ${esc(s.ate.slice(8))}/${esc(s.ate.slice(5, 7))}
+          </div>
+          <div style="font-size:12px;font-weight:600;">
+            ${s.cmvPorcento === null || s.cmvPorcento === undefined ? "—" : `${qtdBR(s.cmvPorcento)}%`}
+          </div>
+          <div title="${s.conferida ? "semana com contagem" : "sem contagem nesta semana"}"
+               style="font-size:11px;color:${s.conferida ? "var(--pistache-texto)" : "var(--line)"};">
+            ${s.conferida ? "✓" : "·"}
+          </div>
+        </div>`
+        )
+        .join("")}
+    </div>
+    <div class="subtle" style="font-size:12px;">
+      <i style="width:10px;height:10px;background:var(--cappuccino);display:inline-block;border-radius:2px;"></i> compras
+      &nbsp;&nbsp;
+      <i style="width:10px;height:10px;background:var(--grao);display:inline-block;border-radius:2px;"></i> CMV
+      &nbsp;&nbsp; o número é o CMV % · <span style="color:var(--pistache-texto);">✓</span> = semana com contagem
+    </div>`;
+}
+
+/* ------------------------------ A tela ------------------------------ */
+
+function pintar() {
+  const alvo = el("tab-analise");
+  if (!alvo) return;
+
+  /**
+   * Os atalhos vêm ANTES dos campos de data, e não depois.
+   *
+   * "Semana passada" é o que se quer em nove de cada dez aberturas da tela;
+   * escolher data na mão é a exceção. Deixar a exceção na frente obriga todo
+   * mundo a passar por ela.
+   */
+  const cabecalho = `
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;">
+      <button type="button" class="btn btn-outline btn-sm" data-atalho="semana">Semana passada</button>
+      <button type="button" class="btn btn-outline btn-sm" data-atalho="4semanas">Últimas 4 semanas</button>
+      <button type="button" class="btn btn-outline btn-sm" data-atalho="12semanas">Últimas 12 semanas</button>
+      <button type="button" class="btn btn-outline btn-sm" data-atalho="mes">Mês atual</button>
+      <div style="margin-left:auto;display:flex;gap:8px;">
+        <button type="button" class="btn btn-outline" id="an_atualizar" title="Buscar os números de novo">⟳ Atualizar</button>
+        <button type="button" class="btn btn-outline" id="an_excel">⬇ Baixar Excel</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-bottom:16px;">
+      <label class="field" style="margin:0;"><span>De</span>
+        <input type="date" id="an_de" value="${esc(periodo ? periodo.de : "")}"/></label>
+      <label class="field" style="margin:0;"><span>Até</span>
+        <input type="date" id="an_ate" value="${esc(periodo ? periodo.ate : "")}"/></label>
+      <button type="button" class="btn btn-primary" id="an_ver">Ver período</button>
+      ${
+        dados && dados.periodo && dados.periodo.padrao
+          ? `<div class="subtle" style="align-self:center;">
+               mostrando a última semana fechada · a contagem é ${esc(dados.diaDaContagemNome || "")}
+             </div>`
+          : ""
+      }
+    </div>`;
+
+  if (carregando) {
+    alvo.innerHTML = `<h2 class="section">📊 Análise</h2>${cabecalho}<div class="subtle">calculando…</div>`;
+    ligarCabecalho();
+    return;
+  }
+  if (erro) {
+    alvo.innerHTML = `<h2 class="section">📊 Análise</h2>${cabecalho}<div class="msg error">${esc(erro)}</div>`;
+    ligarCabecalho();
+    return;
+  }
+  if (!dados) {
+    alvo.innerHTML = `<h2 class="section">📊 Análise</h2>${cabecalho}`;
+    ligarCabecalho();
+    return;
+  }
+
+  const topo = dados.produtos.slice(0, 12);
+  const maisPerdidos = dados.produtos
+    .filter((p) => p.perdido > 0)
+    .sort((a, b) => b.perdido - a.perdido)
+    .slice(0, 8);
+
+  alvo.innerHTML = `
+    <h2 class="section">📊 Análise</h2>
+    ${cabecalho}
+
+    <div class="grid2">
+      <div>
+        ${blocoCategoriasCmv(dados.comprasPorCategoria)}
+        ${blocoDoCmv(dados.cmv)}
+        ${blocoDaPerda(dados.cmv)}
+        ${blocoDoFaturamento()}
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="font-display" style="margin-bottom:4px;">Compras e CMV, semana a semana</div>
+          <div class="subtle" style="margin-bottom:6px;">
+            Semana de compra muito acima da média costuma ser estoque parado que vira CMV da
+            semana seguinte — é a explicação mais comum para um CMV que "pulou sem motivo".
+          </div>
+          ${graficoSemanal(dados.porSemana || [])}
+          ${
+            (dados.porMes || []).length > 1
+              ? `<div style="margin-top:16px;border-top:1px solid var(--line-suave);padding-top:12px;">
+                   <div class="font-display" style="margin-bottom:6px;">O mesmo, fechado por mês</div>
+                   <div class="subtle" style="margin-bottom:6px;">
+                     O mês é a soma das semanas que terminam nele — não um lançamento à parte.
+                   </div>
+                   ${graficoMensal(dados.porMes)}
+                 </div>`
+              : ""
+          }
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:4px;">Para onde foi o estoque</div>
+          ${
+            dados.destinos.length
+              ? barraDeDestinos(dados.destinos)
+              : `<div class="empty">Nada saiu do estoque no período.</div>`
+          }
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="font-display" style="margin-bottom:12px;">Onde o dinheiro entrou</div>
+          ${
+            dados.fornecedores.length
+              ? `<table class="simple"><tbody>
+                   ${dados.fornecedores
+                     .map(
+                       (f) => `<tr><td>${esc(f.fornecedor)}</td>
+                         <td class="num">${brl(f.valor)}
+                           <span class="subtle" style="font-size:11px;"> · ${f.notas} nota(s)</span></td></tr>`
+                     )
+                     .join("")}
+                 </tbody></table>`
+              : `<div class="empty">Nenhuma compra no período.</div>`
+          }
+        </div>
+
+        ${
+          maisPerdidos.length
+            ? `<div class="card" style="margin-top:16px;">
+                 <div class="font-display" style="margin-bottom:4px;">Onde a perda se concentra</div>
+                 <div class="subtle" style="margin-bottom:12px;">
+                   O que você mais compra é onde negociar preço rende. Isto aqui é onde
+                   mudar processo rende — são listas diferentes.
+                 </div>
+                 <table class="simple">
+                   <thead><tr><th>Produto</th><th class="num">Perdido</th><th class="num">% do que saiu</th></tr></thead>
+                   <tbody>
+                     ${maisPerdidos
+                       .map(
+                         (p) => `<tr>
+                           <td>${esc(p.produto)}</td>
+                           <td class="num">${brl(p.perdido)}</td>
+                           <td class="num">${p.saiu > 0 ? `${qtdBR(Math.round((p.perdido / p.saiu) * 1000) / 10)}%` : "—"}</td>
+                         </tr>`
+                       )
+                       .join("")}
+                   </tbody>
+                 </table>
+               </div>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px;">
+      <div class="font-display" style="margin-bottom:12px;">Produtos que mais pesam</div>
+      ${
+        topo.length
+          ? `<table class="simple">
+               <thead><tr>
+                 <th>Produto</th><th class="num">Comprado</th><th class="num">Saiu</th>
+                 <th class="num">Perdido</th><th class="num">% perdido</th>
+               </tr></thead>
+               <tbody>
+                 ${topo
+                   .map(
+                     (p) => `<tr>
+                       <td>${esc(p.produto)}</td>
+                       <td class="num">${brl(p.comprado)}</td>
+                       <td class="num">${brl(p.saiu)}</td>
+                       <td class="num">${p.perdido > 0 ? brl(p.perdido) : "—"}</td>
+                       <td class="num">${p.saiu > 0 && p.perdido > 0 ? `${qtdBR(Math.round((p.perdido / p.saiu) * 1000) / 10)}%` : "—"}</td>
+                     </tr>`
+                   )
+                   .join("")}
+               </tbody>
+             </table>`
+          : `<div class="empty">Sem movimento no período.</div>`
+      }
+      <div class="subtle" style="margin-top:12px;">
+        Precisa cruzar de outro jeito? O <strong>Excel</strong> traz o livro inteiro — movimentações,
+        recebimentos, etiquetas e contagens — com mês, destino, motivo e responsável já em coluna,
+        prontos para tabela dinâmica.
+      </div>
+    </div>`;
+
+  ligarCabecalho();
+  ligarFaturamento();
+  ligarCategoriasCmv();
+}
+
+/**
+ * Categorias que ficam FORA do CMV (limpeza, descartáveis).
+ *
+ * A marcação vale para o histórico inteiro: o CMV é recalculado a cada leitura,
+ * então marcar agora retira também o que já foi lançado. A lista mostra quanto
+ * de cada categoria já entrou, para a pessoa conferir antes de confiar no número.
+ */
+function blocoCategoriasCmv(compras) {
+  const podeMexer = estado.pode("cadastros.gerenciar");
+  const resumo = compras
+    ? `
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:12px;">
+        <div><div class="subtle">Produtos (entram no CMV)</div><div class="font-display">${brl(compras.dentroDoCmv)}</div></div>
+        <div><div class="subtle">Fora do CMV (embalagens, limpeza)</div><div class="font-display">${brl(compras.foraDoCmv)}</div></div>
+      </div>
+      ${(compras.categorias || [])
+        .map((c) => `<div class="plain-row"><div class="name">${esc(c.categoria)} ${c.foraDoCmv ? `<span class="badge">fora do CMV</span>` : ""}</div><div>${brl(c.valor)}</div></div>`)
+        .join("") || `<div class="subtle">Sem compras no período.</div>`}
+      <div class="subtle" style="margin:12px 0 4px;">Compras do período, por categoria. Quanto cada categoria pesa no CMV:</div>`
+    : "";
+  const linhas = categoriasCmv
+    .map(
+      (c) => `
+    <div class="plain-row">
+      <div>
+        <div class="name">${esc(c.nome)}</div>
+        <div class="meta">${c.produtos} produto${c.produtos === 1 ? "" : "s"} · ${c.entradas} recebimento${c.entradas === 1 ? "" : "s"} de ${brl(c.entradasValor)} · ${c.saidas} saída${c.saidas === 1 ? "" : "s"} de ${brl(c.saidasValor)}</div>
+        <div class="meta">${c.foraDoCmv ? "Fora do CMV: todo o histórico foi retirado do cálculo" : "Entra no CMV"}</div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;white-space:nowrap;">
+        <input type="checkbox" data-foracmv="${esc(c.id)}" ${c.foraDoCmv ? "checked" : ""} ${podeMexer ? "" : "disabled"}/>
+        <span class="subtle">fora do CMV</span></label>
+    </div>`
+    )
+    .join("");
+  return `
+    <div class="card" style="margin-bottom:16px;">
+      <div class="font-display" style="margin-bottom:6px;">Categorias no CMV</div>
+      ${resumo}
+      <div class="subtle" style="margin-bottom:10px;">
+        Marque o que é consumo da casa e não custo de prato (limpeza, descartáveis).
+        Os lançamentos que já existem são ajustados sozinhos.
+        ${podeMexer ? "" : "Só quem cadastra categorias pode mudar isso."}
+      </div>
+      ${linhas || `<div class="empty">Nenhuma categoria.</div>`}
+    </div>`;
+}
+
+function ligarCategoriasCmv() {
+  document.querySelectorAll("[data-foracmv]").forEach((caixa) =>
+    caixa.addEventListener("change", async () => {
+      const marcada = caixa.checked;
+      caixa.disabled = true;
+      try {
+        await api.put(`/api/categorias/${caixa.dataset.foracmv}`, { foraDoCmv: marcada });
+        toast(marcada ? "Categoria fora do CMV. Números recalculados." : "Categoria volta a entrar no CMV.");
+        await recarregar();
+        await carregar();
+      } catch (err) {
+        toast(err.message, "error");
+        caixa.checked = !marcada;
+        caixa.disabled = false;
+      }
+    })
+  );
+}
+
+/**
+ * Os atalhos são calculados a partir das SEMANAS que o servidor já mandou.
+ *
+ * Assim o navegador não precisa saber em que dia a semana fecha nem lidar com
+ * fuso — e "últimas 4 semanas" cai exatamente nas mesmas datas que o servidor
+ * usaria, em vez de quatro blocos de sete dias contados para trás a partir de
+ * hoje, que cortariam as semanas ao meio.
+ */
+function periodoDoAtalho(qual) {
+  const fechadas = semanas.filter((s) => s.ate <= new Date().toISOString().slice(0, 10));
+  if (fechadas.length === 0) return null;
+
+  if (qual === "semana") return { de: fechadas[0].de, ate: fechadas[0].ate };
+  if (qual === "4semanas" || qual === "12semanas") {
+    const quantas = qual === "4semanas" ? 4 : 12;
+    const bloco = fechadas.slice(0, quantas);
+    return { de: bloco[bloco.length - 1].de, ate: bloco[0].ate };
+  }
+  if (qual === "mes") {
+    const hoje = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    const mes = `${hoje.getFullYear()}-${p(hoje.getMonth() + 1)}`;
+    return {
+      de: `${mes}-01`,
+      ate: `${mes}-${p(new Date(hoje.getFullYear(), hoje.getMonth() + 1, 0).getDate())}`,
+    };
+  }
+  return null;
+}
+
+function ligarCabecalho() {
+  const ver = el("an_ver");
+  if (ver) {
+    ver.addEventListener("click", () => {
+      periodo = { de: el("an_de").value, ate: el("an_ate").value };
+      carregar();
+    });
+  }
+
+  document.querySelectorAll("[data-atalho]").forEach((botao) => {
+    botao.addEventListener("click", () => {
+      const novo = periodoDoAtalho(botao.dataset.atalho);
+      if (!novo) return;
+      periodo = novo;
+      carregar();
+    });
+  });
+
+  const excel = el("an_excel");
+  if (excel) excel.addEventListener("click", baixarExcel);
+
+  const atualizar = el("an_atualizar");
+  if (atualizar) atualizar.addEventListener("click", () => carregar());
+}
+
+/**
+ * Salva ao SAIR do campo, não a cada tecla.
+ *
+ * Salvar a cada tecla mandaria "5", "50", "500" ao servidor enquanto a pessoa
+ * digita 5000 — e cada um deles é um faturamento válido que sobrescreve o
+ * anterior. Se a conexão engasgar no meio, o mês fica gravado com um número pela
+ * metade e o CMV% do mês inteiro sai errado sem ninguém perceber.
+ */
+function ligarFaturamento() {
+  document.querySelectorAll(".fat-campo").forEach((campo) => {
+    campo.addEventListener("change", async () => {
+      const semanaId = campo.dataset.semana;
+      const bruto = campo.value.trim().replace(/\./g, "").replace(",", ".");
+      const msg = el("an_fatMsg");
+      try {
+        if (bruto === "") {
+          await api.del(`/api/relatorios/faturamento/${semanaId}`);
+        } else {
+          const valor = Number(bruto);
+          if (!Number.isFinite(valor) || valor < 0) {
+            msg.innerHTML = `<div class="msg error">Valor inválido nessa semana.</div>`;
+            return;
+          }
+          await api.put(`/api/relatorios/faturamento/${semanaId}`, { valor });
+        }
+        msg.innerHTML = "";
+        toast("Faturamento da semana salvo.");
+        carregar();
+      } catch (err) {
+        msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+      }
+    });
+  });
+}
+
+/**
+ * O download não pode ser um `<a href>` simples: a rota exige o token no
+ * cabeçalho e um link comum iria sem ele, levando 401. `baixarArquivo` já
+ * resolve isso — inclusive lendo o nome do arquivo que o servidor mandou, para
+ * a planilha chegar com o período no nome em vez de "download (3)".
+ */
+async function baixarExcel() {
+  const botao = el("an_excel");
+  botao.disabled = true;
+  botao.textContent = "gerando…";
+  try {
+    await baixarArquivo(`/api/relatorios/analise.xlsx?de=${periodo.de}&ate=${periodo.ate}`);
+    toast("Planilha baixada.");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    botao.disabled = false;
+    botao.textContent = "⬇ Baixar Excel";
+  }
+}
+
+export function render() {
+  if (!dados && !carregando) carregar();
+  else pintar();
+}

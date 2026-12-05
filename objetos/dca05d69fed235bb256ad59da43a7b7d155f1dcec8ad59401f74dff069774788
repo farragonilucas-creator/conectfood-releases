@@ -1,0 +1,254 @@
+/**
+ * CHEK.GO — checklist de abertura e fechamento, página própria do ConectFOOD.
+ *
+ * Fala só com /api/checklist. Quem marca é o servidor: a tela mostra o que ele
+ * devolve e não guarda nada por conta própria. Quem não pode marcar vê os itens
+ * apagados; quem não pode editar não vê o editor.
+ */
+
+import { api } from "../../js/api.js";
+import { el, esc, toast } from "../../js/util.js";
+
+const estado = {
+  usuario: null,
+  permissoes: [],
+  data: "",
+  modelos: [],
+  combos: [],
+  modeloEditado: null,
+  itensEditados: [],
+};
+
+const pode = (p) => estado.permissoes.includes(p);
+
+function hojeISO() {
+  // Dia da casa, no fuso do navegador: o servidor confere se a data tem formato válido.
+  const d = new Date();
+  const mes = String(d.getMonth() + 1).padStart(2, "0");
+  const dia = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${mes}-${dia}`;
+}
+
+function horaDe(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function mostrarAviso(texto) {
+  const alvo = el("aviso");
+  alvo.hidden = !texto;
+  alvo.textContent = texto || "";
+}
+
+/* -------------------------- O dia -------------------------- */
+
+async function carregarDia() {
+  const r = await api.get(`/api/checklist/dia?data=${encodeURIComponent(estado.data)}`);
+  estado.combos = r.combos;
+  desenharTurnos();
+}
+
+function desenharTurnos() {
+  const alvo = el("turnos");
+  alvo.innerHTML = estado.combos
+    .map((c) => {
+      const pct = c.total ? Math.round((c.feitos / c.total) * 100) : 0;
+      return `
+      <section class="turno ${c.concluido ? "concluido" : ""}" data-modelo="${esc(c.modeloId)}">
+        <h3>${esc(c.setorNome)} · ${esc(c.turnoNome)}</h3>
+        <div class="progresso">${c.feitos} de ${c.total}${c.concluido ? " · concluído ✓" : ""}</div>
+        <div class="barra"><span style="width:${pct}%"></span></div>
+        ${c.itens
+          .map(
+            (i) => `
+          <div class="item ${i.feito ? "feito" : ""}">
+            <input type="checkbox" id="${esc(i.id)}" data-setor="${esc(c.setor)}" data-turno="${esc(c.turno)}"
+              data-item="${esc(i.id)}" ${i.feito ? "checked" : ""} ${pode("checklist.marcar") ? "" : "disabled"}/>
+            <label for="${esc(i.id)}">${esc(i.texto)}
+              ${i.feito ? `<span class="quem">${esc(i.por)} · ${esc(horaDe(i.em))}</span>` : ""}
+            </label>
+          </div>`
+          )
+          .join("")}
+      </section>`;
+    })
+    .join("");
+
+  alvo.querySelectorAll("input[type=checkbox][data-item]").forEach((caixa) =>
+    caixa.addEventListener("change", () => marcar(caixa))
+  );
+}
+
+async function marcar(caixa) {
+  const feito = caixa.checked;
+  caixa.disabled = true;
+  try {
+    const atualizado = await api.post("/api/checklist/marcar", {
+      data: estado.data,
+      setor: caixa.dataset.setor,
+      turno: caixa.dataset.turno,
+      itemId: caixa.dataset.item,
+      feito,
+    });
+    estado.combos = estado.combos.map((c) =>
+      c.setor === atualizado.setor && c.turno === atualizado.turno ? atualizado : c
+    );
+    desenharTurnos();
+  } catch (err) {
+    caixa.checked = !feito;
+    caixa.disabled = false;
+    toast(err.message, "error");
+  }
+}
+
+/* -------------------------- O editor -------------------------- */
+
+async function carregarModelos() {
+  const r = await api.get("/api/checklist/modelos");
+  estado.modelos = r.modelos;
+  if (!estado.modeloEditado) estado.modeloEditado = r.modelos[0] ? r.modelos[0].id : null;
+  desenharEditor();
+}
+
+function modeloAtual() {
+  return estado.modelos.find((m) => m.id === estado.modeloEditado) || null;
+}
+
+function desenharEditor() {
+  const secao = el("editor");
+  secao.hidden = !pode("checklist.editar");
+  if (secao.hidden) return;
+
+  const seletor = el("modeloEditado");
+  seletor.innerHTML = estado.modelos
+    .map((m) => `<option value="${esc(m.id)}" ${m.id === estado.modeloEditado ? "selected" : ""}>${esc(rotuloModelo(m))}</option>`)
+    .join("");
+
+  const modelo = modeloAtual();
+  estado.itensEditados = modelo ? modelo.itens.map((i) => ({ id: i.id, texto: i.texto })) : [];
+  desenharItensEditados();
+}
+
+function rotuloModelo(m) {
+  const setores = { "bar-salao": "Bar e salão", cozinha: "Cozinha" };
+  const turnos = { abertura: "Abertura", fechamento: "Fechamento" };
+  return `${setores[m.setor] || m.setor} · ${turnos[m.turno] || m.turno}`;
+}
+
+function desenharItensEditados() {
+  el("itensEditados").innerHTML = estado.itensEditados
+    .map(
+      (i, n) => `
+    <li>
+      <button type="button" data-subir="${n}" ${n === 0 ? "disabled" : ""} title="Subir">↑</button>
+      <button type="button" data-descer="${n}" ${n === estado.itensEditados.length - 1 ? "disabled" : ""} title="Descer">↓</button>
+      <input type="text" maxlength="200" data-texto="${n}" value="${esc(i.texto)}"/>
+      <button type="button" data-remover="${n}" title="Remover">✕</button>
+    </li>`
+    )
+    .join("");
+
+  el("itensEditados").querySelectorAll("input[data-texto]").forEach((campo) =>
+    campo.addEventListener("input", () => { estado.itensEditados[Number(campo.dataset.texto)].texto = campo.value; })
+  );
+  el("itensEditados").querySelectorAll("[data-subir]").forEach((b) =>
+    b.addEventListener("click", () => mover(Number(b.dataset.subir), -1))
+  );
+  el("itensEditados").querySelectorAll("[data-descer]").forEach((b) =>
+    b.addEventListener("click", () => mover(Number(b.dataset.descer), 1))
+  );
+  el("itensEditados").querySelectorAll("[data-remover]").forEach((b) =>
+    b.addEventListener("click", () => {
+      estado.itensEditados.splice(Number(b.dataset.remover), 1);
+      desenharItensEditados();
+    })
+  );
+}
+
+function mover(n, direcao) {
+  const outro = n + direcao;
+  if (outro < 0 || outro >= estado.itensEditados.length) return;
+  [estado.itensEditados[n], estado.itensEditados[outro]] = [estado.itensEditados[outro], estado.itensEditados[n]];
+  desenharItensEditados();
+}
+
+async function salvarItens() {
+  const modelo = modeloAtual();
+  if (!modelo) return;
+  el("msgEditor").textContent = "Salvando…";
+  try {
+    await api.put(`/api/checklist/modelos/${encodeURIComponent(modelo.id)}`, {
+      itens: estado.itensEditados.map((i) => ({ id: i.id, texto: i.texto })),
+    });
+    el("msgEditor").textContent = "Itens salvos.";
+    await carregarModelos();
+    await carregarDia();
+  } catch (err) {
+    el("msgEditor").textContent = "";
+    toast(err.message, "error");
+  }
+}
+
+/* -------------------------- Arranque -------------------------- */
+
+async function iniciar() {
+  if (!sessionStorage.getItem("taggo.token")) {
+    location.href = "/";
+    return;
+  }
+
+  el("botaoVoltar").addEventListener("click", () => (location.href = "/"));
+  el("botaoSair").addEventListener("click", sair);
+  el("botaoNovoItem").addEventListener("click", () => {
+    if (estado.itensEditados.length >= 60) return toast("Um checklist tem no máximo 60 itens.", "error");
+    estado.itensEditados.push({ id: null, texto: "" });
+    desenharItensEditados();
+  });
+  el("botaoSalvarItens").addEventListener("click", salvarItens);
+  el("modeloEditado").addEventListener("change", (e) => {
+    estado.modeloEditado = e.target.value;
+    el("msgEditor").textContent = "";
+    desenharEditor();
+  });
+
+  let sessao;
+  try {
+    sessao = await api.get("/api/sessao");
+  } catch {
+    location.href = "/";
+    return;
+  }
+  estado.usuario = sessao.user;
+  estado.permissoes = sessao.user.permissoes || [];
+
+  if (!pode("checklist.ver")) {
+    mostrarAviso("Seu perfil não tem acesso ao checklist. Peça a quem administra o ConectFOOD para liberar.");
+    return;
+  }
+
+  estado.data = hojeISO();
+  el("dia").value = estado.data;
+  el("dia").addEventListener("change", async (e) => {
+    estado.data = e.target.value || hojeISO();
+    await carregarDia();
+  });
+
+  try {
+    await carregarModelos();
+    await carregarDia();
+  } catch (err) {
+    mostrarAviso(err.message);
+  }
+}
+
+async function sair() {
+  try {
+    await api.post("/api/logout");
+  } catch {
+    // a sessão local sai de qualquer jeito
+  }
+  sessionStorage.removeItem("taggo.token");
+  location.href = "/";
+}
+
+iniciar();

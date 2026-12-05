@@ -1,0 +1,668 @@
+"use strict";
+
+/**
+ * O EXCEL DO PERÍODO — a base inteira, aberta, para cruzar do jeito que quiser.
+ *
+ * A ideia aqui não é entregar relatório pronto. Relatório pronto responde as
+ * perguntas que eu imaginei; esta planilha existe para as que eu não imaginei.
+ * Por isso cada aba é uma TABELA LIMPA — uma linha por fato, uma coluna por
+ * informação, sem célula mesclada, sem subtotal no meio e sem linha em branco
+ * separando bloco. É feia de propósito: é assim que tabela dinâmica funciona.
+ *
+ * A regra que orienta as colunas: **tudo que dá para cruzar vira coluna.** Mês,
+ * destino, motivo, responsável, fornecedor e categoria já vêm prontos em cada
+ * linha, mesmo repetindo — porque a alternativa é a pessoa ter que fazer PROCV
+ * entre abas antes de conseguir a primeira resposta, e nesse ponto a maioria
+ * desiste.
+ *
+ * AS ABAS
+ *
+ *   CMV               a conta, com fórmula viva: trocar o faturamento recalcula
+ *   Resumo semanal    uma linha por semana — a unidade que a operação usa
+ *   Resumo mensal     o mesmo fechado por mês, somando as semanas
+ *   Movimentações     o livro inteiro — é daqui que sai qualquer cruzamento
+ *   Recebimentos      as notas, item a item
+ *   Etiquetas         cada unidade física, com nascimento e baixa
+ *   Contagens         o que foi conferido e o que faltou
+ *   Estoque final     a foto do último dia do período
+ *   Por produto       já somado, para a olhada rápida
+ */
+
+const xlsx = require("./xlsx");
+const analise = require("./analise");
+const fuso = require("./fuso");
+const { num } = require("./util");
+
+const E = xlsx.ESTILO;
+
+const dinheiro = (v) => ({ numero: num(v), estilo: E.dinheiro });
+const quantidade = (v) => ({ numero: num(v), estilo: E.quantidade });
+/**
+ * AS COLUNAS DE DATA SAEM NO RELÓGIO DA CASA.
+ *
+ * O Excel não guarda fuso — guarda um número e mostra o que ele diz. Passar o
+ * instante UTC direto exibia toda bipada da noite três horas adiantada, e no dia
+ * seguinte quando passava das 21h. Ver `relogioLocal` em src/fuso.js.
+ */
+const dataHora = (v) => (v ? { dataHora: fuso.relogioLocal(v) } : null);
+
+/**
+ * Campo que JÁ É um dia ("2026-08-10", como `dataRecebimento` e `validade`) não
+ * passa pela conversão: ele não tem hora para converter, e deslocá-lo três horas
+ * para trás o jogaria no dia anterior — que é o erro oposto e igualmente ruim.
+ */
+const SO_DATA = /^\d{4}-\d{2}-\d{2}$/;
+const data = (v) => (v ? { data: SO_DATA.test(String(v)) ? v : fuso.relogioLocal(v) } : null);
+
+/* ------------------------------ Aba do CMV ------------------------------ */
+
+/**
+ * A ÚNICA aba com fórmula, e ela é o motivo de a planilha existir em Excel em
+ * vez de PDF.
+ *
+ * O faturamento fica numa célula editável. Trocar aquele número recalcula o CMV%
+ * na hora — dá para testar "e se eu tivesse vendido 10% mais?" sem voltar ao
+ * sistema. Se o valor viesse calculado e congelado, a planilha seria uma foto, e
+ * uma foto não responde pergunta nenhuma.
+ */
+function abaDoCmv(relatorio) {
+  const c = relatorio.cmv;
+
+  /**
+   * As linhas da conta são numeradas AQUI, e não escritas à mão na fórmula.
+   *
+   * A primeira versão trazia `B6+B7-B8` fixo no texto e estava toda deslocada em
+   * uma linha, porque a aba ganhou cabeçalho depois. O erro não aparecia em
+   * lugar nenhum na hora de gerar: só ao abrir a planilha, com o CMV somando
+   * células vizinhas e devolvendo um número plausível. Fórmula que aponta para
+   * linha escrita à mão é uma armadilha esperando a próxima linha nova.
+   *
+   * `L(n)` devolve o número da linha na planilha para o índice n da lista abaixo:
+   * cabeçalho é a linha 1, então a primeira linha de dados é a 2.
+   */
+  const L = (indice) => indice + 2;
+  const ESTOQUE_INICIAL = L(5);
+  const COMPRAS = L(6);
+  const ESTOQUE_FINAL = L(7);
+  const LINHA_CMV = L(8);
+  const FATURAMENTO = L(11);
+  const PERDA = L(15);
+
+  const linhas = [
+    [{ texto: "PERÍODO", estilo: E.destaque }, "", ""],
+    ["De", data(relatorio.periodo.de), ""],
+    ["Até", data(relatorio.periodo.ate), ""],
+    ["", "", ""],
+    [{ texto: "A CONTA", estilo: E.destaque }, "", ""],
+    ["Estoque inicial", dinheiro(c.estoqueInicial), "o que já estava lá na véspera do período"],
+    ["( + ) Compras", dinheiro(c.compras), "só recebimento de nota; ajuste de contagem não é compra"],
+    ["( − ) Estoque final", dinheiro(c.estoqueFinal), "o que sobrou no último dia"],
+    [
+      { texto: "( = ) CMV", estilo: E.destaque },
+      {
+        formula: `B${ESTOQUE_INICIAL}+B${COMPRAS}-B${ESTOQUE_FINAL}`,
+        valor: num(c.cmv),
+        estilo: E.dinheiroForte,
+      },
+      "tudo que saiu do estoque, por qualquer motivo",
+    ],
+    ["", "", ""],
+    [{ texto: "SOBRE A VENDA", estilo: E.destaque }, "", ""],
+    [
+      "Faturamento do período",
+      { numero: num(c.faturamento), estilo: E.dinheiro },
+      "↖ TROQUE ESTE NÚMERO e o CMV % se ajusta sozinho",
+    ],
+    [
+      { texto: "CMV %", estilo: E.destaque },
+      {
+        formula: `IF(B${FATURAMENTO}=0,"",B${LINHA_CMV}/B${FATURAMENTO})`,
+        valor: c.cmvPorcento === null ? null : c.cmvPorcento / 100,
+        estilo: E.porcento,
+      },
+      "quanto de cada real vendido foi embora em mercadoria",
+    ],
+    ["", "", ""],
+    [{ texto: "QUANTO DISSO FOI DESPERDÍCIO", estilo: E.destaque }, "", ""],
+    [
+      "Perda e descarte",
+      dinheiro(c.perda),
+      "já está DENTRO do CMV acima — não subtraia, só serve para saber a causa",
+    ],
+    [
+      "% do CMV",
+      {
+        formula: `IF(B${LINHA_CMV}=0,"",B${PERDA}/B${LINHA_CMV})`,
+        valor: c.perdaPorcentoDoCmv === null ? null : c.perdaPorcentoDoCmv / 100,
+        estilo: E.porcento,
+      },
+      "",
+    ],
+    [
+      "% do faturamento",
+      {
+        formula: `IF(B${FATURAMENTO}=0,"",B${PERDA}/B${FATURAMENTO})`,
+        valor: c.perdaPorcentoDoFaturamento === null ? null : c.perdaPorcentoDoFaturamento / 100,
+        estilo: E.porcento,
+      },
+      "",
+    ],
+    ["", "", ""],
+    [{ texto: "A PERDA, POR MOTIVO", estilo: E.destaque }, "", ""],
+    ...c.perdaPorMotivo.map((p) => [p.motivo, dinheiro(p.valor), ""]),
+    ["", "", ""],
+    [{ texto: "COMPRAS DO PERÍODO, POR CATEGORIA", estilo: E.destaque }, "", ""],
+    ["Produtos (entram no CMV)", dinheiro(relatorio.comprasPorCategoria.dentroDoCmv), ""],
+    ["Fora do CMV (embalagens, limpeza)", dinheiro(relatorio.comprasPorCategoria.foraDoCmv), "não entram no CMV; ficam aqui só para saber quanto foi"],
+    ...relatorio.comprasPorCategoria.categorias.map((k) => [
+      `${k.categoria}${k.foraDoCmv ? " (fora do CMV)" : ""}`,
+      dinheiro(k.valor),
+      "",
+    ]),
+    ["", "", ""],
+    [
+      { texto: "COMO LER", estilo: E.destaque },
+      "",
+      "",
+    ],
+    [
+      "",
+      "",
+      "O CMV mede o buraco, não o caminho: não depende de a equipe ter registrado cada saída direito.",
+    ],
+    [
+      "",
+      "",
+      "Porcionar não mexe no CMV — o valor da peça vai inteiro para as porções, o estoque muda de forma e não de valor.",
+    ],
+    [
+      "",
+      "",
+      "Perda faz o CMV % subir, e é para fazer mesmo: comida no lixo custou e não vendeu.",
+    ],
+    [
+      "",
+      "",
+      "O estoque vem das etiquetas ativas em cada data. O que não estiver etiquetado vale zero aqui.",
+    ],
+  ];
+
+  return {
+    nome: "CMV",
+    colunas: [
+      { nome: "Item", largura: 26 },
+      { nome: "Valor", largura: 16 },
+      { nome: "Observação", largura: 74 },
+    ],
+    linhas,
+    filtro: false,
+  };
+}
+
+/* --------------------------- Resumo semanal --------------------------- */
+
+/**
+ * A aba que a operação usa toda semana.
+ *
+ * Vem ANTES da mensal porque é a que se olha primeiro: a contagem é semanal, o
+ * CMV semanal chega três dias depois do fechamento e ainda dá tempo de mudar
+ * compra, porção ou processo dentro do mês. O mensal fecha sempre atrasado.
+ *
+ * A coluna "Contagem" marca as semanas em que o estoque foi conferido de
+ * verdade. O CMV não depende dela — o estoque das pontas vem das etiquetas — mas
+ * semana conferida é semana em que o etiquetado foi comparado com a prateleira.
+ */
+function abaSemanal(relatorio) {
+  return {
+    nome: "Resumo semanal",
+    colunas: [
+      { nome: "Semana", largura: 18 },
+      { nome: "Fecha em", largura: 12 },
+      { nome: "Mês", largura: 10 },
+      { nome: "Estoque inicial", largura: 15 },
+      { nome: "Compras", largura: 14 },
+      { nome: "Estoque final", largura: 15 },
+      { nome: "CMV", largura: 14 },
+      { nome: "Faturamento", largura: 15 },
+      { nome: "CMV %", largura: 10 },
+      { nome: "Perdas", largura: 14 },
+      { nome: "Contagem", largura: 11 },
+    ],
+    linhas: (relatorio.porSemana || []).map((s, i) => {
+      const linha = i + 2;
+      return [
+        s.rotulo,
+        data(s.ate),
+        s.mes,
+        dinheiro(s.estoqueInicial),
+        dinheiro(s.compras),
+        dinheiro(s.estoqueFinal),
+        dinheiro(s.cmv),
+        s.faturamento === null || s.faturamento === undefined ? null : dinheiro(s.faturamento),
+        /**
+         * Fórmula, e não o número pronto: trocar o faturamento de uma semana
+         * recalcula o CMV% dela na hora. É o mesmo motivo da aba do CMV — uma
+         * planilha que só mostra resultado congelado não responde "e se".
+         */
+        {
+          formula: `IF(H${linha}="","",G${linha}/H${linha})`,
+          valor: s.cmvPorcento === null || s.cmvPorcento === undefined ? null : s.cmvPorcento / 100,
+          estilo: E.porcento,
+        },
+        dinheiro(s.perda),
+        s.conferida ? "sim" : "não",
+      ];
+    }),
+  };
+}
+
+/* --------------------------- Resumo mensal --------------------------- */
+
+function abaMensal(relatorio) {
+  return {
+    nome: "Resumo mensal",
+    colunas: [
+      { nome: "Mês", largura: 10 },
+      { nome: "Estoque inicial", largura: 15 },
+      { nome: "Compras", largura: 14 },
+      { nome: "Estoque final", largura: 15 },
+      { nome: "CMV", largura: 14 },
+      { nome: "Faturamento", largura: 15 },
+      { nome: "CMV %", largura: 10 },
+      { nome: "Saídas (livro)", largura: 15 },
+      { nome: "Perdas", largura: 14 },
+    ],
+    linhas: relatorio.porMes.map((m) => [
+      m.mes,
+      dinheiro(m.estoqueInicial),
+      dinheiro(m.compras),
+      dinheiro(m.estoqueFinal),
+      dinheiro(m.cmv),
+      m.faturamento === null || m.faturamento === undefined ? null : dinheiro(m.faturamento),
+      m.cmvPorcento === null || m.cmvPorcento === undefined
+        ? null
+        : { numero: m.cmvPorcento / 100, estilo: E.porcento },
+      dinheiro(m.saidas),
+      dinheiro(m.perdas),
+    ]),
+  };
+}
+
+/* --------------------------- Movimentações --------------------------- */
+
+/**
+ * A aba principal. Todo cruzamento que o usuário quiser sai daqui.
+ *
+ * "Mês" e "Destino" são colunas calculadas que existem só para a tabela dinâmica
+ * não precisar de fórmula auxiliar. Repetem informação que já está em outras
+ * colunas, e isso é intencional: numa tabela para análise, redundância que evita
+ * um passo manual é barata.
+ */
+function abaMovimentacoes(base, relatorio, produtosPorId) {
+  const doPeriodo = (base.movimentacoes || []).filter((m) => {
+    const t = new Date(m.criadoEm).getTime();
+    return (
+      Number.isFinite(t) &&
+      t >= new Date(relatorio.periodo.de).getTime() &&
+      t <= new Date(relatorio.periodo.ate).getTime()
+    );
+  });
+
+  return {
+    nome: "Movimentações",
+    colunas: [
+      { nome: "Data", largura: 17 },
+      { nome: "Mês", largura: 9 },
+      { nome: "Tipo", largura: 10 },
+      { nome: "Destino", largura: 24 },
+      { nome: "Produto", largura: 30 },
+      { nome: "Categoria", largura: 18 },
+      { nome: "Unid.", largura: 7 },
+      { nome: "Quantidade", largura: 13 },
+      { nome: "Custo unit.", largura: 13 },
+      { nome: "Valor", largura: 14 },
+      { nome: "Motivo", largura: 42 },
+      { nome: "Origem", largura: 18 },
+      { nome: "Responsável", largura: 22 },
+      { nome: "Estoque antes", largura: 13 },
+      { nome: "Estoque depois", largura: 14 },
+      { nome: "ID do movimento", largura: 14 },
+      { nome: "ID de origem", largura: 14 },
+    ],
+    linhas: doPeriodo
+      .slice()
+      .sort((a, b) => String(a.criadoEm).localeCompare(String(b.criadoEm)))
+      .map((m) => {
+        const produto = produtosPorId.get(m.productId);
+        const destino = m.tipo === "saida" ? analise.destinoDa(m).nome : "";
+        return [
+          dataHora(m.criadoEm),
+          fuso.mes(m.criadoEm),
+          m.tipo,
+          destino,
+          m.productNome,
+          produto ? produto.categoria || "" : "",
+          m.unidade,
+          quantidade(m.quantidade),
+          dinheiro(m.custoUnitario),
+          dinheiro(m.valor),
+          m.motivo,
+          m.origemTipo,
+          m.responsavel,
+          quantidade(m.estoqueAntes),
+          quantidade(m.estoqueDepois),
+          m.id,
+          m.origemId,
+        ];
+      }),
+  };
+}
+
+/* --------------------------- Recebimentos --------------------------- */
+
+/**
+ * Uma linha por ITEM recebido.
+ *
+ * E é assim que o registro já nasce: no Tag.go, cada item de uma nota é um
+ * recebimento próprio, ligado aos irmãos por `loteRecebimento`. Não existe um
+ * documento "nota" com uma lista de itens dentro. A primeira versão desta aba
+ * procurava `rec.itens` e saía sempre vazia, sem erro nenhum — o tipo de defeito
+ * que passa despercebido porque uma planilha sem linhas parece um mês parado.
+ */
+function abaRecebimentos(base, relatorio) {
+  const linhas = [];
+  for (const rec of base.recebimentos || []) {
+    const quando = rec.createdAt || rec.criadoEm || rec.dataRecebimento;
+    const t = new Date(quando).getTime();
+    if (
+      !Number.isFinite(t) ||
+      t < new Date(relatorio.periodo.de).getTime() ||
+      t > new Date(relatorio.periodo.ate).getTime()
+    ) {
+      continue;
+    }
+    linhas.push([
+      data(rec.dataRecebimento),
+      String(rec.dataRecebimento || "").slice(0, 7),
+      rec.numeroNF || "",
+      rec.fornecedor || "",
+      rec.productNome || "",
+      rec.unidade || "",
+      quantidade(rec.quantidade),
+      dinheiro(rec.custoUnitario),
+      dinheiro(rec.valorNF),
+      rec.temperatura === null || rec.temperatura === undefined
+        ? null
+        : { numero: num(rec.temperatura), estilo: E.quantidade },
+      /** O custo médio DEPOIS da entrada: é como o preço novo mexeu na média. */
+      dinheiro(rec.custoMedioApos),
+      rec.responsavel || "",
+      rec.loteRecebimento || "",
+      rec.id,
+    ]);
+  }
+
+  return {
+    nome: "Recebimentos",
+    colunas: [
+      { nome: "Data", largura: 12 },
+      { nome: "Mês", largura: 9 },
+      { nome: "Nota", largura: 14 },
+      { nome: "Fornecedor", largura: 26 },
+      { nome: "Produto", largura: 30 },
+      { nome: "Unid.", largura: 7 },
+      { nome: "Quantidade", largura: 13 },
+      { nome: "Custo unit.", largura: 13 },
+      { nome: "Valor da NF", largura: 14 },
+      { nome: "Temp. °C", largura: 10 },
+      { nome: "Custo médio após", largura: 15 },
+      { nome: "Responsável", largura: 22 },
+      { nome: "Lote da nota", largura: 14 },
+      { nome: "ID", largura: 14 },
+    ],
+    linhas,
+  };
+}
+
+/* --------------------------- Etiquetas --------------------------- */
+
+/**
+ * Cada unidade física que existiu no período — nasceu, viveu, saiu.
+ *
+ * "Dias em estoque" está aqui porque é a coluna que ninguém pensa em pedir e
+ * todo mundo usa depois: ela mostra o que fica parado. Produto que entra e sai
+ * no mesmo dia e produto que passa três semanas na prateleira têm o mesmo custo
+ * na nota e efeitos muito diferentes no caixa.
+ */
+function abaEtiquetas(base, relatorio) {
+  const ate = new Date(relatorio.periodo.ate).getTime();
+  const de = new Date(relatorio.periodo.de).getTime();
+
+  const doPeriodo = (base.etiquetas || []).filter((e) => {
+    // createdAt na etiqueta, criadoEm nas movimentações — ver o comentário em src/cmv.js
+    const nasceu = new Date(e.createdAt || e.criadoEm).getTime();
+    const saiu = e.baixaEm ? new Date(e.baixaEm).getTime() : null;
+    if (!Number.isFinite(nasceu)) return false;
+    // Existiu em algum momento do período: nasceu antes do fim E saiu depois do início
+    return nasceu <= ate && (saiu === null || saiu >= de);
+  });
+
+  return {
+    nome: "Etiquetas",
+    colunas: [
+      { nome: "Código", largura: 13 },
+      { nome: "Criada em", largura: 17 },
+      { nome: "Mês de entrada", largura: 13 },
+      { nome: "Produto", largura: 30 },
+      /** O tamanho da porção vai em COLUNA, não colado no nome — assim dá para
+       *  somar por produto e por tamanho na mesma tabela dinâmica. */
+      { nome: "Tamanho", largura: 14 },
+      { nome: "Categoria", largura: 18 },
+      { nome: "Tipo", largura: 12 },
+      { nome: "Unid.", largura: 7 },
+      { nome: "Quantidade", largura: 13 },
+      { nome: "Custo unit.", largura: 13 },
+      { nome: "Valor", largura: 14 },
+      { nome: "Validade", largura: 12 },
+      { nome: "Lote", largura: 16 },
+      { nome: "Fornecedor", largura: 24 },
+      { nome: "Temp. receb. °C", largura: 13 },
+      { nome: "Situação", largura: 14 },
+      { nome: "Saiu em", largura: 17 },
+      { nome: "Mês de saída", largura: 13 },
+      { nome: "Motivo da saída", largura: 22 },
+      { nome: "Saiu por onde", largura: 16 },
+      { nome: "Quem deu baixa", largura: 22 },
+      { nome: "Matrícula", largura: 10 },
+      { nome: "Conta como perda", largura: 15 },
+      { nome: "Dias em estoque", largura: 14 },
+      { nome: "Etiqueta mãe", largura: 13 },
+    ],
+    linhas: doPeriodo
+      .slice()
+      .sort((a, b) => String(a.createdAt || a.criadoEm).localeCompare(String(b.createdAt || b.criadoEm)))
+      .map((e) => {
+        const nascimento = e.createdAt || e.criadoEm;
+        const nasceu = new Date(nascimento).getTime();
+        const fim = e.baixaEm ? new Date(e.baixaEm).getTime() : Date.now();
+        const dias = Math.max(0, Math.round((fim - nasceu) / 86400000));
+        return [
+          e.id,
+          dataHora(nascimento),
+          fuso.mes(nascimento),
+          e.productNome,
+          e.porcaoNome || "",
+          e.categoria || "",
+          e.tipo || "",
+          e.unidade || "",
+          quantidade(e.pesoQuantidade),
+          dinheiro(e.custoUnitario),
+          dinheiro(e.valorEtiqueta),
+          data(e.validade),
+          e.lote || "",
+          e.fornecedor || "",
+          e.temperatura === null || e.temperatura === undefined
+            ? null
+            : { numero: num(e.temperatura), estilo: E.quantidade },
+          e.baixaEm ? "Baixada" : "Em circulação",
+          dataHora(e.baixaEm),
+          e.baixaEm ? fuso.mes(e.baixaEm) : "",
+          e.baixaMotivoNome || e.baixaMotivo || "",
+          e.baixaOrigem || "",
+          e.baixaPor || "",
+          e.baixaMatricula || "",
+          e.baixaContaComoPerda ? "sim" : "não",
+          { numero: dias },
+          e.paiId || "",
+        ];
+      }),
+  };
+}
+
+/* --------------------------- Contagens --------------------------- */
+
+function abaContagens(base, relatorio) {
+  const linhas = [];
+  for (const cont of base.contagens || []) {
+    const t = new Date(cont.createdAt || cont.criadoEm || cont.data).getTime();
+    if (
+      !Number.isFinite(t) ||
+      t < new Date(relatorio.periodo.de).getTime() ||
+      t > new Date(relatorio.periodo.ate).getTime()
+    ) {
+      continue;
+    }
+    for (const item of cont.itens || []) {
+      linhas.push([
+        dataHora(cont.createdAt || cont.criadoEm || cont.data),
+        fuso.mes(cont.createdAt || cont.criadoEm || cont.data),
+        cont.tipo || "por-produto",
+        item.productNome,
+        item.unidade || "",
+        quantidade(item.estoqueSistema),
+        quantidade(item.contado),
+        quantidade(item.diferenca),
+        dinheiro(item.valorDiferenca),
+        cont.responsavel,
+        cont.id,
+      ]);
+    }
+  }
+
+  return {
+    nome: "Contagens",
+    colunas: [
+      { nome: "Data", largura: 17 },
+      { nome: "Mês", largura: 9 },
+      { nome: "Tipo", largura: 14 },
+      { nome: "Produto", largura: 30 },
+      { nome: "Unid.", largura: 7 },
+      { nome: "No sistema", largura: 13 },
+      { nome: "Contado", largura: 13 },
+      { nome: "Diferença", largura: 13 },
+      { nome: "Diferença R$", largura: 14 },
+      { nome: "Responsável", largura: 22 },
+      { nome: "ID", largura: 14 },
+    ],
+    linhas,
+  };
+}
+
+/* --------------------------- Fotos e resumos --------------------------- */
+
+function abaEstoqueFinal(relatorio) {
+  const foto = relatorio.cmv.detalhe.final;
+  return {
+    nome: "Estoque final",
+    colunas: [
+      { nome: "Produto", largura: 32 },
+      { nome: "Unid.", largura: 7 },
+      { nome: "Quantidade", largura: 14 },
+      { nome: "Valor", largura: 15 },
+      { nome: "Etiquetas", largura: 11 },
+    ],
+    linhas: foto.porProduto.map((p) => [
+      p.productNome,
+      p.unidade,
+      quantidade(p.quantidade),
+      dinheiro(p.valor),
+      { numero: p.etiquetas },
+    ]),
+  };
+}
+
+function abaPorProduto(relatorio) {
+  return {
+    nome: "Por produto",
+    colunas: [
+      { nome: "Produto", largura: 32 },
+      { nome: "Unid.", largura: 7 },
+      { nome: "Comprado R$", largura: 15 },
+      { nome: "Comprado qtd", largura: 14 },
+      { nome: "Saiu R$", largura: 15 },
+      { nome: "Saiu qtd", largura: 14 },
+      { nome: "Perdido R$", largura: 15 },
+      { nome: "Perdido qtd", largura: 14 },
+      { nome: "% perdido", largura: 11 },
+    ],
+    linhas: relatorio.produtos.map((p, i) => {
+      const linha = i + 2;
+      return [
+        p.produto,
+        p.unidade,
+        dinheiro(p.comprado),
+        quantidade(p.compradoQtd),
+        dinheiro(p.saiu),
+        quantidade(p.saiuQtd),
+        dinheiro(p.perdido),
+        quantidade(p.perdidoQtd),
+        { formula: `IF(E${linha}=0,"",G${linha}/E${linha})`, valor: p.saiu > 0 ? p.perdido / p.saiu : null, estilo: E.porcento },
+      ];
+    }),
+  };
+}
+
+function abaFornecedores(relatorio) {
+  return {
+    nome: "Por fornecedor",
+    colunas: [
+      { nome: "Fornecedor", largura: 32 },
+      { nome: "Comprado R$", largura: 16 },
+      { nome: "Notas", largura: 10 },
+      { nome: "Itens", largura: 10 },
+    ],
+    linhas: relatorio.fornecedores.map((f) => [
+      f.fornecedor,
+      dinheiro(f.valor),
+      { numero: f.notas },
+      { numero: f.itens },
+    ]),
+  };
+}
+
+/* ------------------------------ Montagem ------------------------------ */
+
+function montar({ base, de, ate, faturamento = null, diaDaContagem }) {
+  const relatorio = analise.montar({ base, de, ate, faturamento, diaDaContagem });
+  const produtosPorId = new Map((base.produtos || []).map((p) => [p.id, p]));
+
+  return xlsx.montar([
+    abaDoCmv(relatorio),
+    abaSemanal(relatorio),
+    abaMensal(relatorio),
+    abaMovimentacoes(base, relatorio, produtosPorId),
+    abaRecebimentos(base, relatorio),
+    abaEtiquetas(base, relatorio),
+    abaContagens(base, relatorio),
+    abaEstoqueFinal(relatorio),
+    abaPorProduto(relatorio),
+    abaFornecedores(relatorio),
+  ]);
+}
+
+/** `taggo-analise-2026-07-01-a-2026-07-31.xlsx` — ordenável por nome na pasta. */
+function nomeDoArquivo(de, ate) {
+  return `taggo-analise-${String(de).slice(0, 10)}-a-${String(ate).slice(0, 10)}.xlsx`;
+}
+
+module.exports = { montar, nomeDoArquivo };

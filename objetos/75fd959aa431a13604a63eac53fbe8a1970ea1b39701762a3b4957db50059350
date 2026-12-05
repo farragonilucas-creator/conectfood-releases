@@ -1,0 +1,310 @@
+'use strict';
+/* fin.go — RATEIO e NOTA FISCAL PARA PAGAMENTO
+   ------------------------------------------------------------
+   Duas coisas que andam juntas:
+
+   1. Rateio: qualquer lançamento pode dividir o valor entre centros de custo
+      (e categorias), por valor, por porcentagem ou — vindo de uma NF — item a
+      item. As contas ficam em logica.js (L.partes, L.distribuir,
+      L.montarRateio); os relatórios leem L.partes e já respeitam o rateio.
+
+   2. "Lançar para pagamento": a NF vira contas a pagar com as parcelas das
+      duplicatas do XML, a forma de pagamento escolhida (boleto, boleto não
+      registrado, Pix, cartão...) e o rateio. O fin.go lembra, por fornecedor e
+      por código de item, para onde cada item foi — na próxima nota do mesmo
+      fornecedor, os itens já vêm classificados.
+
+   Este arquivo é carregado depois do app.js e usa as funções dele (DB, A,
+   abrirModal, opcoesCategorias...). Fica separado para o app.js não crescer
+   mais, e porque a política de segurança não roda script dentro do HTML. */
+
+let RT = null;   // o rateio aberto na tela (do lançamento ou da NF)
+let PNF = null;  // a NF sendo lançada para pagamento
+
+/* ============================== RATEIO ============================== */
+
+function rtIniciarLanc(l) {
+  RT = {
+    contexto: 'lanc', tipo: l.tipo, modo: 'valor', itens: null,
+    ativo: !!(l.rateio && l.rateio.length),
+    linhas: (l.rateio || []).map(x => ({ centroId: x.centroId || '', categoriaId: x.categoriaId || '', v: x.valor })),
+  };
+  rtRender();
+}
+const rtTotal = () => (RT.contexto === 'lanc' ? L.r2(val('m-valor')) : L.r2(RT.total));
+const rtBox = () => document.getElementById(RT.contexto === 'lanc' ? 'rt-area' : 'rt-box');
+const selCentro = (sel, attrs) => `<select ${attrs}>${opcoesCentros(sel)}</select>`;
+const selCat = (sel, attrs) => `<select ${attrs}><option value="">Categoria…</option>${opcoesCategorias(RT.tipo, sel)}</select>`;
+
+function rtRender() {
+  const box = rtBox(); if (!box || !RT) return;
+  const travar = on => ['m-cat', 'm-centro'].forEach(id => { const e = document.getElementById(id); if (e) { e.disabled = on; e.title = on ? 'O rateio abaixo decide categoria e centro' : ''; } });
+  if (RT.contexto === 'lanc') travar(RT.ativo);
+  if (!RT.ativo) { box.innerHTML = `<button class="btn link" data-a="rtAbrir">+ Ratear entre centros de custo ou categorias</button>`; return; }
+
+  const modos = [
+    ...(RT.contexto === 'nf' ? [['um', 'Tudo num centro']] : []),
+    ['valor', 'Por valor (R$)'], ['pct', 'Por porcentagem'],
+    ...(RT.itens && RT.itens.length ? [['itens', 'Por item da nota']] : []),
+  ];
+  let corpo = '';
+  if (RT.modo === 'um') {
+    corpo = `<div class="form"><label>Categoria${selCat(RT.um.categoriaId, 'id="rt-um-cat" data-i="rtu" data-k="categoriaId"')}</label><label>Centro de custo${selCentro(RT.um.centroId, 'id="rt-um-centro" data-i="rtu" data-k="centroId"')}</label></div>`;
+  } else if (RT.modo === 'itens') {
+    corpo = `<div class="linha" style="gap:6px;flex-wrap:wrap;margin-bottom:8px"><span class="muted" style="font-size:12px">Para os marcados:</span>${selCat('', 'id="rt-todos-cat"')}${selCentro('', 'id="rt-todos-centro"')}<button class="btn mini" data-a="rtTodos">Aplicar</button><button class="btn mini link" data-a="rtMarcarTodos">Marcar todos</button></div>
+    <div class="tabela" style="max-height:300px;overflow:auto"><table style="min-width:0;width:100%"><thead><tr><th style="width:24px"></th><th>Item</th><th class="n">Qtd</th><th class="n">Custo</th><th>Categoria</th><th>Centro</th></tr></thead><tbody>${RT.itens.map((it, i) => `<tr><td><input type="checkbox" data-i="rtm" data-ix="${i}" ${it._marcado ? 'checked' : ''} aria-label="Marcar item"></td><td>${esc(it.descricao)}<div class="muted" style="font-size:11px">${esc(it.codigo || '')}${it._lembrado ? ' · classificação lembrada' : ''}</div></td><td class="n">${esc(String(it.quantidade || ''))} ${esc(it.unidade || '')}</td><td class="n">${R(L.valorItemNf(it))}</td><td>${selCat(it.categoriaId, `data-i="rti" data-k="categoriaId" data-ix="${i}" style="max-width:210px"`)}</td><td>${selCentro(it.centroId, `data-i="rti" data-k="centroId" data-ix="${i}" style="max-width:150px"`)}</td></tr>`).join('')}</tbody></table></div>`;
+  } else {
+    if (!RT.linhas.length) RT.linhas = [{ centroId: '', categoriaId: '', v: '' }, { centroId: '', categoriaId: '', v: '' }];
+    corpo = `<div class="tabela"><table style="min-width:0"><thead><tr><th>Centro de custo</th><th>Categoria</th><th class="n">${RT.modo === 'pct' ? '%' : 'R$'}</th><th></th></tr></thead><tbody>${RT.linhas.map((x, i) => `<tr><td>${selCentro(x.centroId, `data-i="rt" data-k="centroId" data-ix="${i}"`)}</td><td>${selCat(x.categoriaId, `data-i="rt" data-k="categoriaId" data-ix="${i}"`)}</td><td class="n"><input type="number" step="0.01" min="0" style="width:110px" value="${x.v}" data-i="rt" data-k="v" data-ix="${i}"></td><td><button class="btn mini" data-a="rtDel" data-ix="${i}" aria-label="Tirar linha">×</button></td></tr>`).join('')}</tbody></table></div><button class="btn mini" data-a="rtAdd" style="margin-top:6px">+ Linha</button>`;
+  }
+  box.innerHTML = `<div class="card" style="padding:12px;margin-top:4px"><div class="linha" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px"><div class="chips">${modos.map(([k, n]) => `<button class="chip" data-a="rtModo" data-val="${k}" aria-pressed="${RT.modo === k}">${n}</button>`).join('')}</div>${RT.contexto === 'lanc' ? '<button class="btn mini link" data-a="rtFechar">Desfazer rateio</button>' : ''}</div>${corpo}<div id="rt-resumo" class="muted" style="font-size:13px;margin-top:8px"></div></div>`;
+  rtResumo();
+}
+
+/** Lê o rateio da tela para um total. Devolve { ok, rateio, categoriaPrincipal, centroPrincipal } ou { ok:false, erro }. */
+function lerRateio(total) {
+  total = L.r2(total);
+  if (!(total > 0)) return { ok: false, erro: 'Informe o valor antes de ratear.' };
+  let rateio;
+  if (RT.modo === 'um') {
+    if (!RT.um.categoriaId) return { ok: false, erro: 'Escolha a categoria.' };
+    rateio = [{ centroId: RT.um.centroId || '', categoriaId: RT.um.categoriaId, valor: total }];
+  } else if (RT.modo === 'itens') {
+    const sem = RT.itens.filter(it => !it.categoriaId);
+    if (sem.length) return { ok: false, erro: `${sem.length} item(ns) sem categoria. Classifique todos (dá para marcar vários e aplicar de uma vez).` };
+    rateio = L.montarRateio(total, RT.itens.map(it => ({ centroId: it.centroId, categoriaId: it.categoriaId, peso: L.valorItemNf(it) || 0.0001 })));
+  } else {
+    const ls = RT.linhas.filter(x => Number(x.v) > 0);
+    if (!ls.length) return { ok: false, erro: 'Preencha pelo menos uma linha do rateio.' };
+    if (ls.some(x => !x.categoriaId)) return { ok: false, erro: 'Toda linha do rateio precisa de categoria.' };
+    const soma = L.r2(ls.reduce((s, x) => s + Number(x.v), 0));
+    if (RT.modo === 'pct') {
+      if (Math.abs(soma - 100) > 0.01) return { ok: false, erro: `As porcentagens somam ${soma}%: precisam somar 100%.` };
+      const v = L.distribuir(total, ls.map(x => Number(x.v)));
+      rateio = ls.map((x, i) => ({ centroId: x.centroId || '', categoriaId: x.categoriaId, valor: v[i] }));
+    } else {
+      if (Math.abs(soma - total) > 0.009) return { ok: false, erro: `O rateio soma ${R(soma)}, mas o total é ${R(total)}. Falta(m) ${R(L.r2(total - soma))}.` };
+      rateio = ls.map(x => ({ centroId: x.centroId || '', categoriaId: x.categoriaId, valor: L.r2(Number(x.v)) }));
+    }
+    rateio = L.montarRateio(total, rateio.map(x => ({ centroId: x.centroId, categoriaId: x.categoriaId, peso: x.valor })));
+  }
+  const maior = rateio.slice().sort((a, b) => b.valor - a.valor)[0];
+  return { ok: true, rateio, categoriaPrincipal: maior.categoriaId, centroPrincipal: maior.centroId || '' };
+}
+
+function rtResumo() {
+  const el = document.getElementById('rt-resumo'); if (!el || !RT) return;
+  const total = rtTotal();
+  if (RT.modo === 'valor' || RT.modo === 'pct') {
+    const soma = L.r2(RT.linhas.reduce((s, x) => s + (Number(x.v) || 0), 0));
+    const alvo = RT.modo === 'pct' ? 100 : total, falta = L.r2(alvo - soma);
+    const fmt = v => (RT.modo === 'pct' ? `${v}%` : R(v));
+    el.innerHTML = Math.abs(falta) < 0.01 ? `<span class="pos">Fechou: ${fmt(soma)} de ${fmt(alvo)}.</span>` : `Distribuído ${fmt(soma)} de ${fmt(alvo)} — ${falta > 0 ? 'faltam' : 'sobram'} <b>${fmt(Math.abs(falta))}</b>.`;
+    return;
+  }
+  const r = lerRateio(total);
+  if (!r.ok) { el.innerHTML = esc(r.erro); return; }
+  const porCentro = {};
+  for (const x of r.rateio) porCentro[x.centroId] = L.r2((porCentro[x.centroId] || 0) + x.valor);
+  el.innerHTML = 'Fica assim: ' + Object.entries(porCentro).map(([c, v]) => `<b>${esc(c ? (DB.centros.find(x => x.id === c) || {}).nome || c : 'Sem centro')}</b> ${R(v)}`).join(' · ');
+}
+
+function rtCampo(el) {
+  const k = el.dataset.i, ix = Number(el.dataset.ix), campo = el.dataset.k;
+  if (k === 'rt' && RT.linhas[ix]) RT.linhas[ix][campo] = campo === 'v' ? el.value : el.value;
+  else if (k === 'rti' && RT.itens[ix]) { RT.itens[ix][campo] = el.value; RT.itens[ix]._lembrado = false; }
+  else if (k === 'rtu') RT.um[campo] = el.value;
+  else if (k === 'rtm' && RT.itens[ix]) RT.itens[ix]._marcado = el.checked;
+  else if (k === 'pnp' && PNF && PNF.parcelas[ix]) PNF.parcelas[ix][campo] = campo === 'valor' ? el.value : el.value;
+  if (k === 'pnp') pnResumo(); else rtResumo();
+}
+document.addEventListener('input', ev => {
+  const el = ev.target; if (!RT) return;
+  if (el.dataset && ['rt', 'pnp'].includes(el.dataset.i) && el.tagName === 'INPUT') rtCampo(el);
+  if (el.id === 'm-valor' && RT.ativo && RT.contexto === 'lanc') rtResumo();
+});
+document.addEventListener('change', ev => {
+  const el = ev.target; if (!RT || !el.dataset) return;
+  if (['rt', 'rti', 'rtu', 'rtm', 'pnp'].includes(el.dataset.i)) rtCampo(el);
+});
+
+/* ======================= NOTA FISCAL → PAGAMENTO ======================= */
+
+const lancamentosDaNf = ch => DB.lancamentos.filter(l => l.origem && l.origem.sistema === 'nfe' && l.origem.chave === ch);
+
+function botaoPagarNf(n) {
+  if (!DB || n.situacao === 'cancelada') return '';
+  const ls = lancamentosDaNf(n.chave);
+  return ls.length
+    ? `<button class="btn" data-a="nfVerLanc" data-ch="${n.chave}">Já lançada: ${ls.length} parcela(s)</button>`
+    : `<button class="btn rec" data-a="nfPagar" data-ch="${n.chave}">Lançar para pagamento</button>`;
+}
+
+function memoriaNf() { DB.config.memoriaNf = DB.config.memoriaNf || {}; return DB.config.memoriaNf; }
+
+async function modalPagarNf(ch) {
+  let n; try { n = await api('/api/fin/nfe/' + ch); } catch (e) { n = NOTAS.find(x => x.chave === ch); if (!n) return toast(e.message); }
+  if (n.situacao === 'cancelada') return toast('Esta nota está cancelada: nota cancelada não se paga.');
+  if (lancamentosDaNf(ch).length) return toast('Esta nota já foi lançada para pagamento. Use "Já lançada" para ver as parcelas.');
+
+  const cnpj = L.soDigitos(n.emitenteCnpj);
+  const pe = DB.pessoas.find(p => cnpj && L.soDigitos(p.doc) === cnpj);
+  const catPadrao = (pe && (pe.categorias || {}).despesa) || '';
+  const centroPadrao = (pe && pe.centroPadrao) || '';
+  const mem = memoriaNf();
+  const itens = (n.itens || []).map(it => {
+    const m = mem[cnpj + '|' + (it.codigo || it.descricao)];
+    return Object.assign({}, it, m ? { categoriaId: m.categoriaId, centroId: m.centroId, _lembrado: true } : { categoriaId: catPadrao, centroId: centroPadrao });
+  });
+  const variosDestinos = new Set(itens.map(it => it.categoriaId + '|' + it.centroId)).size > 1;
+  const dups = (n.duplicatas || []).filter(d => Number(d.valor) > 0);
+  PNF = {
+    n,
+    parcelas: dups.length ? dups.map(d => ({ venc: d.vencimento, valor: d.valor, numero: d.numero })) : [{ venc: n.emissao || L.hoje(), valor: n.valor, numero: '' }],
+  };
+  RT = { contexto: 'nf', tipo: 'despesa', ativo: true, total: n.valor, modo: variosDestinos ? 'itens' : 'um', linhas: [], itens: itens.length ? itens : null, um: { categoriaId: catPadrao, centroId: centroPadrao } };
+
+  abrirModal(`<h2>Lançar para pagamento</h2>
+  <p>NF ${esc(n.numero || '')} · <b>${esc(n.emitenteNome || '')}</b> · ${R(n.valor)} · emitida em ${dBR(n.emissao)}${dups.length ? ` · ${dups.length} duplicata(s) no XML` : ' · sem duplicatas no XML'}</p>
+  <div class="form">
+    <label>Forma de pagamento<select id="pn-forma">${L.FORMAS_PAGAR.map(([k, t]) => `<option value="${k}" ${k === (dups.length ? 'boleto' : 'pix') ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+    <label>Conta que vai pagar<select id="pn-conta">${opcoesContas((DB.contas.find(c => c.tipo === 'corrente') || DB.contas[0] || {}).id)}</select></label>
+    <label>Data de competência<input id="pn-comp" type="date" value="${n.emissao || L.hoje()}"></label>
+  </div>
+  <h3 style="font-size:14px;margin:14px 0 6px">Parcelas</h3><div id="pn-parc"></div>
+  <h3 style="font-size:14px;margin:14px 0 6px">Para onde vai o custo</h3><div id="rt-box"></div>
+  <div class="linha" style="gap:8px;margin-top:12px;justify-content:flex-start"><input id="pn-pago" type="checkbox"><label for="pn-pago" style="margin:0">Já foi pago (dá baixa nas parcelas até hoje)</label></div>
+  <div class="acoes"><span class="muted" style="font-size:12px">Os itens ficam lembrados por fornecedor: a próxima nota já vem classificada.</span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="nfSalvarPagar">Lançar em Contas a pagar</button></div></div>`);
+  $('#modal .modal').style.maxWidth = '1040px';
+  pnRenderParcelas(); rtRender();
+}
+
+function pnRenderParcelas() {
+  const box = document.getElementById('pn-parc'); if (!box) return;
+  box.innerHTML = `<div class="tabela"><table style="min-width:0"><thead><tr><th>#</th><th>Vencimento</th><th class="n">Valor</th><th></th></tr></thead><tbody>${PNF.parcelas.map((p, i) => `<tr><td>${i + 1}${p.numero ? ` <span class="muted" style="font-size:11px">(${esc(p.numero)})</span>` : ''}</td><td><input type="date" value="${p.venc}" data-i="pnp" data-k="venc" data-ix="${i}"></td><td class="n"><input type="number" step="0.01" min="0" style="width:120px" value="${p.valor}" data-i="pnp" data-k="valor" data-ix="${i}"></td><td>${PNF.parcelas.length > 1 ? `<button class="btn mini" data-a="pnDel" data-ix="${i}" aria-label="Tirar parcela">×</button>` : ''}</td></tr>`).join('')}</tbody></table></div><div class="linha" style="gap:8px;margin-top:6px"><button class="btn mini" data-a="pnAdd">+ Parcela</button><button class="btn mini" data-a="pnDividir">Dividir igual</button><span id="pn-resumo" class="muted" style="font-size:13px"></span></div>`;
+  pnResumo();
+}
+function pnResumo() {
+  const el = document.getElementById('pn-resumo'); if (!el) return;
+  const soma = L.r2(PNF.parcelas.reduce((s, p) => s + (Number(p.valor) || 0), 0)), dif = L.r2(PNF.n.valor - soma);
+  el.innerHTML = Math.abs(dif) < 0.01 ? `<span class="pos">Parcelas somam ${R(soma)} = valor da nota.</span>` : `Parcelas somam ${R(soma)}; a nota é ${R(PNF.n.valor)} (${dif > 0 ? 'faltam' : 'sobram'} ${R(Math.abs(dif))}).`;
+}
+
+function nfSalvarPagar(ev) {
+  const n = PNF.n, hoje = L.hoje();
+  const parcelas = PNF.parcelas.map(p => ({ venc: p.venc, valor: L.r2(p.valor), numero: p.numero }));
+  if (parcelas.some(p => !p.venc || !(p.valor > 0))) return toast('Toda parcela precisa de vencimento e valor.');
+  const soma = L.r2(parcelas.reduce((s, p) => s + p.valor, 0));
+  if (Math.abs(soma - n.valor) > 0.009 && !confirmarDuplo('pnf' + n.chave)) {
+    ev.target.textContent = 'Lançar mesmo assim';
+    return toast(`As parcelas somam ${R(soma)} e a nota é ${R(n.valor)}. Clique de novo para lançar assim (desconto ou abatimento combinado).`);
+  }
+  const r = lerRateio(soma); if (!r.ok) return toast(r.erro);
+
+  const forma = val('pn-forma'), contaId = val('pn-conta'), comp = val('pn-comp') || n.emissao || hoje, pago = chk('pn-pago');
+  const pessoaId = pessoaPorNome(n.emitenteNome || 'Fornecedor', 'fornecedor'), pe = pessoa(pessoaId);
+  if (pe) {
+    if (!pe.doc && n.emitenteCnpj) pe.doc = n.emitenteCnpj;
+    pe.categorias = Object.assign({}, pe.categorias); if (!pe.categorias.despesa) pe.categorias.despesa = r.categoriaPrincipal;
+    if (RT.modo === 'um') pe.centroPadrao = RT.um.centroId || '';
+  }
+  if (RT.modo === 'itens') { const mem = memoriaNf(), cnpj = L.soDigitos(n.emitenteCnpj); for (const it of RT.itens) mem[cnpj + '|' + (it.codigo || it.descricao)] = { categoriaId: it.categoriaId, centroId: it.centroId || '' }; }
+
+  const nome = (n.emitenteNome || 'Fornecedor').split(/\s+/).slice(0, 4).join(' ');
+  const criados = parcelas.map((p, i) => ({
+    id: L.uid() + i, tipo: 'despesa',
+    descricao: `NF ${n.numero || ''} · ${nome}${parcelas.length > 1 ? ` (${i + 1}/${parcelas.length})` : ''}`,
+    valor: p.valor, competencia: comp, vencimento: p.venc,
+    categoriaId: r.categoriaPrincipal, centroId: r.centroPrincipal, rateio: L.reescalarRateio(r.rateio, p.valor),
+    contaId, forma, pessoaId, obs: `NF-e ${n.chave}`,
+    baixas: pago && p.venc <= hoje ? [{ id: L.uid(), data: p.venc, valor: p.valor, juros: 0, multa: 0, desconto: 0, tarifa: 0, contaId }] : [],
+    origem: { sistema: 'nfe', chave: n.chave, numero: n.numero || '', parcela: i + 1 }, criadoEm: new Date().toISOString(),
+  }));
+  DB.lancamentos.push(...criados);
+
+  // boleto do DDA que é desta parcela: fica marcado como já lançado
+  const cnpj = L.soDigitos(n.emitenteCnpj);
+  for (const l of criados) {
+    const b = DB.boletos.find(x => !x.lancId && L.mesmaEmpresa(x.cnpj, cnpj) && Math.abs((Number(x.valor) || 0) - l.valor) <= 0.01 && (!x.vencimento || x.vencimento === l.vencimento));
+    if (b) { b.lancId = l.id; b.pago = true; }
+  }
+  salvar(); fecharModal(); render();
+  toast(`${criados.length} parcela(s) em Contas a pagar · ${R(soma)}${r.rateio.length > 1 ? ` rateado(s) em ${r.rateio.length} destino(s)` : ''}.`);
+}
+
+/* ============================== AÇÕES ============================== */
+
+Object.assign(A, {
+  rtAbrir: () => {
+    RT.ativo = true; RT.modo = 'valor';
+    const c = val('m-cat'), cc = val('m-centro'), v = L.r2(val('m-valor'));
+    RT.linhas = [{ centroId: cc, categoriaId: c, v: v || '' }, { centroId: '', categoriaId: c, v: '' }];
+    rtRender();
+  },
+  rtFechar: () => { RT.ativo = false; RT.linhas = []; rtRender(); },
+  rtModo: d => {
+    const de = RT.modo; RT.modo = d.val;
+    // trocar R$ <-> % converte o que já foi digitado, em vez de apagar
+    const total = rtTotal();
+    if (de === 'valor' && d.val === 'pct' && total > 0) RT.linhas.forEach(x => { if (Number(x.v)) x.v = L.r2((Number(x.v) / total) * 100); });
+    if (de === 'pct' && d.val === 'valor' && total > 0) { const v = L.distribuir(total, RT.linhas.map(x => Number(x.v) || 0)); RT.linhas.forEach((x, i) => { if (Number(x.v)) x.v = v[i]; }); }
+    rtRender();
+  },
+  rtAdd: () => { RT.linhas.push({ centroId: '', categoriaId: (RT.linhas[0] || {}).categoriaId || '', v: '' }); rtRender(); },
+  rtDel: d => { RT.linhas.splice(Number(d.ix), 1); rtRender(); },
+  rtMarcarTodos: () => { const todos = RT.itens.every(it => it._marcado); RT.itens.forEach(it => { it._marcado = !todos; }); rtRender(); },
+  rtTodos: () => {
+    const c = val('rt-todos-cat'), cc = val('rt-todos-centro'), alvos = RT.itens.filter(it => it._marcado);
+    if (!alvos.length) return toast('Marque os itens primeiro (ou "Marcar todos").');
+    if (!c && !cc) return toast('Escolha a categoria e/ou o centro para aplicar.');
+    alvos.forEach(it => { if (c) it.categoriaId = c; it.centroId = cc; it._marcado = false; it._lembrado = false; });
+    rtRender();
+  },
+  nfPagar: d => modalPagarNf(d.ch),
+  nfSalvarPagar: (d, ev) => nfSalvarPagar(ev),
+  nfVerLanc: d => {
+    const ls = lancamentosDaNf(d.ch); if (!ls.length) return;
+    fecharModal(); S.view = 'pagar'; S.mes = ls[0].vencimento.slice(0, 7); S.filtro.busca = 'NF ' + (ls[0].origem.numero || ''); S.filtro.status = 'todos';
+    location.hash = 'pagar'; render();
+  },
+  pnAdd: () => { const ult = PNF.parcelas[PNF.parcelas.length - 1]; PNF.parcelas.push({ venc: ult ? L.addMeses(ult.venc, 1) : L.hoje(), valor: '', numero: '' }); pnRenderParcelas(); },
+  pnDel: d => { PNF.parcelas.splice(Number(d.ix), 1); pnRenderParcelas(); },
+  pnDividir: () => { const v = L.distribuir(PNF.n.valor, PNF.parcelas.map(() => 1)); PNF.parcelas.forEach((p, i) => { p.valor = v[i]; }); pnRenderParcelas(); },
+});
+
+/* =================== CATEGORIAS E CENTROS (cadastro) ===================
+   Antes só dava para criar subcategoria e renomear centro. Agora: criar e
+   editar categoria principal (código, nome, linha da DRE, ativa) e desativar
+   centro de custo. Nada se apaga: categoria e centro com lançamento sumiriam
+   do histórico e a DRE do mês passado mudaria sem ninguém mexer nela. */
+function modalCategoria(c, tipo) {
+  const nova = !c; c = c || { codigo: '', nome: '', tipo, grupo: tipo === 'receita' ? 'receita' : 'admin', ativa: true };
+  const principal = !c.pai;
+  abrirModal(`<h2>${nova ? 'Nova categoria de ' + tipo : 'Editar categoria'}</h2><div class="form">
+    ${principal ? `<label>Código<input id="ec-cod" type="text" value="${esc(c.codigo || '')}" placeholder="Ex.: 2.10"></label>` : ''}
+    <label class="${principal ? '' : 'full'}">Nome<input id="ec-nome" type="text" value="${esc(c.nome)}"></label>
+    <label>Linha da DRE<select id="ec-grupo">${Object.entries(L.GRUPOS).map(([k, n]) => `<option value="${k}" ${c.grupo === k ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label style="flex-direction:row;align-items:center;gap:8px"><input id="ec-ativa" type="checkbox" ${c.ativa !== false ? 'checked' : ''}> Ativa (aparece nas listas)</label>
+  </div><div class="acoes"><span></span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="salvarCat" data-id="${c.id || ''}" data-tipo="${c.tipo}">${nova ? 'Criar' : 'Salvar'}</button></div></div>`);
+  setTimeout(() => $('#ec-nome') && $('#ec-nome').focus(), 30);
+}
+Object.assign(A, {
+  novaCat: d => modalCategoria(null, d.tipo),
+  editarCat: d => modalCategoria(cat(d.id)),
+  salvarCat: d => {
+    const nome = val('ec-nome').trim(); if (!nome) return toast('Dê um nome à categoria.');
+    const dados = { nome, grupo: val('ec-grupo'), ativa: chk('ec-ativa') };
+    if (document.getElementById('ec-cod')) dados.codigo = val('ec-cod').trim();
+    if (d.id) Object.assign(cat(d.id), dados);
+    else {
+      if (DB.categorias.some(c => !c.pai && c.tipo === d.tipo && L.normalizar(c.nome) === L.normalizar(nome))) return toast('Já existe uma categoria com esse nome.');
+      DB.categorias.push(Object.assign({ id: L.uid(), tipo: d.tipo, pai: null }, dados));
+    }
+    salvar(); fecharModal(); render();
+  },
+  alternarCentro: d => {
+    const c = DB.centros.find(x => x.id === d.id); if (!c) return;
+    c.ativo = c.ativo === false; salvar(); render();
+    toast(c.ativo ? `${c.nome} reativado.` : `${c.nome} desativado: some das listas, mas o histórico continua nos relatórios.`);
+  },
+});

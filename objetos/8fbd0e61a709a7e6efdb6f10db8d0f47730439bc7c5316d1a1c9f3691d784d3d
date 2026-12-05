@@ -1,0 +1,57 @@
+
+  :root { --fundo:var(--grafite); --painel:var(--surface); --linha:var(--line); --texto:var(--ink); --suave:var(--muted); --destaque:var(--verde); --ok:var(--verde); --erro:var(--vencido-texto); color-scheme:dark; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--fundo); color:var(--texto); font-family:var(--fonte-texto); user-select:none; }
+  .tela { display:grid; grid-template-columns: 1.1fr 1fr; gap:28px; height:100vh; padding:28px; }
+  .esq { display:flex; flex-direction:column; gap:18px; min-height:0; }
+  .topo { display:flex; justify-content:space-between; align-items:baseline; }
+  .marca { font:600 18px var(--fonte-display); color:var(--suave); } .marca b { color:var(--verde); font-weight:600; }
+  .relogio { font-size:64px; font-weight:300; font-variant-numeric:tabular-nums; line-height:1; }
+  .data { color:var(--suave); font-size:18px; margin-top:6px; }
+  .data::first-letter { text-transform:uppercase; }
+  .camera { position:relative; flex:1; min-height:0; background:#000; border-radius:18px; overflow:hidden; border:1px solid var(--linha); }
+  video { width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
+  .guia { position:absolute; inset:12% 28%; border:2px dashed rgba(255,255,255,.25); border-radius:50% 50% 45% 45%; pointer-events:none; }
+  .contagem { position:absolute; inset:0; display:none; align-items:center; justify-content:center; font-size:160px; font-weight:200; background:rgba(0,0,0,.25); }
+  .flash { position:absolute; inset:0; background:#fff; opacity:0; pointer-events:none; transition:opacity .35s; }
+  .semcam { position:absolute; inset:0; display:none; flex-direction:column; gap:10px; align-items:center; justify-content:center; text-align:center; padding:36px; color:var(--erro); font-size:18px; background:#000; }
+  .semcam b { font-size:24px; font-weight:600; }
+  .semcam small { color:var(--muted2); font-size:15px; line-height:1.5; max-width:520px; }
+  .semcam small b { color:var(--ink); font-size:15px; }
+  .semcam button { margin-top:8px; padding:12px 22px; border-radius:12px; border:1px solid var(--line); background:var(--surface-alta); color:var(--ink); font:600 16px var(--fonte-texto); cursor:pointer; }
+  .dir { background:var(--painel); border-radius:22px; border:1px solid var(--linha); padding:32px; display:flex; flex-direction:column; min-height:0; }
+  h1 { font-weight:400; font-size:28px; margin:0 0 6px; }
+  .sub { color:var(--suave); margin:0 0 22px; font-size:16px; }
+  .pin { display:flex; gap:14px; justify-content:center; margin:8px 0 26px; }
+  .pin span { width:20px; height:20px; border-radius:50%; border:2px solid var(--suave); }
+  .pin span.on { background:var(--destaque); border-color:var(--destaque); }
+  .teclado { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; flex:1; max-height:400px; }
+  .confirmar { margin-top:12px; width:100%; height:62px; border-radius:16px; border:0; background:var(--destaque); color:var(--petroleo); font:700 22px var(--fonte-texto); cursor:pointer; }
+  .confirmar:disabled { opacity:.35; cursor:default; }
+  .teclado button, .acoes button { font:inherit; color:var(--texto); background:var(--surface-alta); border:1px solid var(--linha); border-radius:16px; font-size:30px; cursor:pointer; transition:background .15s, transform .05s; }
+  .teclado button:active, .acoes button:active { transform:scale(.97); background:#343434; }
+  .teclado .fraco { font-size:17px; color:var(--suave); }
+  .acoes { display:flex; flex-direction:column; gap:14px; margin-top:8px; }
+  .acoes button { padding:26px; font-size:24px; text-align:left; display:flex; justify-content:space-between; align-items:center; }
+  .acoes button.principal { background:var(--destaque); border-color:var(--destaque); color:var(--petroleo); font-weight:700; }
+  .acoes .cancelar { background:transparent; font-size:17px; padding:14px; color:var(--suave); justify-content:center; }
+  .acoes button.ajuste { flex-direction:column; align-items:flex-start; gap:6px; font-size:21px; border-color:var(--destaque); }
+  .acoes button.ajuste small { font-size:15px; color:var(--suave); }
+  .aviso-ajuste { font-size:16px; color:var(--texto); margin:0; line-height:1.4; }
+  .marcadas { margin-top:auto; padding-top:18px; color:var(--suave); font-size:15px; border-top:1px solid var(--linha); }
+  .marcadas b { color:var(--texto); font-weight:500; }
+  .comprovante { text-align:center; margin:auto 0; }
+  .comprovante .check { width:86px; height:86px; border-radius:50%; background:var(--ok); color:var(--petroleo); font-size:48px; display:flex; align-items:center; justify-content:center; margin:0 auto 18px; }
+  .comprovante .hora { font-size:56px; font-weight:300; font-variant-numeric:tabular-nums; }
+  .comprovante .det { color:var(--suave); font-size:15px; line-height:1.7; margin-top:14px; }
+  .msg-erro { background:rgba(208,103,90,.12); border:1px solid var(--erro); color:#f1b3aa; border-radius:12px; padding:14px 16px; margin-bottom:16px; display:none; font-size:16px; }
+  .rodape { position:fixed; right:18px; bottom:10px; display:flex; gap:16px; font-size:13px; }
+  .rodape a { color:var(--suave); text-decoration:none; cursor:pointer; }
+  .oculto { display:none !important; }
+  @media (max-width: 900px) { .tela { grid-template-columns:1fr; grid-template-rows: 42vh 1fr; } .relogio { font-size:44px; } }
+
+  .dica-qr { position:absolute; left:50%; bottom:18px; transform:translateX(-50%); background:rgba(0,0,0,.55); color:var(--ink); padding:8px 16px; border-radius:20px; font-size:15px; pointer-events:none; }
+
+/* reconhecimento facial: a dica de baixo vira o status do rosto */
+.dica-qr.rosto-ok { background:rgba(16,140,90,.85); }
+.dica-qr.rosto-aviso { background:rgba(180,110,20,.9); }

@@ -1,0 +1,327 @@
+"use strict";
+
+/**
+ * Categorias e fornecedores.
+ *
+ * Existem para padronizar o relatório: enquanto isso era texto livre dentro do
+ * produto, o mesmo fornecedor aparecia escrito de três jeitos e não dava para
+ * somar compras por fornecedor com confiança.
+ *
+ * Regra de exclusão, igual à dos produtos: nada é apagado, só desativado — e o
+ * sistema recusa desativar algo que está em uso, dizendo quantos produtos
+ * dependem dele.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { uid, agora, texto, num, chave } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+// Ler é livre para quem está logado (os formulários precisam da lista).
+// Criar, editar e desativar exigem permissão de cadastro.
+const podeGerenciar = auth.exigir("cadastros.gerenciar");
+
+/* ============================ CATEGORIAS ============================ */
+
+router.get(
+  "/categorias",
+  rota(async (req, res) => {
+    const lista = await usar().categorias.listar({ incluirInativos: req.query.inativos === "1" });
+    res.json(lista);
+  })
+);
+
+router.post(
+  "/categorias",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const nome = texto((req.body || {}).nome);
+    if (!nome) return res.status(400).json({ error: "Informe o nome da categoria" });
+    if (nome.length > 60) return res.status(400).json({ error: "Nome muito longo" });
+
+    const todas = await dados.categorias.listar({ incluirInativos: true });
+    const igual = todas.find((c) => chave(c.nome) === chave(nome));
+    if (igual) {
+      if (igual.ativo === false) {
+        // Já existiu com esse nome: reativa em vez de criar uma duplicada
+        const reativada = await dados.categorias.atualizar(igual.id, { ativo: true });
+        return res.json(reativada);
+      }
+      return res.status(400).json({ error: "Já existe uma categoria com esse nome" });
+    }
+
+    const criada = await dados.categorias.criar({
+      id: uid(),
+      nome,
+      ordem: todas.length,
+      ativo: true,
+      foraDoCmv: (req.body || {}).foraDoCmv === true,
+      criadoEm: agora(),
+    });
+    res.json(criada);
+  })
+);
+
+router.put(
+  "/categorias/:id",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.categorias.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Categoria não encontrada" });
+
+    const nome = texto((req.body || {}).nome, atual.nome);
+    if (!nome) return res.status(400).json({ error: "Informe o nome da categoria" });
+
+    const todas = await dados.categorias.listar({ incluirInativos: true });
+    if (todas.some((c) => c.id !== atual.id && chave(c.nome) === chave(nome))) {
+      return res.status(400).json({ error: "Já existe uma categoria com esse nome" });
+    }
+
+    const patch = { nome };
+    if ((req.body || {}).ordem !== undefined) patch.ordem = num((req.body || {}).ordem);
+    // Fora do CMV: limpeza, descartáveis. Vale para o histórico inteiro (ver src/analise.js).
+    if ((req.body || {}).foraDoCmv !== undefined) patch.foraDoCmv = (req.body || {}).foraDoCmv === true;
+    if ((req.body || {}).ativo !== undefined) patch.ativo = (req.body || {}).ativo !== false;
+
+    const nomeAntigo = atual.nome;
+    const atualizada = await dados.categorias.atualizar(atual.id, patch);
+    if (nome !== nomeAntigo) await dados.categorias.propagarNome(atual.id, nome);
+    res.json(atualizada);
+  })
+);
+
+router.delete(
+  "/categorias/:id",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.categorias.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Categoria não encontrada" });
+
+    const emUso = await dados.categorias.emUso(atual.id);
+    if (emUso > 0 && req.query.forcar !== "1") {
+      return res.status(409).json({
+        error: `${emUso} produto(s) ativo(s) usam "${atual.nome}". Troque a categoria deles primeiro.`,
+        emUso,
+      });
+    }
+
+    await dados.categorias.atualizar(atual.id, { ativo: false });
+    res.json({ ok: true, desativado: true });
+  })
+);
+
+/* ============================== LOCAIS ==============================
+ *
+ * Onde a mercadoria fica guardada: estoque seco, câmara fria, cozinha, bar, DML.
+ *
+ * Espelha as categorias em quase tudo — mesma regra de nome único, mesma
+ * reativação em vez de duplicar, mesmo "desativa, não apaga". A diferença que
+ * importa está no `emUso`: categoria conta PRODUTOS, local conta ETIQUETAS
+ * ATIVAS mais os produtos que o têm como padrão.
+ *
+ * O motivo é o que acontece com quem fica de fora da conta. Desativar um local
+ * que ainda tem mercadoria dentro deixaria aquele estoque sem endereço: ele
+ * sumiria da contagem daquela sala, e a pessoa contaria a prateleira, não
+ * acharia o item na lista, e concluiria que ele não existe — dando baixa em
+ * mercadoria que está bem ali.
+ */
+
+router.get(
+  "/locais",
+  rota(async (req, res) => {
+    const lista = await usar().locais.listar({ incluirInativos: req.query.inativos === "1" });
+    res.json(lista);
+  })
+);
+
+router.post(
+  "/locais",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const nome = texto((req.body || {}).nome);
+    if (!nome) return res.status(400).json({ error: "Informe o nome do local" });
+    if (nome.length > 60) return res.status(400).json({ error: "Nome muito longo" });
+
+    const todos = await dados.locais.listar({ incluirInativos: true });
+    const igual = todos.find((l) => chave(l.nome) === chave(nome));
+    if (igual) {
+      if (igual.ativo === false) {
+        const reativado = await dados.locais.atualizar(igual.id, { ativo: true });
+        return res.json(reativado);
+      }
+      return res.status(400).json({ error: "Já existe um local com esse nome" });
+    }
+
+    const criado = await dados.locais.criar({
+      id: uid(),
+      nome,
+      ordem: todos.length,
+      ativo: true,
+      criadoEm: agora(),
+    });
+    res.json(criado);
+  })
+);
+
+router.put(
+  "/locais/:id",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.locais.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Local não encontrado" });
+
+    const nome = texto((req.body || {}).nome, atual.nome);
+    if (!nome) return res.status(400).json({ error: "Informe o nome do local" });
+
+    const todos = await dados.locais.listar({ incluirInativos: true });
+    if (todos.some((l) => l.id !== atual.id && chave(l.nome) === chave(nome))) {
+      return res.status(400).json({ error: "Já existe um local com esse nome" });
+    }
+
+    const patch = { nome };
+    if ((req.body || {}).ordem !== undefined) patch.ordem = num((req.body || {}).ordem);
+    if ((req.body || {}).ativo !== undefined) patch.ativo = (req.body || {}).ativo !== false;
+
+    const nomeAntigo = atual.nome;
+    const atualizado = await dados.locais.atualizar(atual.id, patch);
+    /**
+     * Renomear propaga para as ETIQUETAS já criadas, não só para os produtos.
+     *
+     * Cada etiqueta guarda o nome do local junto com o id, para a tela não
+     * precisar cruzar duas listas a cada linha. Sem a propagação, renomear
+     * "Câmara fria" para "Câmara de congelados" deixaria o nome velho colado em
+     * todo o estoque existente — e a contagem passaria a mostrar dois nomes para
+     * o mesmo lugar.
+     */
+    if (nome !== nomeAntigo) await dados.locais.propagarNome(atual.id, nome);
+    res.json(atualizado);
+  })
+);
+
+router.delete(
+  "/locais/:id",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.locais.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Local não encontrado" });
+
+    const emUso = await dados.locais.emUso(atual.id);
+    if (emUso > 0 && req.query.forcar !== "1") {
+      return res.status(409).json({
+        error:
+          `"${atual.nome}" ainda tem ${emUso} item(ns) — etiquetas guardadas ali ou ` +
+          `produtos que o usam como local padrão. Mova a mercadoria antes de desativar.`,
+        emUso,
+      });
+    }
+
+    await dados.locais.atualizar(atual.id, { ativo: false });
+    res.json({ ok: true, desativado: true });
+  })
+);
+
+/* ============================ FORNECEDORES ============================ */
+
+function limparFornecedor(corpo, atual = {}) {
+  return {
+    nome: texto(corpo.nome, atual.nome || ""),
+    contato: texto(corpo.contato, atual.contato || ""),
+    telefone: texto(corpo.telefone, atual.telefone || ""),
+    email: texto(corpo.email, atual.email || ""),
+    observacoes: texto(corpo.observacoes, atual.observacoes || ""),
+  };
+}
+
+router.get(
+  "/fornecedores",
+  rota(async (req, res) => {
+    const lista = await usar().fornecedores.listar({ incluirInativos: req.query.inativos === "1" });
+    res.json(lista);
+  })
+);
+
+router.post(
+  "/fornecedores",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const limpo = limparFornecedor(req.body || {});
+    if (!limpo.nome) return res.status(400).json({ error: "Informe o nome do fornecedor" });
+
+    const todos = await dados.fornecedores.listar({ incluirInativos: true });
+    const igual = todos.find((f) => chave(f.nome) === chave(limpo.nome));
+    if (igual) {
+      if (igual.ativo === false) {
+        const reativado = await dados.fornecedores.atualizar(igual.id, { ...limpo, ativo: true });
+        return res.json(reativado);
+      }
+      return res.status(400).json({ error: "Já existe um fornecedor com esse nome" });
+    }
+
+    const criado = await dados.fornecedores.criar({
+      ...limpo,
+      id: uid(),
+      ativo: true,
+      criadoEm: agora(),
+    });
+    res.json(criado);
+  })
+);
+
+router.put(
+  "/fornecedores/:id",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.fornecedores.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Fornecedor não encontrado" });
+
+    const limpo = limparFornecedor(req.body || {}, atual);
+    if (!limpo.nome) return res.status(400).json({ error: "Informe o nome do fornecedor" });
+
+    const todos = await dados.fornecedores.listar({ incluirInativos: true });
+    if (todos.some((f) => f.id !== atual.id && chave(f.nome) === chave(limpo.nome))) {
+      return res.status(400).json({ error: "Já existe um fornecedor com esse nome" });
+    }
+
+    if ((req.body || {}).ativo !== undefined) limpo.ativo = (req.body || {}).ativo !== false;
+
+    const nomeAntigo = atual.nome;
+    const atualizado = await dados.fornecedores.atualizar(atual.id, limpo);
+    if (limpo.nome !== nomeAntigo) await dados.fornecedores.propagarNome(atual.id, limpo.nome);
+    res.json(atualizado);
+  })
+);
+
+router.delete(
+  "/fornecedores/:id",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const atual = await dados.fornecedores.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Fornecedor não encontrado" });
+
+    const emUso = await dados.fornecedores.emUso(atual.id);
+    if (emUso > 0 && req.query.forcar !== "1") {
+      return res.status(409).json({
+        error: `${emUso} produto(s) ativo(s) usam "${atual.nome}". Troque o fornecedor deles primeiro.`,
+        emUso,
+      });
+    }
+
+    await dados.fornecedores.atualizar(atual.id, { ativo: false });
+    res.json({ ok: true, desativado: true });
+  })
+);
+
+module.exports = router;

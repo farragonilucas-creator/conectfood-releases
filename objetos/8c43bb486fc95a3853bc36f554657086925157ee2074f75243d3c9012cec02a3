@@ -1,0 +1,599 @@
+/**
+ * ============================================================
+ *  A TELA INICIAL DO CONECTFOOD
+ * ============================================================
+ *
+ * O que a pessoa vê depois de entrar: que módulos esta casa tem, qual está de
+ * pé, e o que está vindo. É daqui que se abre o Tag.go.
+ *
+ * A LISTA VEM DO SERVIDOR, não daqui. `/api/modulos` responde o que de fato
+ * subiu nesta instalação — e os módulos que ela esconde por falta de permissão
+ * são decididos lá também. Uma lista escrita no navegador mostraria cartão de
+ * módulo que não existe na máquina, e a pessoa clicaria num lugar que não
+ * abre.
+ *
+ * POR QUE OS FALHOS APARECEM.
+ *
+ * Módulo que não sobe é a falha mais silenciosa de uma plataforma modular: a
+ * tela simplesmente não existe, e quem procura conclui que o recurso nunca foi
+ * feito — não que ele quebrou hoje. Um cartão vermelho dizendo o que houve
+ * transforma um sumiço inexplicável numa linha que se pode consertar.
+ */
+
+import { api } from "../api.js";
+import { el, esc, toast } from "../util.js";
+import * as pessoas from "./pessoas.js";
+import * as perfis from "./perfis.js";
+import { renderCentral as configCasa } from "./config.js";
+import * as registro from "./registro.js";
+import { estado } from "../state.js";
+
+/** Lembrar a escolha é o que evita um toque a mais em cada login da cozinha. */
+const CHAVE_DIRETO = "conectfood.abrirDireto";
+
+/** O desenho de cada módulo. Chave é o id que o servidor manda. */
+const CARA = {
+  estoque: { icone: "🏷", cor: "verde" },
+  fichas: { icone: "📐", cor: "neutra" },
+  vendas: { icone: "🛒", cor: "neutra" },
+  fin: { icone: "💰", cor: "neutra" },
+  ponto: { icone: "🕘", cor: "neutra" },
+  financeiro: { icone: "📊", cor: "neutra" },
+};
+
+let aoAbrir = () => {};
+let ultimo = null;
+
+/** Quem abre o módulo é o main.js; aqui só se avisa qual foi escolhido. */
+export function ligar(callback) {
+  aoAbrir = callback;
+}
+
+/**
+ * O módulo que a pessoa pediu para abrir direto, se ela pediu.
+ *
+ * Devolve null quando não há preferência — e o main.js mostra a tela. Nunca
+ * devolve um módulo que não está instalado: a preferência é uma conveniência,
+ * não uma ordem, e apontar para um módulo que saiu da máquina deixaria a
+ * pessoa numa tela em branco sem jeito de voltar.
+ */
+export function moduloDireto(instalados) {
+  let salvo = null;
+  try {
+    salvo = localStorage.getItem(CHAVE_DIRETO);
+  } catch {
+    return null; // navegador com armazenamento bloqueado: mostra a tela, e pronto
+  }
+  if (!salvo) return null;
+  return instalados.some((m) => m.id === salvo) ? salvo : null;
+}
+
+function guardarDireto(id) {
+  try {
+    if (id) localStorage.setItem(CHAVE_DIRETO, id);
+    else localStorage.removeItem(CHAVE_DIRETO);
+  } catch {
+    /* sem armazenamento a caixa não gruda; não é motivo para erro na tela */
+  }
+}
+
+function cartao(m, { aberto }) {
+  const cara = CARA[m.id] || { icone: "▦", cor: "neutra" };
+  const classe = aberto ? `mod mod-${cara.cor}` : "mod mod-previsto";
+
+  return `
+    <button type="button" class="${classe}" ${aberto ? `data-abrir="${esc(m.id)}"` : "disabled"}>
+      <span class="mod-ic" aria-hidden="true">${cara.icone}</span>
+      <span class="mod-corpo">
+        <span class="mod-nome">${esc(m.nome)}</span>
+        <span class="mod-desc">${esc(m.descricao || "")}</span>
+      </span>
+      <span class="mod-selo">${aberto ? `v${esc(m.versao || "")}` : "em breve"}</span>
+    </button>`;
+}
+
+/**
+ * Lê os módulos do servidor e guarda o resultado.
+ *
+ * Fica separado do `render` porque o main.js precisa saber o que está
+ * instalado ANTES de decidir se mostra esta tela: quem marcou "abrir direto"
+ * não deve ver um piscar de tela de módulos no caminho. Nunca lança — devolve
+ * `{ erro }`, e aí a tela aparece com o aviso e o botão de tentar de novo.
+ */
+/* --------------------- As duas telas da plataforma ---------------------
+ *
+ * Módulos e Pessoas. Duas, e por isso não há menu: um menu de duas abas pesa
+ * mais do que ajuda.
+ *
+ * O botão de Pessoas só existe para quem pode configurar. A rota já recusa os
+ * demais com 403 — esconder aqui é para não oferecer um caminho que termina em
+ * recusa, que numa tela inicial parece defeito e não política.
+ */
+
+let abaAtual = "modulos";
+
+function temPermissao(chave) {
+  const permissoes = (estado.usuario && estado.usuario.permissoes) || [];
+  return permissoes.includes(chave);
+}
+
+/**
+ * Pessoas pede config.gerenciar; Perfis pede perfis.gerenciar. Cada aba aparece
+ * só para quem pode abri-la, e a barra some se não há nenhuma.
+ */
+function desenharAbas() {
+  const alvo = el("launch-abas");
+  if (!alvo) return;
+
+  const podePessoas = temPermissao("config.gerenciar");
+  const podeConfig = temPermissao("config.gerenciar");
+  const podePerfis = temPermissao("perfis.gerenciar");
+  if (!podePessoas && !podePerfis && !podeConfig) {
+    alvo.innerHTML = "";
+    return;
+  }
+
+  const botao = (id, rotulo) =>
+    `<button type="button" data-aba="${id}" class="${abaAtual === id ? "ativa" : ""}">${rotulo}</button>`;
+
+  alvo.innerHTML =
+    botao("modulos", "Módulos") +
+    (podePessoas ? botao("pessoas", "Pessoas") : "") +
+    (podePerfis ? botao("perfis", "Perfis de acesso") : "") +
+    (podeConfig ? botao("config", "Configurações") : "") +
+    // Só o mestre vê o registro de acessos (ver src/nucleo/registro.js)
+    (estado.usuario && estado.usuario.mestre ? botao("registro", "Registro de acessos") : "");
+
+  alvo.querySelectorAll("[data-aba]").forEach((b) =>
+    b.addEventListener("click", () => irPara(b.dataset.aba))
+  );
+}
+
+function mostrarCorpo(aba) {
+  el("launch-corpo").hidden = aba !== "modulos";
+  el("pessoas-corpo").hidden = aba !== "pessoas" && aba !== "registro";
+  el("perfis-corpo").hidden = aba !== "perfis";
+  el("config-corpo").hidden = aba !== "config";
+}
+
+async function irPara(aba) {
+  abaAtual = aba;
+  mostrarCorpo(aba);
+  desenharAbas();
+
+  if (aba === "pessoas") {
+    if (!temPermissao("config.gerenciar")) return irPara("modulos");
+    pessoas.render();        // mostra "carregando…" na hora
+    await pessoas.carregar();
+    pessoas.render();
+  }
+  if (aba === "perfis") {
+    if (!temPermissao("perfis.gerenciar")) return irPara("modulos");
+    await perfis.render("perfis-corpo");
+  }
+  if (aba === "config") {
+    if (!temPermissao("config.gerenciar")) return irPara("modulos");
+    configCasa("config-corpo");
+  }
+  if (aba === "registro") {
+    if (!(estado.usuario && estado.usuario.mestre)) return irPara("modulos");
+    registro.abrir();
+  }
+}
+
+/** Volta para os módulos — usado ao reabrir a plataforma pelo menu do módulo. */
+export function voltarParaModulos() {
+  abaAtual = "modulos";
+  mostrarCorpo("modulos");
+}
+
+export async function carregar() {
+  try {
+    ultimo = await api.get("/api/modulos");
+    return ultimo;
+  } catch (err) {
+    ultimo = null;
+    return { erro: err.message, ativos: [], previstos: [], falhos: [] };
+  }
+}
+
+/* ====================================================================
+   O AVISO DE ATUALIZAÇÃO
+   ====================================================================
+
+   Fica aqui, e não dentro do Tag.go, porque quem atualiza é a PLATAFORMA: um
+   MSI só, que troca tudo de uma vez. Pôr o aviso dentro do módulo daria a
+   entender que se atualiza um módulo por vez, que não é como a coisa
+   funciona.
+
+   SÓ APARECE PARA QUEM PODE FAZER ALGO A RESPEITO. A rota exige
+   `config.gerenciar`; para os demais ela responde 403, e um aviso que a pessoa
+   não pode atender é só ansiedade.
+   -------------------------------------------------------------------- */
+
+let checando = false;
+
+function desenharAtualizacao(r) {
+  const alvo = el("launch-upd");
+  if (!alvo) return;
+
+  if (!r || (!r.disponivel && !r.erro)) {
+    /**
+     * Nada a dizer: o sistema está na última versão. Fica um rodapé discreto,
+     * e não um cartão verde de parabéns — "você está atualizado" todo dia vira
+     * ruído, e ruído é o que faz as pessoas pararem de ler os avisos que
+     * importam.
+     */
+    alvo.innerHTML = r
+      ? `<div class="upd-ok">Versão ${esc(r.instalada)} · a mais recente
+           <button type="button" id="updChecar">checar agora</button></div>`
+      : "";
+    ligarChecar();
+    return;
+  }
+
+  if (r.erro) {
+    /**
+     * Falhar a checagem é informação, não erro: a casa pode estar sem
+     * internet, e o sistema funciona igual. Por isso cinza, discreto, e com o
+     * motivo à mão de quem for procurar.
+     */
+    alvo.innerHTML = `<div class="upd-ok upd-falhou">Não consegui checar atualizações
+        <span title="${esc(r.erro)}">(${esc(r.erro.slice(0, 80))})</span>
+        <button type="button" id="updChecar">tentar de novo</button></div>`;
+    ligarChecar();
+    return;
+  }
+
+  alvo.innerHTML = `
+    <div class="upd-card">
+      <div class="upd-topo">
+        <span class="upd-selo">atualização</span>
+        <b>Versão ${esc(r.versao)} disponível</b>
+        <span class="upd-de">você está na ${esc(r.instalada)}</span>
+      </div>
+      ${r.notas ? `<div class="upd-notas">${esc(r.notas)}</div>` : ""}
+      <div class="upd-acoes">
+        ${
+          r.podeInstalarSozinho
+            ? `<button type="button" class="btn btn-primary" id="updInstalar">Atualizar agora</button>`
+            : `<span class="upd-manual">Esta máquina não instala sozinha — baixe o instalador no servidor.</span>`
+        }
+        <button type="button" class="btn btn-ghost" id="updDepois">Agora não</button>
+      </div>
+      <div class="upd-aviso">
+        O sistema sai do ar por alguns minutos e volta sozinho. Os dados não são tocados.
+        <b>Não faça isso no meio do serviço.</b>
+      </div>
+    </div>`;
+
+  const instalar = el("updInstalar");
+  if (instalar) instalar.addEventListener("click", () => pedirInstalacao(instalar));
+
+  const depois = el("updDepois");
+  if (depois) depois.addEventListener("click", () => desenharAtualizacao({ instalada: r.instalada }));
+}
+
+function ligarChecar() {
+  const b = el("updChecar");
+  if (!b) return;
+  b.addEventListener("click", async () => {
+    if (checando) return;
+    checando = true;
+    b.textContent = "checando…";
+    try {
+      desenharAtualizacao(await api.get("/api/atualizacao?agora=1"));
+    } catch (err) {
+      desenharAtualizacao({ instalada: "", erro: err.message });
+    } finally {
+      checando = false;
+    }
+  });
+}
+
+/**
+ * O CLIQUE QUE DERRUBA O SERVIDOR.
+ *
+ * A partir daqui o sistema vai sair do ar — e isso não é falha, é o combinado.
+ * Por isso a tela TROCA DE ESTADO antes de qualquer coisa: sem isso, a pessoa
+ * vê a página parar de responder e conclui que quebrou.
+ *
+ * Também não há como acompanhar o progresso: quem informaria é justamente o
+ * processo que está sendo substituído. O honesto é dizer o que vai acontecer e
+ * quanto tempo leva, não fingir uma barra de progresso.
+ */
+async function pedirInstalacao(botao) {
+  botao.disabled = true;
+  botao.textContent = "preparando…";
+
+  let versao;
+  try {
+    const r = await api.post("/api/atualizacao/instalar", {});
+    versao = r.versao;
+  } catch (err) {
+    botao.disabled = false;
+    botao.textContent = "Atualizar agora";
+    toast(err.message, "error");
+    return;
+  }
+
+  el("launch-upd").innerHTML = `
+    <div class="upd-card upd-andando">
+      <b>Atualizando para a versão ${esc(versao)}</b>
+      <div class="upd-barra" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+        <div class="upd-barra-fill" id="updFill" style="width:2%"></div>
+      </div>
+      <div class="upd-notas" id="updPasso">Preparando a atualização…</div>
+    </div>`;
+  acompanharAtualizacao(versao);
+}
+
+const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
+const TEMPO_LIMITE_MS = 15 * 60 * 1000;
+
+const MB = (bytes) => (bytes / 1024 / 1024).toFixed(1);
+
+/**
+ * Lê o andamento de tempo em tempo. Quando o servidor reinicia para trocar a
+ * versão, o acompanhamento não para: a tela diz "reiniciando" e espera a versão
+ * nova aparecer. Só então dá por concluído.
+ */
+async function acompanharAtualizacao(versao) {
+  const inicio = Date.now();
+  let caiu = false;
+
+  for (;;) {
+    await pausa(caiu ? 3000 : 800);
+    if (Date.now() - inicio > TEMPO_LIMITE_MS) {
+      dizer("A atualização está demorando mais que o normal. Confira o registro em ProgramData\\ConectFOOD\\registro.", true);
+      return;
+    }
+
+    let p;
+    try {
+      p = await api.get("/api/atualizacao/progresso");
+    } catch {
+      caiu = true;
+      dizer("Reiniciando o sistema para aplicar a atualização. Aguarde, isso leva alguns minutos…");
+      continue;
+    }
+
+    if (caiu) {
+      caiu = false;
+      if (p.versaoInstalada === versao) {
+        mostrarConcluida(versao);
+        return;
+      }
+    }
+
+    // Voltou depois do reinício, na versão antiga, e sem nenhum erro registrado:
+    // a instalação não foi aplicada. Dizer isso é melhor que girar para sempre.
+    if (!caiu && p.fase === "parado" && p.versaoInstalada !== versao && inicio && Date.now() - inicio > 60000) {
+      dizer(`O sistema voltou na versão ${p.versaoInstalada} e a instalação de ${versao} não foi confirmada. Confira o registro.`, true);
+      return;
+    }
+
+    if (p.fase === "erro") {
+      dizer(`A atualização não aconteceu: ${p.mensagem}. O sistema continua na versão ${p.versaoInstalada}.`, true);
+      return;
+    }
+
+    if (p.fase === "baixando") {
+      const pct = p.total ? p.percentual : 0;
+      const fill = el("updFill");
+      if (fill) fill.style.width = `${Math.max(2, pct)}%`;
+      dizer(p.total
+        ? `Baixando o instalador: ${MB(p.baixados)} de ${MB(p.total)} MB (${pct}%)`
+        : `Baixando o instalador: ${MB(p.baixados)} MB`);
+    } else if (p.fase === "conferindo" || p.fase === "pronta") {
+      setBarra(100);
+      dizer("Conferindo o arquivo baixado");
+    } else if (p.fase === "agendando") {
+      setBarra(60);
+      dizer("Agendando a instalação");
+    } else if (p.fase === "instalando") {
+      // Sem porcentagem: não dá para medir a instalação. Barra parcial, sem fingir 100%.
+      setBarra(60);
+      dizer("Instalando. Aguardando o sistema reiniciar…");
+    } else {
+      dizer(p.mensagem || "Preparando a atualização…");
+    }
+  }
+}
+
+function setBarra(pct) {
+  const fill = el("updFill");
+  if (fill) fill.style.width = `${pct}%`;
+}
+
+function dizer(texto, falhou = false) {
+  const passo = el("updPasso");
+  if (passo) {
+    passo.textContent = texto;
+    passo.style.color = falhou ? "var(--vencida-c)" : "";
+  }
+}
+
+function mostrarConcluida(versao) {
+  el("launch-upd").innerHTML = `
+    <div class="upd-card">
+      <b>Atualização concluída: versão ${esc(versao)}</b>
+      <div class="upd-notas">Recarregue esta página para usar a versão nova.</div>
+      <div class="upd-acoes"><button type="button" class="btn btn-primary" onclick="location.reload()">Recarregar agora</button></div>
+    </div>`;
+}
+
+/** Pergunta ao servidor, sem travar a tela nem derrubá-la se falhar. */
+async function checarAtualizacao() {
+  try {
+    desenharAtualizacao(await api.get("/api/atualizacao"));
+  } catch (err) {
+    /**
+     * 403 é o caso normal de quem não é administrador: a rota existe, a pessoa
+     * não tem o que fazer com ela. Mostrar o erro aqui seria assustar quem não
+     * pode nem deve resolver.
+     */
+    if (!/403|permiss/i.test(err.message)) desenharAtualizacao({ instalada: "", erro: err.message });
+  }
+}
+
+/**
+ * Ligar e desligar o posto de saída direto da tela de entrada. Aparece só para
+ * quem tem a permissão `posto.ligar`; quem não tem não vê o cartão (o servidor
+ * responde 403 e a tela simplesmente não desenha nada).
+ */
+async function desenharPosto() {
+  const alvo = el("launch-posto");
+  if (!alvo) return;
+  let situacao;
+  try {
+    situacao = await api.get("/api/posto/situacao");
+  } catch {
+    alvo.innerHTML = "";
+    return;
+  }
+
+  // Só o administrador tem o botão de ligar e desligar. Quem não é admin recebe
+  // 403 aqui e vê só o atalho para a saída.
+  let admin = false;
+  let chave = "";
+  try {
+    const dados = await api.get("/api/posto/ligar");
+    admin = true;
+    chave = dados.chave || "";
+  } catch {}
+
+  const ligado = situacao.habilitado;
+  alvo.innerHTML = `
+    <div class="card" style="margin-top:16px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+      <div>
+        <div class="font-display" style="font-weight:600;">Posto de saída</div>
+        <div class="subtle">${ligado ? "Ligado 24h. O tablet da porta dá a baixa na hora." : "Sem chave: o tablet não dá baixa. A saída só é registrada pelo sistema, na aba Saída."}</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${admin && ligado && chave ? `<button type="button" class="btn btn-primary" id="launchTabletBtn">Abrir o posto (tablet)</button>` : ""}
+        <button type="button" class="btn ${admin && ligado ? "btn-outline" : "btn-primary"}" id="launchSaidaBtn">Saída pelo sistema</button>
+      </div>
+    </div>`;
+
+  el("launchSaidaBtn").addEventListener("click", () => aoAbrir("saida"));
+
+  const botaoTablet = el("launchTabletBtn");
+  if (botaoTablet) {
+    botaoTablet.addEventListener("click", () => {
+      // Mesmo jeito que Configurações abre o posto: aba própria, sem referência de volta
+      const nova = window.open(`${window.location.origin}/posto.html#chave=${encodeURIComponent(chave)}`, "posto", "noopener");
+      if (!nova) toast("O navegador bloqueou a aba. Libere os pop-ups deste endereço.", "warn");
+    });
+  }
+}
+
+export async function render() {
+  const alvo = el("launch-corpo");
+  if (!alvo) return;
+
+  let dados;
+  try {
+    dados = ultimo || (await api.get("/api/modulos"));
+    if (!dados) throw new Error("sem resposta do servidor");
+  } catch (err) {
+    /**
+     * Sem a lista não há tela — mas há saída. Um erro aqui com um ecrã vazio
+     * tranca a pessoa fora do sistema inteiro, porque é por esta tela que se
+     * entra no Tag.go. O botão de tentar de novo é o que impede isso.
+     */
+    alvo.innerHTML = `
+      <div class="launch-erro">
+        <b>Não consegui ler os módulos desta instalação.</b>
+        <span>${esc(err.message)}</span>
+        <button type="button" class="btn btn-outline" id="launchDeNovo">Tentar de novo</button>
+      </div>`;
+    const botao = el("launchDeNovo");
+    if (botao)
+      botao.addEventListener("click", async () => {
+        await carregar();
+        render();
+      });
+    return;
+  }
+
+  const instalados = dados.ativos || [];
+  const previstos = dados.previstos || [];
+  const falhos = dados.falhos || [];
+
+  const casa = (dados.plataforma && dados.plataforma.casa) || "";
+  const versao = (dados.plataforma && dados.plataforma.versao) || "";
+
+  const lembrado = moduloDireto(instalados);
+
+  alvo.innerHTML = `
+    ${
+      casa
+        ? `<div class="launch-casa">${esc(casa)}</div>`
+        : ""
+    }
+
+    <div class="mod-grade">
+      ${instalados.map((m) => cartao(m, { aberto: true })).join("")}
+      ${previstos.map((m) => cartao(m, { aberto: false })).join("")}
+    </div>
+
+    <div id="launch-posto"></div>
+
+    ${
+      falhos.length
+        ? `<div class="launch-falhos">
+             <b>${falhos.length} módulo(s) não subiram</b>
+             <ul>${falhos
+               .map((f) => `<li>${esc(f.id || f.nome || "sem id")} — ${esc(f.erro || "sem motivo")}</li>`)
+               .join("")}</ul>
+           </div>`
+        : ""
+    }
+
+    ${
+      instalados.length === 1
+        ? `<label class="launch-direto">
+             <input type="checkbox" id="launchDireto" ${lembrado ? "checked" : ""} />
+             <span>Abrir o ${esc(instalados[0].nome)} direto, sem passar por aqui</span>
+           </label>`
+        : ""
+    }
+
+    <div id="launch-upd"></div>
+
+    <div class="launch-pe">ConectFOOD ${esc(versao)}</div>`;
+
+  alvo.querySelectorAll("[data-abrir]").forEach((b) =>
+    b.addEventListener("click", () => aoAbrir(b.dataset.abrir))
+  );
+
+  /**
+   * A checagem vai no fim e SEM `await`: ela fala com a internet, e a tela de
+   * módulos não pode esperar a internet para aparecer. Numa casa sem conexão a
+   * espera seria de segundos, em cima da tela por onde se entra no sistema.
+   */
+  desenharAbas();
+  checarAtualizacao();
+  desenharPosto();
+
+  const caixa = el("launchDireto");
+  if (caixa) {
+    caixa.addEventListener("change", () => {
+      guardarDireto(caixa.checked ? instalados[0].id : null);
+      toast(
+        caixa.checked
+          ? `Da próxima vez o ${instalados[0].nome} abre direto. Para voltar aqui, use o botão ConectFOOD no menu.`
+          : "A tela de módulos volta a aparecer no login.",
+        "ok"
+      );
+    });
+  }
+}
+
+/** Os módulos instalados da última leitura — o main.js usa para decidir a rota. */
+export function instaladosConhecidos() {
+  return (ultimo && ultimo.ativos) || [];
+}
+
+export { CHAVE_DIRETO };

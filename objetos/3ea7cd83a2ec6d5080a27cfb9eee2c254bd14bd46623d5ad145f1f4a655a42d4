@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="escuro">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chek.go · Checklist de abertura e fechamento</title>
+    <!--
+      CHEK.GO — checklist de abertura e fechamento, página própria do ConectFOOD.
+      Mesma forma do Spec.go (public/fichas): abre pelo cartão da tela de entrada
+      (MODULOS_EXTERNOS em ../js/main.js). Fala só com /api/checklist.
+    -->
+    <link rel="stylesheet" href="../tema.css" />
+    <link rel="stylesheet" href="estilo.css" />
+  </head>
+  <body>
+    <header class="topo">
+      <div>
+        <div class="marca">Chek<b>.go</b></div>
+        <div class="sub">Abertura e fechamento de bar, salão e cozinha</div>
+      </div>
+      <div class="acoes-topo">
+        <label class="dia">Dia <input type="date" id="dia" /></label>
+        <button type="button" id="botaoVoltar" class="botao">Voltar</button>
+        <button type="button" id="botaoSair" class="botao">Sair</button>
+      </div>
+    </header>
+
+    <main>
+      <div id="aviso" class="aviso" hidden></div>
+      <div id="turnos" class="turnos"></div>
+
+      <section id="editor" class="editor" hidden>
+        <h2>Editar os checklists</h2>
+        <p class="sub">Os itens valem para os próximos dias. As marcações de hoje continuam como estão.</p>
+        <label class="campo">Checklist
+          <select id="modeloEditado"></select>
+        </label>
+        <ol id="itensEditados" class="itens-editados"></ol>
+        <div class="linha-botoes">
+          <button type="button" id="botaoNovoItem" class="botao">+ Item</button>
+          <button type="button" id="botaoSalvarItens" class="botao principal">Salvar itens</button>
+          <span id="msgEditor" class="sub"></span>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="js/main.js"></script>
+  </body>
+</html>

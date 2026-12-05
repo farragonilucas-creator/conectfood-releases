@@ -1,0 +1,81 @@
+"use strict";
+
+/**
+ * Lista inicial de categorias — cobertura padrão de um restaurante com
+ * cafeteria completa. É só um ponto de partida: a tela de Cadastros permite
+ * adicionar, renomear e desativar o que não se usa.
+ *
+ * A ordem é a que faz sentido na hora de contar estoque: começa pelo café,
+ * passa pela cozinha e termina no que não é comida.
+ */
+
+const CATEGORIAS_INICIAIS = [
+  "Café e torrados",
+  "Chás e solúveis",
+  "Laticínios",
+  "Frios e embutidos",
+  "Carnes e aves",
+  "Peixes e frutos do mar",
+  "Hortifruti",
+  "Padaria",
+  "Confeitaria e sobremesas",
+  "Mercearia seca",
+  "Grãos e cereais",
+  "Molhos e condimentos",
+  "Óleos e gorduras",
+  "Congelados",
+  "Xaropes e caldas",
+  "Doces e chocolates",
+  "Bebidas não alcoólicas",
+  "Bebidas alcoólicas",
+  "Embalagens e descartáveis",
+  "Higiene e limpeza",
+];
+
+/** Versão da semente: se subir, o sistema completa as categorias que faltam. */
+const VERSAO_SEMENTE = 2;
+
+/**
+ * Categorias que NÃO entram no CMV: o que a casa consome (embalagem, limpeza) e
+ * não vira prato. Marcadas de início; depois a casa desmarca se quiser (ver
+ * src/cmv.js e src/analise.js). Na versão 2 da semente, as que já existiam
+ * também passam a vir marcadas.
+ */
+const CATEGORIAS_FORA_DO_CMV = ["Embalagens e descartáveis", "Higiene e limpeza"];
+
+function ehForaDoCmvInicial(nome) {
+  return CATEGORIAS_FORA_DO_CMV.some((n) => n.toLowerCase() === String(nome || "").toLowerCase());
+}
+
+/**
+ * LOCAIS DE ARMAZENAGEM — onde cada coisa mora dentro da casa.
+ *
+ * Categoria responde "o que é isso"; local responde "onde está". São perguntas
+ * diferentes e as duas precisam de resposta: o mesmo Filé Mignon pode estar na
+ * câmara fria hoje e na cozinha daqui a uma hora, sem deixar de ser carne.
+ *
+ * O ganho maior não é o relatório — é a CONTAGEM. Contar estoque é uma pessoa
+ * numa sala, com uma prancheta, andando pela prateleira. Uma lista geral obriga
+ * a procurar cada item pela casa inteira e a marcar como faltante o que estava
+ * na sala do lado. Com local, a contagem da câmara fria lista só a câmara fria,
+ * e o que não foi bipado ali realmente não está ali.
+ *
+ * A ordem é a do caminho que se faz ao contar: começa onde chega mercadoria,
+ * passa pelo frio, entra na produção e termina no que não é comida.
+ */
+const LOCAIS_INICIAIS = [
+  "Estoque seco",
+  "Câmara fria (congelados)",
+  "Câmara resfriada",
+  "Geladeira da cozinha",
+  "Cozinha",
+  "Confeitaria",
+  "Bar",
+  "Balcão e vitrine",
+  "DML (material de limpeza)",
+];
+
+/** Sobe quando a lista de locais ganha item novo — os que faltarem são criados. */
+const VERSAO_LOCAIS = 1;
+
+module.exports = { CATEGORIAS_INICIAIS, CATEGORIAS_FORA_DO_CMV, ehForaDoCmvInicial, VERSAO_SEMENTE, LOCAIS_INICIAIS, VERSAO_LOCAIS };

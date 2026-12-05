@@ -1,0 +1,36 @@
+"use strict";
+
+/**
+ * ============================================================
+ *  CHEK.GO — checklist de abertura e fechamento, no ConectFOOD
+ * ============================================================
+ *
+ * Mesma forma de src/modulos/fichas.js: este arquivo só declara. A regra mora
+ * em src/checklist.js, as rotas em src/routes/checklist.js e a tela em
+ * public/checklist/.
+ */
+
+module.exports = {
+  id: "checklist",
+  nome: "Chek.go",
+  descricao:
+    "Checklist de abertura e fechamento de bar, salão e cozinha, com quem marcou e a que hora.",
+  versao: require("../../package.json").version,
+
+  permissao: "checklist.ver",
+
+  permissoes: [
+    {
+      grupo: "Chek.go (checklists)",
+      itens: [
+        { chave: "checklist.ver", nome: "Ver os checklists de abertura e fechamento" },
+        { chave: "checklist.marcar", nome: "Marcar itens feitos no checklist" },
+        { chave: "checklist.editar", nome: "Editar os itens dos checklists" },
+      ],
+    },
+  ],
+
+  abas: [{ id: "checklist", label: "Chek.go", icone: "✅", permissao: "checklist.ver" }],
+
+  rotas: [{ caminho: "/api/checklist", router: require("../routes/checklist") }],
+};

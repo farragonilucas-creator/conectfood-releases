@@ -1,0 +1,1101 @@
+"use strict";
+
+/**
+ * Backend de arquivo: tudo no data.json, em memória, com gravação atômica e
+ * enfileirada. É o modo de rodar na cozinha — sem internet e sem custo.
+ *
+ * Como o processo é único e o Node roda um pedido de cada vez, cada operação
+ * daqui já é atômica na prática: ninguém enxerga um estado pela metade.
+ */
+
+const store = require("../store");
+const estoque = require("../estoque");
+const porcionamento = require("../porcionamento");
+const baixa = require("../baixa");
+const zerar = require("../zerar");
+const { uid, agora, num, qtd, dinheiro } = require("../util");
+
+function criar() {
+  store.iniciar();
+  const base = () => store.dados();
+
+  /* ------------------------------ Config ------------------------------ */
+
+  const config = {
+    async ler() {
+      return copia(base().config);
+    },
+    async salvar(patch) {
+      Object.assign(base().config, patch, { atualizadoEm: agora() });
+      store.salvar();
+      return { ...base().config };
+    },
+  };
+
+  /* ------------------------------ Sessões ------------------------------ */
+  // Ficam em memória: o processo é único, não há outra instância para consultar.
+
+  const sessoesEmMemoria = new Map();
+
+  const sessoes = {
+    async criar(sessao) {
+      sessoesEmMemoria.set(sessao.token, sessao);
+      return sessao;
+    },
+    async ler(token) {
+      const s = sessoesEmMemoria.get(token);
+      if (!s) return null;
+      if (Date.parse(s.expiraEm) < Date.now()) {
+        sessoesEmMemoria.delete(token);
+        return null;
+      }
+      return s;
+    },
+    async apagar(token) {
+      sessoesEmMemoria.delete(token);
+    },
+    async apagarDoUsuario(userId) {
+      for (const [token, s] of sessoesEmMemoria) {
+        if (s.userId === userId) sessoesEmMemoria.delete(token);
+      }
+    },
+  };
+
+  /* --------------------------- Coleções simples --------------------------- */
+
+  /**
+   * Leitura sempre devolve CÓPIA, nunca a referência viva da base.
+   *
+   * Isso existe para os dois backends se comportarem igual: o Firestore, por
+   * natureza, devolve cópia. Enquanto este devolvia o objeto vivo, quem lia um
+   * registro e depois o atualizava via `atualizar()` via o objeto em mão mudar
+   * sozinho — e comparações do tipo "o nome mudou?" davam falso.
+   */
+  function copia(v) {
+    return v === null || v === undefined ? v : JSON.parse(JSON.stringify(v));
+  }
+
+  function colecao(nome) {
+    return {
+      async listar({ limite } = {}) {
+        const lista = base()[nome];
+        return copia(limite ? lista.slice(0, limite) : lista);
+      },
+      async achar(id) {
+        return copia(base()[nome].find((x) => x.id === id) || null);
+      },
+      async criar(item) {
+        const novo = { ...item, id: item.id || uid() };
+        base()[nome].unshift(novo);
+        store.salvar();
+        return copia(novo);
+      },
+      async atualizar(id, patch) {
+        const item = base()[nome].find((x) => x.id === id);
+        if (!item) return null;
+        Object.assign(item, patch, { id });
+        store.salvar();
+        return copia(item);
+      },
+      async excluir(id) {
+        const antes = base()[nome].length;
+        base()[nome] = base()[nome].filter((x) => x.id !== id);
+        store.salvar();
+        return base()[nome].length < antes;
+      },
+    };
+  }
+
+  const funcionarios = colecao("employees");
+  const perfis = colecao("perfis");
+  /**
+   * A etiqueta guarda ela mesma se está esperando impressão.
+   *
+   * Não há coleção separada de "fila" de propósito: a etiqueta JÁ existe no banco, e
+   * uma fila paralela seria uma segunda verdade para manter em sincronia. Marcar a
+   * própria etiqueta também faz reimpressão ser a mesma operação de impressão.
+   */
+  const etiquetas = {
+    ...colecao("labels"),
+    async pendentesDeImpressao({ limite = 200 } = {}) {
+      return copia(
+        base()
+          .labels.filter((l) => l.impressaoPendente === true)
+          // Mais antiga primeiro: a ordem em que foram pedidas é a ordem em que saem
+          .sort((a, b) => String(a.impressaoPedidaEm || "").localeCompare(String(b.impressaoPedidaEm || "")))
+          .slice(0, limite)
+      );
+    },
+    async marcarImpressao(ids, patch) {
+      let quantos = 0;
+      for (const item of base().labels) {
+        if (!ids.includes(item.id)) continue;
+        Object.assign(item, patch);
+        quantos += 1;
+      }
+      if (quantos) store.salvar();
+      return quantos;
+    },
+  };
+  const recebimentos = colecao("recebimentos");
+  const contagens = colecao("contagens");
+
+  const produtos = {
+    ...colecao("products"),
+    async listar({ incluirInativos = false } = {}) {
+      return copia(base().products.filter((p) => incluirInativos || p.ativo !== false));
+    },
+  };
+
+  /**
+   * FICHAS TÉCNICAS do Spec.go.
+   *
+   * `listar({ cardapio })` segue o mesmo molde do filtro de `produtos` acima
+   * — filtro específico sobrepondo o genérico de `colecao()`. A ficha nunca
+   * guarda custo calculado; isso é responsabilidade do Spec.go
+   * (servico/custoFicha.js), recalculado na hora a partir de `produtos` — se
+   * fosse guardado aqui, ficaria congelado no dia em que foi salvo e nunca
+   * mais acompanharia o custo real do Tag.go.
+   */
+  /** CHEK.GO: modelos (itens por setor e turno) e registros do dia. Ver src/routes/checklist.js. */
+  const checklistModelos = colecao("checklistModelos");
+  const checklistRegistros = colecao("checklistRegistros");
+
+  const fichas = {
+    ...colecao("fichas"),
+    async listar({ cardapio } = {}) {
+      const lista = base().fichas;
+      return copia(cardapio ? lista.filter((f) => f.cardapio === cardapio) : lista);
+    },
+  };
+
+  /**
+   * Os LOCAIS onde a mercadoria fica guardada.
+   *
+   * Espelha `categorias` de propósito — mesma ordenação, mesma regra de "não
+   * apaga, desativa" e mesma propagação de nome. O que muda é onde o vínculo
+   * mora: categoria pertence ao PRODUTO, local pertence à ETIQUETA, porque o
+   * volume físico é que se desloca pela casa. No produto o local é só o padrão
+   * herdado no lançamento.
+   */
+  const locais = {
+    ...colecao("locais"),
+    async listar({ incluirInativos = false } = {}) {
+      return copia(base().locais.filter((l) => incluirInativos || l.ativo !== false)).sort(
+        (a, b) =>
+          Number(a.ordem || 0) - Number(b.ordem || 0) ||
+          String(a.nome).localeCompare(String(b.nome), "pt-BR")
+      );
+    },
+    /**
+     * Quantas ETIQUETAS ATIVAS estão neste local. É o número que a tela mostra
+     * antes de desativar: local com mercadoria dentro não pode sumir da lista,
+     * senão aquele estoque fica sem endereço e some da contagem por local.
+     */
+    async emUso(id) {
+      const comEstoque = base().labels.filter((e) => !e.baixaEm && e.localId === id).length;
+      const comoPadrao = base().products.filter((p) => p.ativo !== false && p.localId === id).length;
+      return comEstoque + comoPadrao;
+    },
+    async propagarNome(id, nome) {
+      for (const e of base().labels) if (e.localId === id) e.localNome = nome;
+      for (const p of base().products) if (p.localId === id) p.localNome = nome;
+      store.salvar();
+    },
+  };
+
+  const categorias = {
+    ...colecao("categorias"),
+    async listar({ incluirInativos = false } = {}) {
+      return copia(base()
+        .categorias.filter((c) => incluirInativos || c.ativo !== false))
+        .sort((a, b) => Number(a.ordem || 0) - Number(b.ordem || 0) || String(a.nome).localeCompare(String(b.nome), "pt-BR"));
+    },
+    /** Quantos produtos ativos usam esta categoria — a tela avisa antes de desativar. */
+    async emUso(id) {
+      return base().products.filter((p) => p.ativo !== false && p.categoriaId === id).length;
+    },
+    /** Renomear propaga para os produtos, que guardam o nome para exibição. */
+    async propagarNome(id, nome) {
+      for (const p of base().products) if (p.categoriaId === id) p.categoria = nome;
+      store.salvar();
+    },
+  };
+
+  const fornecedores = {
+    ...colecao("fornecedores"),
+    async listar({ incluirInativos = false } = {}) {
+      return copia(base().fornecedores.filter((f) => incluirInativos || f.ativo !== false)).sort(
+        (a, b) => String(a.nome).localeCompare(String(b.nome), "pt-BR")
+      );
+    },
+    async emUso(id) {
+      return base().products.filter((p) => p.ativo !== false && p.fornecedorId === id).length;
+    },
+    async propagarNome(id, nome) {
+      for (const p of base().products) if (p.fornecedorId === id) p.fornecedor = nome;
+      store.salvar();
+    },
+  };
+
+  /**
+   * FATURAMENTO POR SEMANA.
+   *
+   * A SEMANA é a chave — não o id. Lançar a mesma semana duas vezes tem que
+   * CORRIGIR, não criar uma segunda: dois faturamentos para o mesmo período
+   * dariam dois CMV possíveis, e o relatório escolheria um sem ninguém saber
+   * qual. A chave é a data em que a semana fecha ("2026-08-04").
+   *
+   * O MÊS NÃO É LANÇADO. Ele é a soma das semanas que terminam nele — assim
+   * existe um lugar só para digitar, e nunca o caso de o mês dizer uma coisa e
+   * as semanas outra. Ver src/semana.js para por que a semana pertence ao mês em
+   * que fecha.
+   */
+  const faturamentos = {
+    ...colecao("faturamentos"),
+    async listar() {
+      return copia(base().faturamentos).sort((a, b) =>
+        String(b.semana || b.mes).localeCompare(String(a.semana || a.mes))
+      );
+    },
+    async daSemana(semana) {
+      return copia(base().faturamentos.find((f) => f.semana === semana) || null);
+    },
+    async salvar(registro) {
+      const b = base();
+      const existente = b.faturamentos.find((f) => f.semana === registro.semana);
+      if (existente) {
+        Object.assign(existente, registro, { id: existente.id });
+        store.salvar();
+        return copia(existente);
+      }
+      const novo = { ...registro, id: registro.id || uid() };
+      b.faturamentos.push(novo);
+      store.salvar();
+      return copia(novo);
+    },
+    async apagarSemana(semana) {
+      const b = base();
+      const antes = b.faturamentos.length;
+      b.faturamentos = b.faturamentos.filter((f) => f.semana !== semana);
+      store.salvar();
+      return b.faturamentos.length < antes;
+    },
+  };
+
+  /* --------------------------- Movimentações --------------------------- */
+
+  function gravarMovimentacao(registro) {
+    base().movimentacoes.unshift(registro);
+    // Mantém o arquivo em tamanho saudável
+    if (base().movimentacoes.length > 20000) base().movimentacoes.length = 20000;
+    return registro;
+  }
+
+  const movimentacoes = {
+    async consultar({ productId, tipo, desde, ate, limite = 300 } = {}) {
+      let lista = base().movimentacoes;
+      if (productId) lista = lista.filter((m) => m.productId === productId);
+      if (tipo) lista = lista.filter((m) => m.tipo === tipo);
+      if (desde) lista = lista.filter((m) => m.criadoEm >= desde);
+      if (ate) lista = lista.filter((m) => m.criadoEm <= `${ate}T23:59:59.999Z`);
+      return { total: lista.length, movimentacoes: lista.slice(0, limite) };
+    },
+  };
+
+  /* ---------------------------- Operações ---------------------------- */
+
+  const operacoes = {
+    /** Entrada de nota fiscal: valida tudo antes, depois aplica tudo. */
+    async receber({ numeroNF, fornecedor, dataRecebimento, responsavel, itens }) {
+      const b = base();
+      const preparados = [];
+
+      for (const item of itens) {
+        const produto = b.products.find((p) => p.id === item.productId);
+        if (!produto) return { erro: "Produto do item não encontrado" };
+        if (produto.ativo === false) return { erro: `${produto.nome} está desativado` };
+        preparados.push({
+          produto,
+          quantidade: qtd(item.quantidade),
+          valorNF: dinheiro(item.valorNF),
+          // Registro sanitário da chegada. Null quando não se mediu (produto seco).
+          temperatura: item.temperatura === undefined ? null : item.temperatura,
+          // Só contexto de compra — ver o comentário em src/routes/recebimentos.js
+          marca: item.marca || "",
+          embalagem: item.embalagem || "",
+        });
+      }
+
+      const loteRecebimento = uid();
+      const criados = [];
+
+      for (const { produto, quantidade, valorNF, temperatura, marca, embalagem } of preparados) {
+        const calculo = estoque.calcularEntrada({
+          estoqueAntes: produto.estoqueAtual,
+          custoAntes: produto.custoMedio,
+          quantidade,
+          valorTotal: valorNF,
+        });
+
+        const registro = {
+          id: uid(),
+          loteRecebimento,
+          productId: produto.id,
+          productNome: produto.nome,
+          quantidade,
+          unidade: produto.unidade,
+          valorNF,
+          custoUnitario: calculo.custoUnitario,
+          custoMedioApos: calculo.custoDepois,
+          numeroNF: numeroNF || "—",
+          fornecedor: fornecedor || produto.fornecedor || "—",
+          dataRecebimento,
+          temperatura: temperatura === undefined ? null : temperatura,
+          marca: marca || "",
+          embalagem: embalagem || "",
+          responsavel,
+          createdAt: agora(),
+        };
+
+        const mov = estoque.novaMovimentacao({
+          tipo: "entrada",
+          productId: produto.id,
+          productNome: produto.nome,
+          unidade: produto.unidade,
+          quantidade: calculo.quantidade,
+          estoqueAntes: calculo.estoqueAntes,
+          estoqueDepois: calculo.estoqueDepois,
+          custoUnitario: calculo.custoUnitario,
+          valor: valorNF,
+          motivo: `Recebimento NF ${registro.numeroNF}`,
+          origemTipo: "recebimento",
+          origemId: registro.id,
+          responsavel,
+        });
+
+        produto.estoqueAtual = calculo.estoqueDepois;
+        produto.custoMedio = calculo.custoDepois;
+        registro.movimentacaoId = mov.id;
+
+        gravarMovimentacao(mov);
+        b.recebimentos.unshift(registro);
+        criados.push(registro);
+      }
+
+      store.salvar();
+      return {
+        criados,
+        produtos: copia(b.products.filter((p) => p.ativo !== false)),
+        totalNF: dinheiro(criados.reduce((s, r) => s + r.valorNF, 0)),
+      };
+    },
+
+    /** Cria a etiqueta e, se pedido, baixa a manipulação do estoque. */
+    async criarEtiqueta({ etiqueta, baixarEstoque }) {
+      const b = base();
+      const produto = b.products.find((p) => p.id === etiqueta.productId);
+      if (!produto) return { erro: "Produto não encontrado" };
+
+      let aviso = null;
+      const final = { ...etiqueta, baixouEstoque: false, movimentacaoId: null };
+
+      if (baixarEstoque && final.pesoQuantidade > 0) {
+        const calculo = estoque.calcularSaida({
+          estoqueAntes: produto.estoqueAtual,
+          custoMedio: produto.custoMedio,
+          quantidade: final.pesoQuantidade,
+        });
+        const mov = estoque.novaMovimentacao({
+          tipo: "saida",
+          productId: produto.id,
+          productNome: produto.nome,
+          unidade: produto.unidade,
+          quantidade: -calculo.quantidade,
+          estoqueAntes: calculo.estoqueAntes,
+          estoqueDepois: calculo.estoqueDepois,
+          custoUnitario: calculo.custoUnitario,
+          valor: -calculo.valor,
+          motivo: "Manipulação (etiqueta)",
+          origemTipo: "etiqueta",
+          origemId: final.id,
+          responsavel: final.responsavel,
+        });
+        produto.estoqueAtual = calculo.estoqueDepois;
+        gravarMovimentacao(mov);
+
+        final.baixouEstoque = true;
+        final.movimentacaoId = mov.id;
+        final.valorBaixa = calculo.valor;
+        if (calculo.estoqueNegativo) {
+          aviso = `Estoque de ${produto.nome} ficou negativo (${produto.estoqueAtual} ${produto.unidade}). Confira se falta lançar algum recebimento.`;
+        }
+      }
+
+      b.labels.unshift(final);
+      store.salvar();
+      return { etiqueta: final, produto, aviso };
+    },
+
+    /**
+     * Baixa uma ou VÁRIAS etiquetas de uma vez.
+     *
+     * Em lote porque a contagem baixa dezenas de uma só vez, e uma chamada por
+     * etiqueta seria dezenas de gravações do arquivo inteiro. Ver src/baixa.js para
+     * a regra de quando a saída desconta do estoque lançado.
+     */
+    async baixarEtiquetas({
+      ids, motivo, motivoNome, contaComoPerda, responsavel, responsavelId, matricula,
+      origem, observacao, quando,
+    }) {
+      const b = base();
+      const campos = baixa.camposDeBaixa({
+        motivo, motivoNome, contaComoPerda, responsavel, responsavelId, matricula,
+        origem, observacao, quando,
+      });
+
+      const baixadas = [];
+      const movimentacoes = [];
+
+      for (const id of ids) {
+        const etiqueta = b.labels.find((l) => l.id === id);
+        if (!etiqueta || etiqueta.baixaEm) continue;
+
+        if (baixa.deveDescontar(etiqueta)) {
+          const produto = b.products.find((p) => p.id === etiqueta.productId);
+          if (produto) {
+            const mov = baixa.movimentacaoDaBaixa({
+              etiqueta, produto, motivoNome, responsavel, origem,
+            });
+            produto.estoqueAtual = mov.estoqueDepois;
+            gravarMovimentacao(mov);
+            movimentacoes.push(mov);
+          }
+        }
+
+        Object.assign(etiqueta, campos);
+        baixadas.push(copia(etiqueta));
+      }
+
+      if (baixadas.length) store.salvar();
+      return { baixadas, movimentacoes, quantidade: baixadas.length };
+    },
+
+    /**
+     * MOVER etiquetas de local.
+     *
+     * Vive aqui, junto das outras operações, porque grava movimentação — e no
+     * sistema inteiro só `operacoes` escreve no livro. Assim a troca do local e
+     * o registro de quem trocou acontecem juntos ou não acontecem.
+     *
+     * O estoque NÃO muda: quantidade e valor vão zero na movimentação. Mudar de
+     * prateleira não é entrada nem saída; o que se está gravando é o rastro.
+     */
+    async moverLocal({ ids, destino, responsavel }) {
+      const b = base();
+      const movidas = [];
+      const recusadas = [];
+
+      for (const id of ids) {
+        const etiqueta = b.labels.find((l) => l.id === id);
+        if (!etiqueta) {
+          recusadas.push({ id, motivo: "inexistente" });
+          continue;
+        }
+        if (etiqueta.baixaEm) {
+          recusadas.push({ id, motivo: "ja-saiu", productNome: etiqueta.productNome });
+          continue;
+        }
+        if (etiqueta.localId === destino.id) {
+          recusadas.push({ id, motivo: "ja-estava", productNome: etiqueta.productNome });
+          continue;
+        }
+
+        const anterior = etiqueta.localNome || "Sem local definido";
+        Object.assign(etiqueta, {
+          localId: destino.id,
+          localNome: destino.nome,
+          localMovidoEm: agora(),
+          localMovidoPor: responsavel,
+        });
+
+        gravarMovimentacao(
+          estoque.novaMovimentacao({
+            tipo: "local",
+            productId: etiqueta.productId,
+            productNome: etiqueta.productNome,
+            unidade: etiqueta.unidade,
+            quantidade: 0,
+            estoqueAntes: 0,
+            estoqueDepois: 0,
+            custoUnitario: 0,
+            valor: 0,
+            motivo: `${anterior} → ${destino.nome}`,
+            origemTipo: "mudanca-local",
+            origemId: etiqueta.id,
+            responsavel,
+          })
+        );
+
+        movidas.push({ ...copia(etiqueta), localAnterior: anterior });
+      }
+
+      if (movidas.length) store.salvar();
+      return { movidas, recusadas };
+    },
+
+    /**
+     * ZERAR o sistema. Ver src/zerar.js para o que cada escopo leva e o que nunca sai.
+     *
+     * A configuração é preservada campo a campo, e não por sorte: o código do
+     * administrador e os ajustes de impressora ficam no mesmo objeto que tudo o mais,
+     * e um `= {}` distraído trancaria a pessoa do lado de fora do próprio sistema.
+     */
+    async zerar({ escopo }) {
+      const b = base();
+      const antes = {};
+      for (const chave of escopo.apaga) antes[chave] = (b[chave] || []).length;
+
+      for (const chave of escopo.apaga) b[chave] = [];
+
+      if (escopo.zeraProdutos) {
+        for (const produto of b.products) {
+          produto.estoqueAtual = 0;
+          produto.custoMedio = 0;
+        }
+      }
+
+      /**
+       * Apagando as categorias, a semente roda de novo NA HORA.
+       *
+       * Marcar a versão como zero e esperar o próximo início não serve: o servidor já
+       * está de pé, e o sistema ficaria sem categoria nenhuma até alguém reiniciar —
+       * com o primeiro cadastro de produto travando.
+       */
+      if (escopo.apagaCadastros) {
+        b.config.sementeVersao = 0;
+        store.semear(b);
+      }
+
+      store.salvar();
+      return { antes, escopo: escopo.id };
+    },
+
+    /**
+     * Devolve etiquetas à circulação — o desfazer da baixa.
+     *
+     * Usado ao excluir uma contagem por etiqueta: sem isso, as etiquetas baixadas por
+     * ela ficariam fora para sempre e o estoque menor sem causa, aparecendo como uma
+     * falta que ninguém provocou.
+     */
+    async restaurarEtiquetas({ ids, responsavel, motivo }) {
+      const b = base();
+      const campos = baixa.camposDeRestauro();
+      const restauradas = [];
+
+      for (const id of ids) {
+        const etiqueta = b.labels.find((l) => l.id === id);
+        if (!etiqueta || !etiqueta.baixaEm) continue;
+
+        if (baixa.deveDescontar(etiqueta)) {
+          const produto = b.products.find((p) => p.id === etiqueta.productId);
+          if (produto) {
+            const mov = baixa.movimentacaoDoRestauro({ etiqueta, produto, responsavel, motivo });
+            produto.estoqueAtual = mov.estoqueDepois;
+            gravarMovimentacao(mov);
+          }
+        }
+
+        Object.assign(etiqueta, campos);
+        restauradas.push(copia(etiqueta));
+      }
+
+      if (restauradas.length) store.salvar();
+      return { restauradas, quantidade: restauradas.length };
+    },
+
+    /**
+     * Devolve ao estoque UM item que saiu, com a quantidade que sobrou (ex.: 40% da
+     * garrafa). Lança a entrada no livro e marca a etiqueta de volta na circulação, numa
+     * operação só. Ver src/baixa.js.
+     */
+    async devolverEtiqueta({ id, pesoPadrao, percentual, responsavel, motivo }) {
+      const b = base();
+      const etiqueta = b.labels.find((l) => l.id === id);
+      if (!etiqueta) return { erro: "Etiqueta não encontrada" };
+      if (!etiqueta.baixaEm) return { erro: "Essa etiqueta não está fora do estoque." };
+
+      const quantidadeNova = baixa.quantidadeDoRetorno({ pesoPadrao, percentual });
+      const produto = b.products.find((p) => p.id === etiqueta.productId);
+      if (!produto) return { erro: "Produto não encontrado" };
+
+      if (!etiqueta.baixouEstoque) {
+        const mov = baixa.movimentacaoDoRestauro({
+          etiqueta, produto, responsavel, quantidadeNova,
+          motivo: motivo || `Devolvida ao estoque (${percentual}% de ${pesoPadrao})`,
+        });
+        produto.estoqueAtual = mov.estoqueDepois;
+        gravarMovimentacao(mov);
+      }
+
+      Object.assign(etiqueta, baixa.camposDoRetorno({ etiqueta, produto, quantidadeNova, pesoPadrao }));
+      store.salvar();
+      return { etiqueta: copia(etiqueta), produto: copia(produto), quantidadeNova };
+    },
+
+    /**
+     * PORCIONAR: a peça vira N porções.
+     *
+     * Tudo em um passo só, e não "baixa a mãe" + "cria as filhas" em chamadas
+     * separadas: se o processo parasse no meio, ficariam porções órfãs sem origem, ou
+     * uma peça baixada sem porção nenhuma — e nos dois casos o custo se perde. As
+     * regras de dinheiro e as validações estão em src/porcionamento.js.
+     */
+    async porcionar({
+      etiquetaMaeId, quantas, pesoCada, porcoes, validadeDias,
+      responsavel, responsavelId, rolo, dataISO, local, locais,
+    }) {
+      const b = base();
+      const mae = b.labels.find((l) => l.id === etiquetaMaeId);
+      const produto = mae ? b.products.find((p) => p.id === mae.productId) : null;
+
+      const plano = porcionamento.planejar({
+        etiquetaMae: mae,
+        produto,
+        quantas,
+        pesoCada,
+        porcoes,
+        validadeDias,
+      });
+      if (plano.erro) return { erro: plano.erro };
+      if (!produto) return { erro: "Produto da etiqueta não encontrado" };
+
+      const filhas = porcionamento.montarFilhas({
+        mae,
+        produto,
+        plano,
+        responsavel,
+        responsavelId,
+        rolo,
+        dataISO,
+        local,
+        locais,
+      });
+
+      // A apara: quantidade sai, valor fica, custo médio sobe
+      const novo = porcionamento.estoqueDepoisDaApara({
+        estoqueAtual: produto.estoqueAtual,
+        custoMedio: produto.custoMedio,
+        perda: plano.calculo.perdaDeProcesso,
+      });
+
+      /**
+       * CUSTO DE FICHA: o que custa 1 unidade USÁVEL deste produto, medido pelo que foi
+       * porcionado — já descontadas as perdas. É o preço que a ficha técnica usa, no
+       * lugar do valor da nota. Só muda quando há porcionamento com peso aproveitado.
+       */
+      const custoFicha = plano.calculo.custoPorUnidadeDeOrigem;
+      if (custoFicha > 0) {
+        produto.custoFicha = custoFicha;
+        produto.custoFichaEm = dataISO;
+      }
+
+      let movimentacao = null;
+      if (novo.mudou) {
+        movimentacao = porcionamento.movimentacaoDaApara({
+          produto,
+          plano,
+          novo,
+          responsavel,
+          maeId: mae.id,
+        });
+        produto.estoqueAtual = novo.estoqueDepois;
+        produto.custoMedio = novo.custoDepois;
+        gravarMovimentacao(movimentacao);
+      }
+
+      Object.assign(mae, porcionamento.baixaDaMae({ quantas: plano.quantas, responsavel }));
+      // unshift: as porções recém-criadas aparecem no topo da lista
+      b.labels.unshift(...filhas);
+      store.salvar();
+
+      return {
+        mae: copia(mae),
+        porcoes: copia(filhas),
+        produto: copia(produto),
+        calculo: plano.calculo,
+        rendimentoPorcento: plano.rendimentoPorcento,
+        estoque: novo.mudou
+          ? { antes: qtd(novo.estoqueDepois + plano.calculo.perdaDeProcesso), depois: novo.estoqueDepois, custoDepois: novo.custoDepois }
+          : null,
+        movimentacaoId: movimentacao ? movimentacao.id : null,
+      };
+    },
+
+    /** Excluir etiqueta que baixou estoque devolve a quantidade. */
+    async excluirEtiqueta({ id, responsavel, motivo, motivoNome }) {
+      const b = base();
+      const etiqueta = b.labels.find((l) => l.id === id);
+      if (!etiqueta) return { erro: "Etiqueta não encontrada" };
+
+      let produto = null;
+      if (etiqueta.baixouEstoque && num(etiqueta.pesoQuantidade) > 0) {
+        produto = b.products.find((p) => p.id === etiqueta.productId);
+        if (produto) {
+          const calculo = estoque.calcularEntrada({
+            estoqueAntes: produto.estoqueAtual,
+            custoAntes: produto.custoMedio,
+            quantidade: etiqueta.pesoQuantidade,
+            valorTotal: num(etiqueta.pesoQuantidade) * num(produto.custoMedio),
+          });
+          gravarMovimentacao(
+            estoque.novaMovimentacao({
+              tipo: "entrada",
+              productId: produto.id,
+              productNome: produto.nome,
+              unidade: produto.unidade,
+              quantidade: calculo.quantidade,
+              estoqueAntes: calculo.estoqueAntes,
+              estoqueDepois: calculo.estoqueDepois,
+              custoUnitario: calculo.custoUnitario,
+              valor: dinheiro(calculo.quantidade * calculo.custoUnitario),
+              // O motivo da exclusão vai no livro: sem ele, o estorno fica sem explicação
+              motivo: `Estorno de etiqueta excluída${motivoNome ? ` (${motivoNome})` : ""}`,
+              origemTipo: "etiqueta-estorno",
+              origemId: etiqueta.id,
+              responsavel,
+            })
+          );
+          produto.estoqueAtual = calculo.estoqueDepois;
+          produto.custoMedio = calculo.custoDepois;
+        }
+      }
+
+      b.labels = b.labels.filter((l) => l.id !== id);
+      store.salvar();
+      return { estornado: etiqueta.baixouEstoque === true, produto };
+    },
+
+    /** Perda, descarte ou consumo lançado à mão. */
+    async registrarPerda({ productId, quantidade, motivo, responsavel }) {
+      const b = base();
+      const produto = b.products.find((p) => p.id === productId);
+      if (!produto) return { erro: "Produto não encontrado" };
+
+      const calculo = estoque.calcularSaida({
+        estoqueAntes: produto.estoqueAtual,
+        custoMedio: produto.custoMedio,
+        quantidade,
+      });
+      const mov = estoque.novaMovimentacao({
+        tipo: "saida",
+        productId: produto.id,
+        productNome: produto.nome,
+        unidade: produto.unidade,
+        quantidade: -calculo.quantidade,
+        estoqueAntes: calculo.estoqueAntes,
+        estoqueDepois: calculo.estoqueDepois,
+        custoUnitario: calculo.custoUnitario,
+        valor: -calculo.valor,
+        motivo,
+        origemTipo: "perda",
+        responsavel,
+      });
+      produto.estoqueAtual = calculo.estoqueDepois;
+      gravarMovimentacao(mov);
+      store.salvar();
+
+      return {
+        movimentacao: mov,
+        produto,
+        valorPerda: calculo.valor,
+        aviso: calculo.estoqueNegativo
+          ? `Estoque de ${produto.nome} ficou negativo (${produto.estoqueAtual} ${produto.unidade}).`
+          : null,
+      };
+    },
+
+    /** Contagem física: ajusta cada item e apura a quebra em reais. */
+    async contar({ categoria, observacao, responsavel, itens }) {
+      const b = base();
+      const preparados = [];
+      for (const item of itens) {
+        const produto = b.products.find((p) => p.id === item.productId);
+        if (produto) preparados.push({ produto, contada: qtd(item.quantidadeContada) });
+      }
+      if (preparados.length === 0) return { erro: "Nenhum produto válido na contagem" };
+
+      const registro = {
+        id: uid(),
+        categoria,
+        observacao,
+        responsavel,
+        itens: [],
+        totalItens: preparados.length,
+        itensComDiferenca: 0,
+        totalQuebraValor: 0,
+        totalSobraValor: 0,
+        totalDiferencaValor: 0,
+        createdAt: agora(),
+      };
+
+      for (const { produto, contada } of preparados) {
+        const calculo = estoque.calcularAjuste({
+          estoqueAntes: produto.estoqueAtual,
+          custoMedio: produto.custoMedio,
+          quantidadeContada: contada,
+        });
+
+        let movId = null;
+        if (calculo.diferenca !== 0) {
+          const mov = estoque.novaMovimentacao({
+            tipo: "ajuste",
+            productId: produto.id,
+            productNome: produto.nome,
+            unidade: produto.unidade,
+            quantidade: calculo.diferenca,
+            estoqueAntes: calculo.estoqueAntes,
+            estoqueDepois: calculo.estoqueDepois,
+            custoUnitario: calculo.custoUnitario,
+            valor: calculo.valorDiferenca,
+            motivo:
+              calculo.diferenca < 0 ? "Quebra apurada em contagem" : "Sobra apurada em contagem",
+            origemTipo: "contagem",
+            origemId: registro.id,
+            responsavel,
+          });
+          gravarMovimentacao(mov);
+          movId = mov.id;
+
+          registro.itensComDiferenca += 1;
+          registro.totalDiferencaValor += calculo.valorDiferenca;
+          if (calculo.valorDiferenca < 0) registro.totalQuebraValor += calculo.valorDiferenca;
+          else registro.totalSobraValor += calculo.valorDiferenca;
+        }
+
+        produto.estoqueAtual = calculo.estoqueDepois;
+
+        registro.itens.push({
+          productId: produto.id,
+          produtoNome: produto.nome,
+          unidade: produto.unidade,
+          quantidadeAnterior: calculo.estoqueAntes,
+          quantidadeContada: contada,
+          diferenca: calculo.diferenca,
+          custoUnitario: calculo.custoUnitario,
+          valorDiferenca: calculo.valorDiferenca,
+          movimentacaoId: movId,
+        });
+      }
+
+      registro.totalDiferencaValor = dinheiro(registro.totalDiferencaValor);
+      registro.totalQuebraValor = dinheiro(registro.totalQuebraValor);
+      registro.totalSobraValor = dinheiro(registro.totalSobraValor);
+      /**
+       * `totalFaltaValor` é o nome certo; `totalQuebraValor` fica ao lado dele.
+       *
+       * Faltar não é o mesmo que perder: o item pode ter sido consumido sem baixa,
+       * estragado, ou lançado errado — e as três coisas produzem a mesma falta. Chamar
+       * de quebra afirmava prejuízo sem prova, e inflava o número que a gerência usa
+       * para decidir. O nome antigo continua gravado porque bases já existentes têm
+       * histórico apoiado nele: tirar quebraria o passado para consertar a palavra.
+       */
+      registro.totalFaltaValor = registro.totalQuebraValor;
+
+      b.contagens.unshift(registro);
+      store.salvar();
+      return { registro, produtos: copia(b.products.filter((p) => p.ativo !== false)) };
+    },
+
+    /**
+     * Excluir contagem DESFAZ os ajustes que ela fez.
+     *
+     * Excluir sem desfazer seria pior que não excluir: o registro sumiria e a
+     * quebra continuaria no estoque, sem nada explicando de onde veio. Cada
+     * ajuste volta ao valor anterior e gera uma movimentação de estorno, para o
+     * livro continuar contando a história inteira.
+     */
+    async desfazerContagem({ id, responsavel }) {
+      const b = base();
+      const contagem = b.contagens.find((c) => c.id === id);
+      if (!contagem) return { erro: "Contagem não encontrada" };
+
+      const estornos = [];
+      for (const item of contagem.itens || []) {
+        if (num(item.diferenca) === 0) continue;
+        const produto = b.products.find((p) => p.id === item.productId);
+        if (!produto) continue;
+
+        const estoqueAntes = qtd(produto.estoqueAtual);
+        const voltarPara = qtd(item.quantidadeAnterior);
+        const diferenca = qtd(voltarPara - estoqueAntes);
+        const custoUnitario = num(item.custoUnitario);
+
+        produto.estoqueAtual = voltarPara;
+        const mov = estoque.novaMovimentacao({
+          tipo: "ajuste",
+          productId: produto.id,
+          productNome: produto.nome,
+          unidade: produto.unidade,
+          quantidade: diferenca,
+          estoqueAntes,
+          estoqueDepois: voltarPara,
+          custoUnitario,
+          valor: dinheiro(diferenca * custoUnitario),
+          motivo: "Estorno de contagem excluída",
+          origemTipo: "contagem-estorno",
+          origemId: contagem.id,
+          responsavel,
+        });
+        gravarMovimentacao(mov);
+        estornos.push({ produtoNome: produto.nome, de: estoqueAntes, para: voltarPara });
+      }
+
+      b.contagens = b.contagens.filter((c) => c.id !== id);
+      store.salvar();
+      return {
+        contagem,
+        estornos,
+        produtos: copia(b.products.filter((p) => p.ativo !== false)),
+      };
+    },
+  };
+
+  /* ------------------------------ Registro de acessos ------------------------------ */
+
+  const auditoria = {
+    async registrar(entrada) {
+      const lista = base().auditoria;
+      lista.push({ id: uid(), ...entrada });
+      const excesso = lista.length - 20000;
+      if (excesso > 0) lista.splice(0, excesso);
+      store.salvar();
+      return entrada;
+    },
+
+    /** Mais recentes primeiro. Filtros são todos opcionais e combinam entre si. */
+    async listar({ limite = 200, pessoa = "", acao = "", de = "", ate = "", resultado = "" } = {}) {
+      const p = pessoa.toLowerCase();
+      const a = acao.toLowerCase();
+      const filtrados = base()
+        .auditoria.filter((e) => {
+          if (p && !String(e.pessoaNome || "").toLowerCase().includes(p)) return false;
+          if (a && !String(e.acao || "").toLowerCase().includes(a)) return false;
+          if (resultado && e.resultado !== resultado) return false;
+          if (de && e.quando < de) return false;
+          if (ate && e.quando > ate) return false;
+          return true;
+        });
+      return copia(filtrados.slice(-limite).reverse());
+    },
+  };
+
+  /* ------------------------------ Backup ------------------------------ */
+
+  /**
+   * Retrato completo do sistema, no formato que o backup grava e a restauração
+   * lê. É o mesmo formato nos dois backends de propósito: um backup tirado da
+   * cozinha pode ser restaurado na nuvem e vice-versa.
+   */
+  async function exportar() {
+    const b = base();
+    return {
+      schemaVersion: b.schemaVersion,
+      config: copia(b.config),
+      funcionarios: copia(b.employees),
+      perfis: copia(b.perfis),
+      categorias: copia(b.categorias),
+      fornecedores: copia(b.fornecedores),
+      // Antes faltava: a restauração perdia todos os locais de armazenagem.
+      locais: copia(b.locais),
+      produtos: copia(b.products),
+      etiquetas: copia(b.labels),
+      recebimentos: copia(b.recebimentos),
+      contagens: copia(b.contagens),
+      movimentacoes: copia(b.movimentacoes),
+      faturamentos: copia(b.faturamentos || []),
+      fichas: copia(b.fichas || []),
+      checklistModelos: copia(b.checklistModelos || []),
+      checklistRegistros: copia(b.checklistRegistros || []),
+      auditoria: copia(b.auditoria || []),
+    };
+  }
+
+  /**
+   * Troca a base inteira pelo conteúdo de um backup. Quem chama tira um backup
+   * de segurança ANTES (ver src/backup.js), para a troca ter volta.
+   */
+  async function restaurarBackup(exportado) {
+    store.restaurarDeExportacao(exportado);
+    // Sessões guardam permissões do momento do login: depois de trocar a base,
+    // ninguém deve continuar logado com um perfil que talvez não exista mais.
+    sessoesEmMemoria.clear();
+    return { ok: true };
+  }
+
+  /* ------------------------------ Painel ------------------------------ */
+
+  async function resumo() {
+    const b = base();
+    const trintaDias = new Date(Date.now() - 30 * 86400000).toISOString();
+    const recentes = b.movimentacoes.filter((m) => m.criadoEm >= trintaDias);
+    return {
+      produtos: b.products.filter((p) => p.ativo !== false),
+      etiquetasAtivas: b.labels.filter((l) => !l.baixaEm),
+      movimentacoesRecentes: recentes,
+      ultimaContagem: b.contagens[0] || null,
+    };
+  }
+
+  async function saude() {
+    const b = base();
+    return {
+      ...store.saude(),
+      backend: "arquivo",
+      sessoesAtivas: sessoesEmMemoria.size,
+      contagens: {
+        produtos: b.products.length,
+        etiquetas: b.labels.length,
+        recebimentos: b.recebimentos.length,
+        movimentacoes: b.movimentacoes.length,
+        // As três abaixo entraram junto com a tela de zerar: sem elas, o resumo do
+        // que vai ser apagado mostrava zero justamente no que seria apagado.
+        contagens: b.contagens.length,
+        categorias: b.categorias.length,
+        fornecedores: b.fornecedores.length,
+        faturamentos: (b.faturamentos || []).length,
+        fichas: (b.fichas || []).length,
+        checklistModelos: (b.checklistModelos || []).length,
+        checklistRegistros: (b.checklistRegistros || []).length,
+      },
+    };
+  }
+
+  return {
+    tipo: "arquivo",
+    config,
+    sessoes,
+    funcionarios,
+    perfis,
+    categorias,
+    locais,
+    fornecedores,
+    produtos,
+    etiquetas,
+    recebimentos,
+    contagens,
+    movimentacoes,
+    faturamentos,
+    fichas,
+    checklistModelos,
+    checklistRegistros,
+    operacoes,
+    auditoria,
+    exportar,
+    restaurarBackup,
+    resumo,
+    saude,
+  };
+}
+
+module.exports = { criar };

@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="escuro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fin.go · Financeiro</title>
+<link rel="icon" href="/marca/favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../tema.css">
+<style>
+/* Concreto e vidro do salão: cinza com leve viés quente, tinta azul-grafite como destaque, verde/vermelho só para dinheiro entrando/saindo */
+:root{
+  /* Fin.go veste o tema do ConectFOOD (../tema.css): grafite, verde só para
+     dinheiro entrando e para a ação principal, vermelho para vencido/saindo. */
+  --bg:var(--grafite);  --surface-2:var(--surface-alta);  --fg:var(--ink); 
+  --accent:var(--verde); --accent-fg:var(--petroleo); --accent-soft:var(--verde-fundo);
+  --pos:var(--verde); --neg:var(--vencido-texto); --warn:var(--vencendo); --pos-soft:var(--verde-fundo); --neg-soft:var(--vencido-fundo); --warn-soft:var(--vencendo-fundo);
+  --wood:var(--verde);
+  --f-ui:"Manrope", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-brand:"Poppins", system-ui, sans-serif;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 var(--f-ui);font-variant-numeric:tabular-nums}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.app{display:grid;grid-template-columns:220px 1fr;min-height:100vh}
+aside{background:var(--surface);border-right:1px solid var(--line);padding:18px 12px;position:sticky;top:0;height:100vh;overflow:auto}
+.marca{display:flex;align-items:baseline;gap:8px;padding:0 8px 16px}
+.marca b{font:600 26px/1 var(--f-brand);letter-spacing:-.01em}
+.voltar{display:block;font-size:12px;color:var(--muted);text-decoration:none;padding:0 8px 12px}
+.voltar:hover{color:var(--accent)}
+.marca span{color:var(--wood);font-size:12px;text-transform:uppercase;letter-spacing:.12em;font-weight:600}
+nav{display:flex;flex-direction:column;gap:2px}
+nav .sec{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);padding:12px 10px 4px}
+nav button{all:unset;cursor:pointer;padding:8px 10px;border-radius:6px;display:flex;justify-content:space-between;align-items:center}
+nav button:hover{background:var(--surface-2)}
+nav button[aria-current="true"]{background:var(--accent-soft);color:var(--accent);font-weight:600}
+nav .badge{background:var(--neg);color:#fff;border-radius:10px;font-size:11px;padding:0 6px;font-weight:600}
+main{min-width:0;padding-block:20px 60px;padding-left:max(24px,env(safe-area-inset-left,0px));padding-right:max(24px,env(safe-area-inset-right,0px))}
+.topo{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:18px}
+.topo h1{font-size:22px;margin:0;font-weight:700;text-wrap:balance}
+.mesnav{display:flex;align-items:center;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:2px}
+.mesnav button{all:unset;cursor:pointer;padding:6px 10px;border-radius:6px}
+.mesnav button:hover{background:var(--surface-2)}
+.mesnav strong{min-width:130px;text-align:center}
+.salvo{font-size:12px;color:var(--muted)}
+.btn{border:1px solid var(--line);background:var(--surface);padding:7px 12px;border-radius:7px;cursor:pointer;font-weight:500;white-space:nowrap}
+.btn:hover{border-color:var(--muted)}
+.btn.pri{background:var(--accent);color:var(--accent-fg);border-color:var(--accent)}
+.btn.rec{background:var(--pos);color:var(--petroleo);border-color:var(--pos)}
+.btn.des{background:var(--vencido);color:#fff;border-color:var(--vencido)}
+.btn.mini{padding:3px 8px;font-size:12px}
+.btn.link{border:0;background:none;color:var(--accent);padding:3px 4px}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+.linha{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:18px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px;min-width:0}
+.card h3{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.card .v{font-size:22px;font-weight:700}
+.card .s{font-size:12px;color:var(--muted);margin-top:2px}
+.painel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px;min-width:0}
+.painel h2{font-size:15px;margin:0 0 12px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.pos{color:var(--pos)} .neg{color:var(--neg)} .muted{color:var(--muted)} .warn{color:var(--warn)}
+.tabela{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:640px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;background:var(--surface-2);position:sticky;top:0}
+td.n,th.n{text-align:right;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+tbody tr:hover{background:var(--surface-2)}
+tfoot td{font-weight:700;background:var(--surface-2)}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600;white-space:nowrap}
+.p-quitado,.p-nf-ok,.p-confirmado,.p-conciliado{background:var(--pos-soft);color:var(--pos)}
+.p-atrasado,.p-sem-nf,.p-nf-cancelada,.p-fraude,.p-divergente{background:var(--neg-soft);color:var(--neg)}
+.p-hoje,.p-verificar,.p-parcial{background:var(--warn-soft);color:var(--warn)}
+.p-aberto,.p-dispensado,.p-pendente,.p-ignorado{background:var(--surface-2);color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);background:var(--surface);border-radius:16px;padding:4px 12px;cursor:pointer;font-size:13px}
+.chip[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.filtros{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+input[type=text],input[type=number],input[type=date],input[type=search],input[type=password],select,textarea{border:1px solid var(--line);background:var(--surface);border-radius:7px;padding:7px 9px;min-width:0;max-width:100%}
+textarea{width:100%;min-height:70px}
+label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);font-weight:500}
+label > *{color:var(--fg);font-size:14px;font-weight:400}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.form .full{grid-column:1/-1}
+.modal-fundo{position:fixed;inset:0;background:rgba(10,12,10,.45);display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto;z-index:50}
+.modal{background:var(--surface);border-radius:12px;width:100%;max-width:760px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.modal h2{margin:0 0 14px;font-size:18px}
+.modal .acoes{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;margin-top:18px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{all:unset;cursor:pointer;padding:6px 12px}
+.seg button[aria-pressed="true"]{background:var(--fg);color:var(--bg)}
+.toast{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:8px;z-index:60;max-width:90vw}
+.alerta{border:1px solid var(--neg);background:var(--neg-soft);color:var(--fg);border-radius:10px;padding:12px 14px;margin-bottom:14px}
+.aviso{border:1px solid var(--line);background:var(--surface-2);border-radius:10px;padding:12px 14px;margin-bottom:14px}
+.vazio{padding:28px;text-align:center;color:var(--muted)}
+.dre td:first-child{white-space:nowrap}
+.dre tr.t td{font-weight:700;background:var(--surface-2)}
+.dre tr.g td:first-child{cursor:pointer}
+.dre tr.c td:first-child{padding-left:28px;color:var(--muted)}
+.grafico svg{width:100%;height:auto;display:block}
+.integ{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+.integ .card p{margin:6px 0 10px;color:var(--muted)}
+.estado{font-size:12px;font-weight:600}
+code{background:var(--surface-2);padding:1px 5px;border-radius:4px;font-size:12px}
+@media (max-width:860px){
+  .app{grid-template-columns:1fr}
+  aside{position:sticky;top:0;height:auto;z-index:20;padding:8px 0;border-right:0;border-bottom:1px solid var(--line)}
+  .marca{padding:4px max(16px,env(safe-area-inset-left,0px)) 8px}
+  nav{flex-direction:row;overflow-x:auto;padding:0 12px;gap:4px}
+  nav .sec{display:none}
+  nav button{white-space:nowrap}
+  main{padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+.espelho{font-size:13px}
+.espelho .cab{display:grid;grid-template-columns:1fr auto;gap:12px;border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px}
+.espelho .cab h3{margin:0 0 4px;font-size:16px}
+.espelho .grade{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px 16px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:10px}
+.espelho .grade div span{display:block;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.espelho .chave{font-family:ui-monospace,Consolas,monospace;font-size:12px;letter-spacing:.04em;word-break:break-all}
+.espelho table{min-width:760px;font-size:12px}
+.espelho td,.espelho th{padding:5px 7px}
+#impressao{display:none}
+@media print{
+  body{background:#fff;color:#000}
+  .app,#modal,#toast{display:none!important}
+  #impressao{display:block}
+  #impressao .espelho{page-break-after:always;color:#000}
+  #impressao .espelho:last-child{page-break-after:auto}
+  #impressao .tabela{overflow:visible;border-color:#999}
+  #impressao table{min-width:0}
+  #impressao th{background:#eee!important;color:#000}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="marca"><b>Fin.go</b><span>Financeiro</span></div>
+    <a class="voltar" href="/">← Módulos do ConectFOOD</a>
+    <nav id="nav"></nav>
+  </aside>
+  <main id="main"><div class="vazio">Carregando os dados…</div></main>
+</div>
+<div id="modal"></div>
+<div id="toast" class="toast" hidden></div>
+<div id="impressao"></div>
+<script src="logica.js"></script>
+<script src="app.js"></script>
+<script src="nf-pagar.js"></script>
+</body>
+</html>

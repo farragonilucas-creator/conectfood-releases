@@ -1,0 +1,187 @@
+"use strict";
+
+/**
+ * CHEK.GO — a regra do checklist de abertura e fechamento.
+ *
+ * Quatro modelos: cada setor (bar e salão, cozinha) tem uma abertura e um
+ * fechamento. Cada modelo é uma lista de itens que o gerente pode editar. Todo
+ * dia, cada modelo ganha um REGISTRO: quem marcou cada item, e a que hora.
+ *
+ * Este arquivo não fala com o banco nem com a rede — só decide: o que é o
+ * padrão, como se chamam os ids, e o que conta como turno concluído. Quem
+ * guarda e quem responde é src/routes/checklist.js.
+ */
+
+const { uid } = require("./util");
+
+const SETORES = {
+  "bar-salao": "Bar e salão",
+  cozinha: "Cozinha",
+};
+
+const TURNOS = {
+  abertura: "Abertura",
+  fechamento: "Fechamento",
+};
+
+/** O CHECK padrão. Ponto de partida: o gerente edita depois na tela. */
+const PADRAO = {
+  "bar-salao": {
+    abertura: [
+      "Conferir limpeza das mesas e cadeiras",
+      "Repor guardanapos, palitos e saleiros",
+      "Conferir cardápios e carta de vinhos limpos",
+      "Ligar som e ar-condicionado, ajustar luz",
+      "Conferir estoque de bebidas da câmara (cervejas, refrigerantes, água)",
+      "Preparar gelo, limões e frutas dos drinks",
+      "Conferir caixa e máquina de cartão",
+      "Conferir copos e taças limpos e sem marca",
+      "Checar banheiros (papel, sabão, limpeza)",
+      "Verificar uniforme e apresentação da equipe",
+    ],
+    fechamento: [
+      "Fechar contas e conferir caixa e cartões",
+      "Guardar cardápios e objetos de valor",
+      "Recolher e lavar copos, taças e louças do salão",
+      "Limpar balcão do bar e pia",
+      "Desligar cafeteira, máquinas e equipamentos",
+      "Conferir temperatura das geladeiras do bar",
+      "Anotar faltas de bebida para repor no dia seguinte",
+      "Varrer e limpar o piso do salão",
+      "Trancar portas, janelas e alarme",
+    ],
+  },
+  cozinha: {
+    abertura: [
+      "Higienizar bancadas e equipamentos antes de usar",
+      "Conferir temperatura da câmara fria e do freezer (anotar)",
+      "Conferir validade e etiquetas dos produtos abertos",
+      "Verificar o óleo e o estado da fritadeira",
+      "Separar e conferir o mise en place do dia",
+      "Acender fogões, forno e chapas e testar",
+      "Conferir EPIs: touca, avental, luvas",
+      "Verificar estoque de descartáveis e limpeza",
+      "Conferir lixeiras e sacos de lixo",
+    ],
+    fechamento: [
+      "Desligar fogões, forno, chapas e fritadeira",
+      "Descartar sobras conforme o procedimento e lançar a perda no Tag.go",
+      "Etiquetar e guardar sobras com data e validade",
+      "Conferir temperatura da câmara fria e do freezer (anotar)",
+      "Limpar e higienizar bancadas, pias e equipamentos",
+      "Limpar coifa e chão",
+      "Retirar o lixo e acondicionar",
+      "Lavar utensílios e guardar",
+      "Conferir registros de gás e trancar",
+    ],
+  },
+};
+
+const MAX_ITENS = 60;
+const TAM_MIN_TEXTO = 2;
+const TAM_MAX_TEXTO = 200;
+
+const DATA = /^\d{4}-\d{2}-\d{2}$/;
+
+function setorValido(s) {
+  return Object.prototype.hasOwnProperty.call(SETORES, s);
+}
+
+function turnoValido(t) {
+  return Object.prototype.hasOwnProperty.call(TURNOS, t);
+}
+
+function dataValida(d) {
+  return DATA.test(String(d || ""));
+}
+
+/** Id fixo do modelo: um por setor e turno, sempre o mesmo. */
+function idDoModelo(setor, turno) {
+  return `${setor}_${turno}`;
+}
+
+/** Id fixo do registro: um por dia, setor e turno. Dispensa listar a coleção inteira. */
+function idDoRegistro(data, setor, turno) {
+  return `${data}_${setor}_${turno}`;
+}
+
+/** O modelo como nasce, antes de o gerente mexer. Itens ganham id estável. */
+function modeloInicial(setor, turno) {
+  return {
+    id: idDoModelo(setor, turno),
+    setor,
+    turno,
+    itens: PADRAO[setor][turno].map((texto) => ({ id: uid(), texto })),
+    atualizadoEm: new Date().toISOString(),
+  };
+}
+
+/**
+ * Valida a lista que o gerente enviou. Devolve { itens } limpa ou { erro }.
+ *
+ * Item que já existia (mesmo id) mantém o id, para as marcações do dia não se
+ * perderem quando o gerente só corrige um texto. Id desconhecido vira item novo.
+ */
+function conferirItens(entrada, existentes = []) {
+  if (!Array.isArray(entrada)) return { erro: "Envie a lista de itens." };
+  if (entrada.length === 0) return { erro: "O checklist precisa de pelo menos um item." };
+  if (entrada.length > MAX_ITENS) return { erro: `Um checklist tem no máximo ${MAX_ITENS} itens.` };
+
+  const conhecidos = new Set(existentes.map((i) => i.id));
+  const vistos = new Set();
+  const itens = [];
+
+  for (const bruto of entrada) {
+    const texto = String((bruto && bruto.texto) || "").trim().replace(/\s+/g, " ");
+    if (texto.length < TAM_MIN_TEXTO) return { erro: "Cada item precisa de um texto." };
+    if (texto.length > TAM_MAX_TEXTO) return { erro: `Item muito longo (máximo ${TAM_MAX_TEXTO} letras).` };
+
+    let id = bruto && bruto.id && conhecidos.has(bruto.id) ? bruto.id : uid();
+    if (vistos.has(id)) id = uid();
+    vistos.add(id);
+    itens.push({ id, texto });
+  }
+  return { itens };
+}
+
+/** Quantos itens o dia já tem feitos, e se o turno está concluído. */
+function situacao(modelo, registro) {
+  const marcacoes = (registro && registro.marcacoes) || {};
+  const itens = modelo.itens.map((item) => {
+    const m = marcacoes[item.id];
+    return {
+      id: item.id,
+      texto: item.texto,
+      feito: Boolean(m && m.feito),
+      por: m && m.feito ? m.por : null,
+      em: m && m.feito ? m.em : null,
+    };
+  });
+  const feitos = itens.filter((i) => i.feito).length;
+  return {
+    setor: modelo.setor,
+    setorNome: SETORES[modelo.setor],
+    turno: modelo.turno,
+    turnoNome: TURNOS[modelo.turno],
+    modeloId: modelo.id,
+    total: itens.length,
+    feitos,
+    concluido: itens.length > 0 && feitos === itens.length,
+    itens,
+  };
+}
+
+module.exports = {
+  SETORES,
+  TURNOS,
+  PADRAO,
+  MAX_ITENS,
+  setorValido,
+  turnoValido,
+  dataValida,
+  idDoModelo,
+  idDoRegistro,
+  modeloInicial,
+  conferirItens,
+  situacao,
+};

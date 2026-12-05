@@ -1,0 +1,513 @@
+/* Monta o app: login, navegação e ligação entre as telas. */
+
+import { api, guardarToken, temToken, quandoPerderSessao } from "./api.js";
+import { estado, ehAdmin, carregarTudo } from "./state.js";
+import { registrar as registrarBus } from "./bus.js";
+import { el, esc, toast } from "./util.js";
+
+import * as dashboard from "./views/dashboard.js";
+import * as etiquetas from "./views/etiquetas.js";
+import * as recebimento from "./views/recebimento.js";
+import * as porcionamento from "./views/porcionamento.js";
+import * as saida from "./views/saida.js";
+import * as contagem from "./views/contagem.js";
+import * as produtos from "./views/produtos.js";
+import * as cadastros from "./views/cadastros.js";
+import * as funcionarios from "./views/funcionarios.js";
+import * as compras from "./views/compras.js";
+import * as relatorios from "./views/relatorios.js";
+import * as analise from "./views/analise.js";
+import * as configuracoes from "./views/config.js";
+import * as launcher from "./views/launcher.js";
+
+/**
+ * Cada aba declara a permissão que a libera. A nav se monta sozinha a partir
+ * disso, então criar um perfil novo na tela já muda o menu de quem o usa — sem
+ * ninguém precisar mexer aqui.
+ */
+const ABAS = [
+  { id: "dashboard", label: "Início", icon: "▦", view: dashboard, permissao: "painel.ver" },
+  { id: "etiquetas", label: "Etiquetas", icon: "🏷", view: etiquetas, permissao: "etiquetas.criar" },
+  { id: "recebimento", label: "Recebimento", icon: "🚚", view: recebimento, permissao: "recebimento.lancar" },
+  /**
+   * Porcionamento fica ENTRE recebimento e contagem porque é essa a ordem do dia na
+   * cozinha: chega, porciona, conta. Menu que não segue o fluxo do trabalho obriga a
+   * pessoa a procurar.
+   */
+  { id: "porcionamento", label: "Porcionamento", icon: "🔪", view: porcionamento, permissao: "etiquetas.criar" },
+  /**
+   * Saída vem logo depois de porcionamento porque é o mesmo momento do dia: o que sai
+   * da câmara sai pronto ou porcionado. E fica ANTES da contagem porque contar é
+   * conferir — se a saída não estiver sendo registrada, a contagem só descobre o
+   * estrago depois.
+   */
+  { id: "saida", label: "Saída", icon: "📤", view: saida, permissao: "etiquetas.baixar" },
+  { id: "contagem", label: "Contagem", icon: "🧮", view: contagem, permissao: "contagem.fazer" },
+  { id: "produtos", label: "Produtos", icon: "📦", view: produtos, permissao: "produtos.ver" },
+  { id: "cadastros", label: "Cadastros", icon: "🗂", view: cadastros, permissao: "cadastros.gerenciar" },
+  { id: "funcionarios", label: "Funcionários", icon: "👤", view: funcionarios, permissao: "funcionarios.gerenciar" },
+  /**
+   * Compras fica logo antes de Relatórios/Análise: é a mesma leitura do
+   * recebimento, só que por produto em vez de por nota — "onde está mais
+   * barato, que marca, de quem" — e não "o que aconteceu no período".
+   */
+  { id: "compras", label: "Compras", icon: "🛒", view: compras, permissao: "relatorios.ver" },
+  { id: "relatorios", label: "Relatórios", icon: "📄", view: relatorios, permissao: "relatorios.ver" },
+  /**
+   * Análise vem DEPOIS de Relatórios porque é a leitura de cima: relatórios
+   * respondem "o que aconteceu", análise responde "quanto isso custou".
+   */
+  { id: "analise", label: "Análise", icon: "📊", view: analise, permissao: "relatorios.ver" },
+  { id: "config", label: "Configurações", icon: "⚙", view: configuracoes, permissao: "config.gerenciar" },
+];
+
+/** Abas que a pessoa pode ver, na ordem. */
+function abasLiberadas() {
+  return ABAS.filter((a) => !a.permissao || estado.pode(a.permissao));
+}
+
+/**
+ * MÓDULOS QUE NÃO MORAM NESTA CASCA DE APP.
+ *
+ * A chave é o id que o servidor manda em `/api/modulos` (mesmo id de `CARA`
+ * em views/launcher.js). O Tag.go (`estoque`) é a casca que este arquivo
+ * monta; o Spec.go (`fichas`) é outro módulo do ConectFOOD, com tela
+ * PRÓPRIA (`public/fichas/`) — abrir o cartão dele é navegar para a página
+ * dele, não trocar de aba aqui dentro. A sessão é a mesma (o token em
+ * `sessionStorage` sobrevive à navegação na mesma aba do navegador), então
+ * não existe segundo login — só segunda tela.
+ */
+const MODULOS_EXTERNOS = {
+  checklist: "/checklist/",
+  fichas: "/fichas/",
+  fin: "/fin/",
+  ponto: "/ponto/",
+};
+
+/** Numa cozinha o tablet fica na bancada: sessão parada cai sozinha. */
+const MINUTOS_INATIVIDADE = 25;
+let timerInatividade = null;
+
+/* ----------------------------- Telas ----------------------------- */
+
+function mostrar(tela) {
+  el("login-screen").style.display = tela === "login" ? "flex" : "none";
+  el("force-pin-screen").classList.toggle("on", tela === "trocarPin");
+  el("launch-screen").classList.toggle("on", tela === "launch");
+  // A tela do app é `flex` (lateral + conteúdo), então quem manda é a classe:
+  // mexer no style.display aqui apagaria o layout.
+  el("app-screen").classList.toggle("on", tela === "app");
+  if (tela !== "app") fecharGaveta();
+}
+
+function desenhar() {
+  const aba = ABAS.find((a) => a.id === estado.abaAtual) || ABAS[0];
+  Promise.resolve(aba.view.render()).catch((err) => toast(err.message, "error"));
+}
+
+function irPara(id) {
+  const aba = ABAS.find((a) => a.id === id);
+  if (!aba || (aba.permissao && !estado.pode(aba.permissao))) return;
+  estado.abaAtual = id;
+  ABAS.forEach((a) => {
+    const secao = el(`tab-${a.id}`);
+    if (secao) secao.hidden = a.id !== id;
+  });
+  el("mainNav").querySelectorAll("button").forEach((b) => {
+    const ativo = b.dataset.aba === id;
+    b.classList.toggle("active", ativo);
+    b.setAttribute("aria-current", ativo ? "page" : "false");
+  });
+  fecharGaveta(); // no celular, escolher a tela fecha a gaveta
+  desenhar();
+}
+
+function montarNav() {
+  const nav = el("mainNav");
+  nav.innerHTML = abasLiberadas()
+    .map(
+      (a) => `<button type="button" data-aba="${a.id}" class="${estado.abaAtual === a.id ? "active" : ""}"
+        title="${a.label}"><span class="ic" aria-hidden="true">${a.icon}</span><span class="rot">${a.label}</span></button>`
+    )
+    .join("");
+  nav.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => irPara(b.dataset.aba)));
+}
+
+/* --------------------- Menu lateral: gaveta e recolher --------------------- */
+
+const CHAVE_MENU = "taggo.menuRecolhido";
+
+function fecharGaveta() {
+  document.body.classList.remove("menu-aberto");
+  const botao = el("navAbrir");
+  if (botao) botao.setAttribute("aria-expanded", "false");
+}
+
+function alternarGaveta() {
+  const aberta = document.body.classList.toggle("menu-aberto");
+  el("navAbrir").setAttribute("aria-expanded", aberta ? "true" : "false");
+}
+
+function aplicarRecolhido(recolhido) {
+  document.body.classList.toggle("menu-recolhido", recolhido);
+  const botao = el("navRecolher");
+  botao.setAttribute("aria-pressed", recolhido ? "true" : "false");
+  botao.querySelector(".ic").textContent = recolhido ? "»" : "«";
+  botao.querySelector(".rot").textContent = recolhido ? "expandir" : "recolher menu";
+  botao.title = recolhido ? "Expandir o menu" : "Recolher o menu";
+}
+
+/**
+ * Teclado no menu: ↑ ↓ andam, Home e End pulam para as pontas.
+ *
+ * Não é enfeite de acessibilidade. O tablet da bancada costuma ter teclado
+ * acoplado, e quem está de luva ou com a mão suja prefere não tocar na tela.
+ */
+function ligarMenu() {
+  el("navAbrir").addEventListener("click", alternarGaveta);
+  el("sideVeu").addEventListener("click", fecharGaveta);
+  el("navRecolher").addEventListener("click", () => {
+    const novo = !document.body.classList.contains("menu-recolhido");
+    aplicarRecolhido(novo);
+    try {
+      localStorage.setItem(CHAVE_MENU, novo ? "1" : "0");
+    } catch {}
+  });
+
+  el("mainNav").addEventListener("keydown", (e) => {
+    const botoes = [...el("mainNav").querySelectorAll("button")];
+    const atual = botoes.indexOf(document.activeElement);
+    if (atual < 0) return;
+    let alvo = -1;
+    if (e.key === "ArrowDown") alvo = (atual + 1) % botoes.length;
+    else if (e.key === "ArrowUp") alvo = (atual - 1 + botoes.length) % botoes.length;
+    else if (e.key === "Home") alvo = 0;
+    else if (e.key === "End") alvo = botoes.length - 1;
+    if (alvo < 0) return;
+    e.preventDefault();
+    botoes[alvo].focus();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") fecharGaveta();
+  });
+
+  let guardado = "0";
+  try {
+    guardado = localStorage.getItem(CHAVE_MENU) || "0";
+  } catch {}
+  aplicarRecolhido(guardado === "1");
+}
+
+async function recarregarTudo() {
+  await carregarTudo();
+  desenhar();
+}
+
+registrarBus({ render: desenhar, recarregar: recarregarTudo, irPara });
+
+/* ----------------------------- Login ----------------------------- */
+
+let pin = "";
+
+function desenharPin() {
+  const display = el("pinDisplay");
+  if (pin.length === 0) {
+    display.textContent = "digite seu código";
+    display.classList.add("empty");
+  } else {
+    display.textContent = "•".repeat(pin.length);
+    display.classList.remove("empty");
+  }
+  el("pinEnter").disabled = pin.length === 0;
+}
+
+function ligarTeclado() {
+  document.querySelectorAll(".keypad button[data-k]").forEach((b) =>
+    b.addEventListener("click", () => {
+      if (pin.length >= 8) return;
+      pin += b.dataset.k;
+      el("pinError").textContent = "";
+      desenharPin();
+    })
+  );
+  el("pinBack").addEventListener("click", () => { pin = pin.slice(0, -1); desenharPin(); });
+  el("pinClear").addEventListener("click", () => { pin = ""; desenharPin(); });
+  el("pinEnter").addEventListener("click", entrar);
+
+  // Teclado físico também funciona (mais rápido no computador do escritório)
+  document.addEventListener("keydown", (e) => {
+    if (el("login-screen").style.display === "none") return;
+    if (/^[0-9]$/.test(e.key) && pin.length < 8) {
+      pin += e.key;
+      el("pinError").textContent = "";
+      desenharPin();
+    } else if (e.key === "Backspace") {
+      pin = pin.slice(0, -1);
+      desenharPin();
+    } else if (e.key === "Enter") {
+      entrar();
+    }
+  });
+}
+
+async function entrar() {
+  if (!pin) return;
+  const botao = el("pinEnter");
+  botao.disabled = true;
+  try {
+    const r = await api.post("/api/login", { pin });
+    guardarToken(r.token);
+    estado.usuario = r.user;
+    estado.nomeSistema = r.nomeSistema || estado.nomeSistema;
+    pin = "";
+    desenharPin();
+    el("pinError").textContent = "";
+    await abrirPlataforma();
+  } catch (err) {
+    el("pinError").textContent = err.message;
+    pin = "";
+    desenharPin();
+    botao.disabled = false;
+  }
+}
+
+/**
+ * DEPOIS DO LOGIN VEM A PLATAFORMA, NÃO O MÓDULO.
+ *
+ * A tela inicial do ConectFOOD é onde se escolhe o que abrir. Quem só usa o
+ * Tag.go pode marcar "abrir direto" e nunca mais ver esta tela — e aí a volta
+ * é pelo botão ConectFOOD no menu lateral.
+ *
+ * A leitura dos módulos vem ANTES da decisão de propósito: decidir primeiro e
+ * ler depois faria a tela de módulos piscar no caminho de quem pediu para não
+ * vê-la.
+ */
+async function abrirPlataforma() {
+  aplicarNome();
+  if (estado.usuario.precisaTrocarPin) {
+    mostrar("trocarPin");
+    return;
+  }
+
+  const lista = await launcher.carregar();
+
+  /**
+   * A ESCOLHA DO ADMINISTRADOR VEM PRIMEIRO.
+   *
+   * `telaInicial` é política da casa, decidida na tela de Pessoas do
+   * ConectFOOD: "o cozinheiro entra direto no Tag.go". A preferência guardada
+   * no navegador ("abrir direto") é conveniência de quem usa aquele tablet.
+   *
+   * Quando as duas existem, a política ganha — senão bastaria desmarcar uma
+   * caixinha no tablet para contornar a configuração da casa. O caminho de
+   * volta para a plataforma continua sendo o botão ConectFOOD no menu, e ele
+   * segue valendo: isto decide onde a pessoa CAI, não onde ela pode ir.
+   */
+  const porPolitica = (estado.usuario && estado.usuario.telaInicial) || "";
+  const direto = porPolitica || launcher.moduloDireto(lista.ativos || []);
+  if (direto) {
+    if (MODULOS_EXTERNOS[direto]) {
+      location.href = MODULOS_EXTERNOS[direto];
+      return;
+    }
+    await abrirApp();
+    return;
+  }
+
+  el("launchNome").textContent = estado.usuario.nome;
+  mostrar("launch");
+  launcher.render();
+
+  /**
+   * OS DADOS CARREGAM AQUI, NO FUNDO, e não só ao abrir o módulo.
+   *
+   * Na rede da cozinha o carregamento inteiro leva alguns segundos. Feito
+   * durante a escolha do módulo, ele acontece enquanto a pessoa olha a tela —
+   * e o Tag.go abre instantâneo. Feito depois, cada entrada tem uma espera em
+   * branco que não precisava existir.
+   */
+  carregarTudo().catch(() => {
+    /* se falhar, o abrirApp tenta de novo e aí sim avisa */
+  });
+}
+
+async function abrirApp() {
+  aplicarNome();
+  if (estado.usuario.precisaTrocarPin) {
+    mostrar("trocarPin");
+    return;
+  }
+  el("userNome").textContent = estado.usuario.nome;
+  el("userCargo").textContent = estado.usuario.perfilNome || (ehAdmin() ? "administrador" : "funcionário");
+  montarNav();
+  mostrar("app");
+  try {
+    await carregarTudo();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+  // Se a pessoa não pode ver o painel, abre na primeira aba que ela pode
+  const liberadas = abasLiberadas();
+  if (!liberadas.some((a) => a.id === estado.abaAtual)) {
+    estado.abaAtual = liberadas.length ? liberadas[0].id : "dashboard";
+  }
+  if (liberadas.length === 0) {
+    el("mainNav").innerHTML = "";
+    document.querySelector("main").innerHTML =
+      `<div class="empty"><div class="big">Seu perfil não libera nenhuma tela</div>
+       <div>Peça ao administrador para revisar as permissões do seu perfil.</div></div>`;
+    return;
+  }
+  irPara(estado.abaAtual);
+  reiniciarInatividade();
+}
+
+function aplicarNome() {
+  /**
+   * A MARCA NO MENU NÃO MUDA — o nome do cliente, sim.
+   *
+   * Antes o nome configurável virava o rótulo ao lado do logotipo, o que fazia
+   * sentido quando o sistema era de uma casa só. Como produto, a marca Tag.go é
+   * fixa: é ela que o cliente está usando, e trocá-la pelo nome dele apagaria de
+   * quem é o software.
+   *
+   * O nome que o cliente escolhe passa a viver onde ele é útil: na aba do
+   * navegador, que é como se distingue duas casas abertas lado a lado.
+   */
+  const nome = estado.nomeSistema || "Tag.go";
+  document.title = nome === "Tag.go" ? "Tag.go · Controle de cozinha" : `${nome} · Tag.go`;
+}
+
+function sair(mensagem) {
+  guardarToken(null);
+  estado.usuario = null;
+  estado.abaAtual = "dashboard";
+  clearTimeout(timerInatividade);
+  mostrar("login");
+  desenharPin();
+  if (mensagem) el("pinError").textContent = mensagem;
+}
+
+/* ------------------- Troca obrigatória do código ------------------- */
+
+function ligarTrocaObrigatoria() {
+  el("fp_sair").addEventListener("click", () => sair());
+  el("fp_salvar").addEventListener("click", async () => {
+    const atual = el("fp_atual").value;
+    const novo = el("fp_novo").value;
+    const conf = el("fp_conf").value;
+    const msg = el("fp_msg");
+    const botao = el("fp_salvar");
+
+    if (!atual || !novo) {
+      msg.innerHTML = `<div class="msg error">Preencha o código atual e o novo.</div>`;
+      return;
+    }
+    if (novo !== conf) {
+      msg.innerHTML = `<div class="msg error">A confirmação não confere.</div>`;
+      return;
+    }
+    if (!/^\d{6,10}$/.test(novo)) {
+      msg.innerHTML = `<div class="msg error">O código deve ter de 6 a 10 dígitos.</div>`;
+      return;
+    }
+
+    botao.disabled = true;
+    try {
+      await api.put("/api/config", { adminPinAtual: atual, adminPinNovo: novo });
+      ["fp_atual", "fp_novo", "fp_conf"].forEach((id) => { el(id).value = ""; });
+      msg.innerHTML = "";
+      estado.usuario.precisaTrocarPin = false;
+      await abrirPlataforma();
+      toast("Código atualizado. Anote em lugar seguro.");
+    } catch (err) {
+      msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+      botao.disabled = false;
+    }
+  });
+}
+
+/* --------------------- A plataforma --------------------- */
+
+function ligarPlataforma() {
+  /**
+   * O cartão que a pessoa abriu decide se fica aqui (o Tag.go, nesta mesma
+   * casca de app) ou se navega para fora (um módulo com tela própria, como
+   * o Spec.go — ver `MODULOS_EXTERNOS`). O `id` já chega certo do servidor
+   * (`b.dataset.abrir` em views/launcher.js).
+   */
+  launcher.ligar((moduloId) => {
+    if (MODULOS_EXTERNOS[moduloId]) {
+      location.href = MODULOS_EXTERNOS[moduloId];
+      return;
+    }
+    // "saida" é a aba do próprio Tag.go: abre o app e já vai para ela
+    abrirApp().then(() => {
+      if (moduloId === "saida") irPara("saida");
+    });
+  });
+
+  const voltar = el("btnPlataforma");
+  if (voltar) {
+    voltar.addEventListener("click", async () => {
+      el("launchNome").textContent = estado.usuario ? estado.usuario.nome : "";
+      mostrar("launch");
+      launcher.voltarParaModulos();
+      await launcher.carregar();
+      launcher.render();
+    });
+  }
+
+  const sairDaqui = el("launchSair");
+  if (sairDaqui) sairDaqui.addEventListener("click", () => sair());
+}
+
+/* ----------------------- Inatividade ----------------------- */
+
+function reiniciarInatividade() {
+  clearTimeout(timerInatividade);
+  if (!estado.usuario) return;
+  timerInatividade = setTimeout(async () => {
+    try {
+      await api.post("/api/logout", {});
+    } catch {}
+    sair("Sessão encerrada por inatividade.");
+  }, MINUTOS_INATIVIDADE * 60 * 1000);
+}
+
+["click", "keydown", "touchstart"].forEach((evento) =>
+  document.addEventListener(evento, () => {
+    if (estado.usuario) reiniciarInatividade();
+  }, { passive: true })
+);
+
+/* ----------------------------- Início ----------------------------- */
+
+quandoPerderSessao(() => sair("Sessão expirada. Entre novamente."));
+
+el("btnLogout").addEventListener("click", async () => {
+  try {
+    await api.post("/api/logout", {});
+  } catch {}
+  sair();
+});
+
+ligarTeclado();
+ligarTrocaObrigatoria();
+ligarMenu();
+ligarPlataforma();
+desenharPin();
+
+// Recarregar a página não obriga a digitar o código de novo (dentro da mesma aba)
+(async function retomarSessao() {
+  if (!temToken()) return;
+  try {
+    const r = await api.get("/api/sessao");
+    estado.usuario = r.user;
+    estado.nomeSistema = r.nomeSistema || estado.nomeSistema;
+    await abrirPlataforma();
+  } catch {
+    sair();
+  }
+})();

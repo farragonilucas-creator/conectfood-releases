@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="pt-BR" data-tema="escuro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Posto de ponto · ConectFOOD</title>
+<link rel="icon" href="/marca/favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../tema.css">
+<link rel="stylesheet" href="posto.css">
+</head>
+<body>
+<div class="tela">
+  <div class="esq">
+    <div class="topo">
+      <div>
+        <div class="relogio" id="relogio">--:--:--</div>
+        <div class="data" id="data"></div>
+      </div>
+      <div class="marca">Posto de ponto · <b>ConectFOOD</b></div>
+    </div>
+    <div class="camera">
+      <video id="video" autoplay playsinline muted></video>
+      <div class="guia"></div>
+      <div class="dica-qr" id="dicaQr">Aproxime o QR do crachá</div>
+      <div class="contagem" id="contagem"></div>
+      <div class="flash" id="flash"></div>
+      <div class="semcam" id="semcam"></div>
+    </div>
+  </div>
+
+  <div class="dir">
+    <div class="msg-erro" id="erro"></div>
+
+    <section id="etapaPin">
+      <h1>Bater o ponto</h1>
+      <p class="sub">Mostre o QR do crachá para a câmera — ou digite seu código (6 a 10 números)</p>
+      <div class="pin" id="bolinhas"></div>
+      <div class="teclado" id="teclado"></div>
+      <button class="confirmar" id="confirmar" disabled>Confirmar</button>
+    </section>
+
+    <section id="etapaAcao" class="oculto" style="display:flex;flex-direction:column;flex:1">
+      <h1 id="saudacao">Olá</h1>
+      <p class="sub" id="estadoTxt"></p>
+      <div class="acoes" id="acoes"></div>
+      <div class="marcadas" id="marcadas"></div>
+    </section>
+
+    <section id="etapaOk" class="oculto" style="display:flex;flex-direction:column;flex:1">
+      <div class="comprovante">
+        <div class="check">✓</div>
+        <div id="okTipo" style="font-size:24px"></div>
+        <div class="hora" id="okHora"></div>
+        <div class="det" id="okDet"></div>
+      </div>
+    </section>
+  </div>
+</div>
+<div class="rodape">
+  <a id="voltar" href="/">← Voltar ao ConectFOOD</a>
+  <a id="telaCheia">Tela cheia</a>
+</div>
+
+<script src="jsQR.js"></script>
+<script src="posto.js"></script>
+</body>
+</html>

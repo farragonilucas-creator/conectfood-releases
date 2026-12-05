@@ -1,0 +1,203 @@
+"use strict";
+
+/**
+ * Perfis de acesso.
+ *
+ * Antes existiam dois cargos fixos no código: admin e funcionário. Agora o que
+ * cada pessoa pode fazer é uma LISTA DE PERMISSÕES, e os perfis que agrupam
+ * essas permissões são cadastráveis na tela. Trocar o que um cargo pode fazer
+ * deixou de ser mexer no código.
+ *
+ * Regra de ouro: a permissão é conferida no SERVIDOR, em cada rota. Esconder o
+ * botão na tela é conveniência, não segurança — quem souber o endereço da API
+ * chamaria direto.
+ */
+
+/** Catálogo de tudo que se pode permitir, agrupado como aparece na tela. */
+const CATALOGO = [
+  {
+    grupo: "Operação do dia",
+    itens: [
+      { chave: "painel.ver", nome: "Ver o painel inicial" },
+      { chave: "etiquetas.criar", nome: "Criar e imprimir etiquetas" },
+      { chave: "etiquetas.baixar", nome: "Dar baixa em etiqueta" },
+      { chave: "etiquetas.excluir", nome: "Excluir etiqueta (devolve ao estoque)" },
+      { chave: "recebimento.lancar", nome: "Lançar recebimento de mercadoria" },
+      { chave: "contagem.fazer", nome: "Fazer contagem de estoque" },
+      { chave: "perdas.lancar", nome: "Lançar perda e descarte" },
+    ],
+  },
+  {
+    grupo: "Cadastros",
+    itens: [
+      { chave: "produtos.ver", nome: "Ver o catálogo de produtos" },
+      { chave: "produtos.cadastrar", nome: "Cadastrar e editar produtos" },
+      { chave: "produtos.desativar", nome: "Desativar produto" },
+      { chave: "cadastros.gerenciar", nome: "Gerenciar categorias e fornecedores" },
+    ],
+  },
+  {
+    grupo: "Gestão",
+    itens: [
+      { chave: "relatorios.ver", nome: "Ver relatórios" },
+      { chave: "contagem.excluir", nome: "Excluir contagem (desfaz os ajustes)" },
+      { chave: "backup.gerenciar", nome: "Fazer e baixar backup" },
+    ],
+  },
+  {
+    grupo: "Administração",
+    itens: [
+      { chave: "funcionarios.gerenciar", nome: "Cadastrar funcionários e trocar códigos" },
+      { chave: "perfis.gerenciar", nome: "Criar perfis e definir permissões" },
+      { chave: "config.gerenciar", nome: "Mudar configurações do sistema" },
+    ],
+  },
+  /**
+   * Fichas técnicas (Spec.go). O módulo declara essas mesmas chaves em
+   * src/modulos/fichas.js — ver testes/modulos.js: "toda permissão do Tag.go
+   * existe no catálogo da plataforma". Sem esta entrada aqui, nenhum perfil
+   * conseguiria conceder fichas.ver/fichas.editar (limparPermissoes só aceita
+   * chaves que estão em TODAS), e a tela de Perfis mostraria a permissão sem
+   * ninguém poder marcá-la.
+   */
+  {
+    grupo: "Fichas técnicas",
+    itens: [
+      { chave: "fichas.ver", nome: "Ver fichas técnicas" },
+      { chave: "fichas.editar", nome: "Criar e editar fichas técnicas" },
+    ],
+  },
+  /**
+   * Financeiro (Fin.go). Mesmas chaves de src/modulos/fin.js, pelo mesmo
+   * motivo do bloco de cima. Gerente e Funcionário NÃO nascem com elas — ver
+   * src/routes/fin.js: financeiro se libera de propósito, na tela de Perfis.
+   */
+  {
+    grupo: "Financeiro (Fin.go)",
+    itens: [
+      { chave: "fin.ver", nome: "Ver o financeiro (contas, extrato, notas, relatórios)" },
+      { chave: "fin.lancar", nome: "Lançar no financeiro, conciliar e buscar na SEFAZ e nos bancos" },
+    ],
+  },
+  /**
+   * Chek.go — checklists de abertura e fechamento. Mesmas chaves de
+   * src/modulos/checklist.js. O Funcionário marca o próprio turno (nasce com
+   * isso, ver PERFIS_INICIAIS); quem muda os itens é o gerente.
+   */
+  {
+    grupo: "Chek.go (checklists)",
+    itens: [
+      { chave: "checklist.ver", nome: "Ver os checklists de abertura e fechamento" },
+      { chave: "checklist.marcar", nome: "Marcar itens feitos no checklist" },
+      { chave: "checklist.editar", nome: "Editar os itens dos checklists" },
+    ],
+  },
+  /**
+   * Equipe e ponto (Time.go). Mesmas chaves de src/modulos/ponto.js. A
+   * ficha tem salário: Gerente e Funcionário NÃO nascem com elas, como no
+   * Fin.go. O posto de ponto não depende disto (cada um bate com o próprio
+   * código, sem sessão).
+   */
+  {
+    grupo: "Equipe e ponto (Time.go)",
+    itens: [
+      { chave: "ponto.ver", nome: "Ver ponto, escala, fichas (com salário) e fechamento" },
+      { chave: "ponto.gerenciar", nome: "Editar fichas, gerar escala, ajustar marcações e lançar atestados" },
+    ],
+  },
+];
+
+/** Lista plana de todas as chaves válidas. */
+const TODAS = CATALOGO.flatMap((g) => g.itens.map((i) => i.chave));
+
+/** Nome legível de uma permissão, para mensagem de erro que se entende. */
+const NOMES = Object.fromEntries(
+  CATALOGO.flatMap((g) => g.itens.map((i) => [i.chave, i.nome]))
+);
+
+/**
+ * Perfis que já vêm cadastrados.
+ *
+ * O de Funcionário é exatamente o que se espera de quem está na bancada: dá
+ * entrada, etiqueta, conta e lança perda — mas não cadastra produto, não mexe em
+ * fornecedor e não apaga contagem.
+ */
+const PERFIS_INICIAIS = [
+  {
+    id: "PERFILADMIN",
+    nome: "Administrador",
+    descricao: "Acesso total, inclusive a perfis, funcionários e configurações.",
+    protegido: true, // não pode ser apagado nem perder permissão: senão ninguém entra
+    permissoes: TODAS,
+  },
+  {
+    id: "PERFILGERENTE",
+    nome: "Gerente",
+    descricao: "Faz tudo da operação e vê relatórios, mas não mexe em acessos.",
+    protegido: false,
+    permissoes: TODAS.filter(
+      (p) =>
+        !["funcionarios.gerenciar", "perfis.gerenciar", "config.gerenciar"].includes(p) &&
+        !p.startsWith("fin.") &&
+        !p.startsWith("ponto.")
+    ),
+  },
+  {
+    id: "PERFILFUNC",
+    nome: "Funcionário",
+    descricao: "Operação da cozinha: entrada, etiqueta, contagem, perda e cadastro de produto. Não desativa produto.",
+    protegido: false,
+    permissoes: [
+      "painel.ver",
+      "etiquetas.criar",
+      "etiquetas.baixar",
+      // Quem imprime a etiqueta errada é quem percebe o erro. Excluir devolve a
+      // quantidade ao estoque e fica registrado no nome de quem fez, então é
+      // seguro deixar na bancada — o contrário seria chamar o gerente por um
+      // erro de digitação. Se você preferir tirar, é na tela de Perfis.
+      "etiquetas.excluir",
+      "recebimento.lancar",
+      "contagem.fazer",
+      "perdas.lancar",
+      "produtos.ver",
+      "produtos.cadastrar",
+      "checklist.ver",
+      "checklist.marcar",
+    ],
+  },
+];
+
+/**
+ * Versão da semente. Subir a versão faz `semearPerfis` rodar de novo: cria os
+ * perfis que faltam e aplica as migrações de permissão listadas em MIGRACOES.
+ */
+const VERSAO_PERFIS = 3;
+
+/**
+ * Permissões acrescentadas a perfis já existentes numa versão posterior.
+ * Chave: versão em que a permissão passou a valer para o perfil.
+ */
+const MIGRACOES = [
+  { versao: 2, perfilId: "PERFILFUNC", adicionar: ["produtos.cadastrar"] },
+  { versao: 3, perfilId: "PERFILFUNC", adicionar: ["checklist.ver", "checklist.marcar"] },
+];
+
+/** Só aceita chaves que existem no catálogo — texto solto não vira permissão. */
+function limparPermissoes(lista) {
+  if (!Array.isArray(lista)) return [];
+  return [...new Set(lista.filter((p) => TODAS.includes(p)))];
+}
+
+function nomeDaPermissao(chave) {
+  return NOMES[chave] || chave;
+}
+
+module.exports = {
+  CATALOGO,
+  TODAS,
+  PERFIS_INICIAIS,
+  VERSAO_PERFIS,
+  MIGRACOES,
+  limparPermissoes,
+  nomeDaPermissao,
+};

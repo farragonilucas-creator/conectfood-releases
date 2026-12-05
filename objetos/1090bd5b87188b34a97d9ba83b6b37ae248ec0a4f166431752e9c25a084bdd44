@@ -1,0 +1,127 @@
+"use strict";
+
+const config = require("./src/config");
+const { criarApp } = require("./src/app");
+const dados = require("./src/dados");
+const store = require("./src/store");
+const backup = require("./src/backup");
+const mudanca = require("./src/nucleo/mudanca");
+const seguro = require("./src/nucleo/seguro");
+
+/**
+ * A MUDANÇA DE CASA VEM ANTES DE TUDO.
+ *
+ * `criarApp()` chama `dados.iniciar()`, que CRIA o `data.json` se ele não
+ * existir. Depois disso não há mais mudança para fazer: a casa nova deixou de
+ * estar vazia, a guarda do `trazerDadosAntigos` entra em ação com razão, e o
+ * sistema fica com o estoque zerado para sempre.
+ *
+ * Só no modo arquivo. Em Firestore os dados não moram em pasta nenhuma.
+ */
+if (config.db !== "firestore" && config.ambiente !== "test") {
+  const r = mudanca.trazerDadosAntigos({ destino: config.dataDir });
+  if (r.feita) {
+    console.log(`\n  [mudança] dados do Tag.go trazidos de ${r.origem}`);
+    console.log(`  [mudança] ${r.trazidos.join(", ")}`);
+  } else if (r.erro) {
+    console.error(`\n  [mudança] não consegui trazer os dados antigos: ${r.erro}`);
+    console.error(`  [mudança] os dados continuam em ${mudanca.pastaAntigaPadrao()}`);
+  }
+}
+
+/**
+ * Lixo de atualização anterior. Um .msi de 40 MB por versão se acumula em
+ * ProgramData sem ninguém perceber. Falha aqui não importa.
+ */
+if (config.ambiente !== "test") {
+  try {
+    require("./src/nucleo/instalador").limparAntigos();
+  } catch {}
+}
+
+const app = criarApp();
+
+/* O posto de saída fica ligado 24h: garante a chave antes de atender o primeiro tablet. */
+if (config.ambiente !== "test") {
+  require("./src/routes/posto").garantirLigado().catch((err) => console.error("[tag.go] posto:", err.message));
+}
+
+/* ------------------------------------------------------------
+   A PORTA SEGURA, quando houver certificado.
+
+   Sobe ANTES do http para a mensagem de partida já poder dizer se ela está de
+   pé — e porque uma falha aqui não pode impedir o http de subir: a cozinha
+   inteira depende do http, e só a câmera depende do https.
+   ------------------------------------------------------------ */
+
+let servidorSeguro = null;
+
+if (config.ambiente !== "test") {
+  const cert = seguro.certificado();
+  if (cert.ok) {
+    try {
+      servidorSeguro = require("https")
+        .createServer({ pfx: cert.pfx, passphrase: cert.senha }, app)
+        .listen(config.httpsPort, config.host);
+
+      servidorSeguro.on("error", (err) => {
+        /**
+         * Erro aqui é informação, não queda. A causa mais provável é a porta
+         * ocupada, e nesse caso o http continua atendendo a casa inteira.
+         */
+        console.error(`\n  [https] não consegui atender na porta ${config.httpsPort}: ${err.message}`);
+        console.error("  [https] o sistema segue em http; só a câmera do tablet fica de fora.\n");
+        servidorSeguro = null;
+      });
+    } catch (err) {
+      console.error(`\n  [https] certificado recusado: ${err.message}\n`);
+    }
+  }
+}
+
+const servidor = app.listen(config.port, config.host, async () => {
+  const cfg = await dados.usar().config.ler();
+  console.log(`\n  ${cfg.nomeSistema} rodando em http://localhost:${config.port}`);
+  console.log(`  dados: ${config.db === "firestore" ? "Firestore" : config.dataFile}`);
+  console.log(`  backup: ${config.backupDir}`);
+
+  /**
+   * O endereço seguro vai IMPRESSO, com o IP resolvido. Mandar a pessoa
+   * "descobrir o IP e abrir o https" é onde esse tipo de instrução morre.
+   */
+  if (servidorSeguro) {
+    const onde = seguro.enderecosDaCasa();
+    console.log(`  câmera no tablet: ${onde.map((ip) => `https://${ip}:${config.httpsPort}`).join("  ") || `porta ${config.httpsPort}`}`);
+  } else {
+    console.log("  câmera no tablet: desligada (sem certificado — ver LEIA-ME.md)");
+  }
+  if (config.backupNuvemDir) console.log(`  backup na nuvem: ${config.backupNuvemDir}`);
+  else console.log(`  backup na nuvem: desligado (defina BACKUP_NUVEM_DIR)`);
+  if (cfg.adminPinPadrao && config.exigirTrocaDePinPadrao) {
+    console.log("  atenção: o administrador ainda usa o código padrão — troque no primeiro acesso.");
+  }
+  console.log("");
+});
+
+// Encerra com calma: garante que a última gravação foi para o disco
+function encerrar(sinal) {
+  return () => {
+    console.log(`\n[tag.go] ${sinal} recebido, encerrando...`);
+    servidor.close(async () => {
+      // Uma última cópia antes de desligar: é o backup do trabalho do dia
+      try {
+        await backup.executar({ motivo: "ao-desligar" });
+      } catch {}
+      if (config.db !== "firestore") {
+        try {
+          store.fazerBackup();
+        } catch {}
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 15000).unref();
+  };
+}
+
+process.on("SIGTERM", encerrar("SIGTERM"));
+process.on("SIGINT", encerrar("SIGINT"));

@@ -1,0 +1,35 @@
+/* Chek.go — estilo próprio, por cima do tema da casa (../tema.css). */
+body { margin: 0; font-family: var(--fonte-texto, system-ui, sans-serif); background: var(--fundo, #161616); color: var(--texto, #eee); }
+.topo { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px 24px; border-bottom: 1px solid var(--linha, #333); }
+.marca { font-size: 22px; font-weight: 600; } .marca b { color: var(--verde, #3fb67a); font-weight: 600; }
+.sub { color: var(--suave, #9a9a9a); font-size: 14px; margin-top: 2px; }
+.acoes-topo { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.dia { font-size: 14px; color: var(--suave, #9a9a9a); display: flex; gap: 6px; align-items: center; }
+.dia input { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--linha, #333); background: var(--painel, #1e1e1e); color: var(--texto, #eee); }
+.botao { padding: 8px 14px; border-radius: 10px; border: 1px solid var(--linha, #333); background: var(--painel, #1e1e1e); color: var(--texto, #eee); cursor: pointer; font: inherit; }
+.botao.principal { background: var(--verde, #3fb67a); color: #0c1f15; border-color: transparent; font-weight: 600; }
+.botao:disabled { opacity: .4; cursor: default; }
+main { padding: 20px 24px; max-width: 1200px; margin: 0 auto; }
+.aviso { padding: 12px 14px; border-radius: 10px; background: rgba(208,103,90,.12); border: 1px solid #d0675a; margin-bottom: 14px; }
+.turnos { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.turno { background: var(--painel, #1e1e1e); border: 1px solid var(--linha, #333); border-radius: 16px; padding: 16px; }
+.turno.concluido { border-color: var(--verde, #3fb67a); }
+.turno h3 { margin: 0 0 4px; font-size: 16px; }
+.progresso { color: var(--suave, #9a9a9a); font-size: 13px; margin-bottom: 10px; }
+.barra { height: 6px; background: var(--linha, #333); border-radius: 4px; overflow: hidden; margin-bottom: 12px; }
+.barra > span { display: block; height: 100%; background: var(--verde, #3fb67a); }
+.item { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-top: 1px solid var(--linha, #2a2a2a); }
+.item:first-of-type { border-top: 0; }
+.item input[type=checkbox] { margin-top: 3px; width: 18px; height: 18px; flex: 0 0 auto; }
+.item label { cursor: pointer; line-height: 1.35; }
+.item.feito label { text-decoration: line-through; color: var(--suave, #9a9a9a); }
+.quem { display: block; font-size: 12px; color: var(--suave, #9a9a9a); margin-top: 2px; }
+.editor { margin-top: 28px; background: var(--painel, #1e1e1e); border: 1px solid var(--linha, #333); border-radius: 16px; padding: 18px; }
+.editor h2 { margin: 0 0 4px; font-size: 18px; }
+.campo { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; font-size: 14px; color: var(--suave, #9a9a9a); max-width: 420px; }
+.campo select, .itens-editados input { padding: 8px; border-radius: 8px; border: 1px solid var(--linha, #333); background: #161616; color: var(--texto, #eee); font: inherit; }
+.itens-editados { list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex-direction: column; gap: 6px; }
+.itens-editados li { display: flex; gap: 6px; align-items: center; }
+.itens-editados input { flex: 1; }
+.itens-editados button { padding: 6px 9px; border-radius: 8px; border: 1px solid var(--linha, #333); background: transparent; color: var(--texto, #eee); cursor: pointer; }
+.linha-botoes { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }

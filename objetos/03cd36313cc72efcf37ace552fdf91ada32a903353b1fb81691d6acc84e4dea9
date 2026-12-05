@@ -1,0 +1,155 @@
+"use strict";
+
+/**
+ * CHEK.GO — as rotas do checklist de abertura e fechamento.
+ *
+ * Três coisas, três permissões:
+ *   checklist.ver     ler os modelos e o dia
+ *   checklist.marcar  marcar e desmarcar itens feitos (o Funcionário tem)
+ *   checklist.editar  mudar os itens dos modelos (gerente)
+ *
+ * A regra de quem é cada item está em src/checklist.js. Aqui só se confere a
+ * entrada, se pergunta ao banco e se grava.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const checklist = require("../checklist");
+const fuso = require("../fuso");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { texto, agora } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+/** Garante os quatro modelos. Cria o que faltar, com o padrão. */
+async function modelosGarantidos(dados) {
+  const existentes = await dados.checklistModelos.listar();
+  const mapa = new Map(existentes.map((m) => [m.id, m]));
+  for (const setor of Object.keys(checklist.SETORES)) {
+    for (const turno of Object.keys(checklist.TURNOS)) {
+      const id = checklist.idDoModelo(setor, turno);
+      if (mapa.has(id)) continue;
+      const criado = await dados.checklistModelos.criar({ ...checklist.modeloInicial(setor, turno), id });
+      mapa.set(id, criado);
+    }
+  }
+  return [...mapa.values()].sort((a, b) => {
+    const ordemSetor = Object.keys(checklist.SETORES).indexOf(a.setor) - Object.keys(checklist.SETORES).indexOf(b.setor);
+    if (ordemSetor !== 0) return ordemSetor;
+    return Object.keys(checklist.TURNOS).indexOf(a.turno) - Object.keys(checklist.TURNOS).indexOf(b.turno);
+  });
+}
+
+/* ------------------------------ Modelos ------------------------------ */
+
+router.get(
+  "/modelos",
+  auth.exigir("checklist.ver"),
+  rota(async (req, res) => {
+    const modelos = await modelosGarantidos(usar());
+    res.json({ modelos });
+  })
+);
+
+/**
+ * Troca a lista de itens de um modelo. Quem manda a lista inteira é o gerente:
+ * a tela mostra o que há, ele mexe e salva de uma vez — sem um pedido por item.
+ */
+router.put(
+  "/modelos/:id",
+  auth.exigir("checklist.editar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    await modelosGarantidos(dados);
+    const atual = await dados.checklistModelos.achar(req.params.id);
+    if (!atual) return res.status(404).json({ error: "Checklist não encontrado" });
+
+    const conferido = checklist.conferirItens((req.body || {}).itens, atual.itens);
+    if (conferido.erro) return res.status(400).json({ error: conferido.erro });
+
+    const salvo = await dados.checklistModelos.atualizar(atual.id, {
+      itens: conferido.itens,
+      atualizadoEm: agora(),
+      atualizadoPor: req.usuario.nome,
+    });
+    res.json(salvo);
+  })
+);
+
+/* ------------------------------ O dia ------------------------------ */
+
+/**
+ * Como está o dia: os quatro turnos, com o que foi marcado em cada um.
+ * `data` é o dia da casa (AAAA-MM-DD); sem ela, é hoje.
+ */
+router.get(
+  "/dia",
+  auth.exigir("checklist.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const data = req.query.data ? texto(req.query.data) : fuso.hoje();
+    if (!checklist.dataValida(data)) return res.status(400).json({ error: "Data inválida." });
+
+    const modelos = await modelosGarantidos(dados);
+    const combos = [];
+    for (const modelo of modelos) {
+      const registro = await dados.checklistRegistros.achar(checklist.idDoRegistro(data, modelo.setor, modelo.turno));
+      combos.push(checklist.situacao(modelo, registro));
+    }
+    res.json({ data, combos });
+  })
+);
+
+/**
+ * Marca ou desmarca um item. Guarda QUEM marcou e a que hora — é o que faz o
+ * checklist valer alguma coisa: "fechou a câmara às 23h" tem nome e horário.
+ */
+router.post(
+  "/marcar",
+  auth.exigir("checklist.marcar"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const corpo = req.body || {};
+    const data = texto(corpo.data);
+    const setor = texto(corpo.setor);
+    const turno = texto(corpo.turno);
+    const itemId = texto(corpo.itemId);
+
+    if (!checklist.dataValida(data)) return res.status(400).json({ error: "Data inválida." });
+    if (!checklist.setorValido(setor) || !checklist.turnoValido(turno)) {
+      return res.status(400).json({ error: "Setor ou turno inválido." });
+    }
+
+    await modelosGarantidos(dados);
+    const modelo = await dados.checklistModelos.achar(checklist.idDoModelo(setor, turno));
+    if (!modelo || !modelo.itens.some((i) => i.id === itemId)) {
+      return res.status(404).json({ error: "Item não encontrado neste checklist." });
+    }
+
+    const idRegistro = checklist.idDoRegistro(data, setor, turno);
+    let registro = await dados.checklistRegistros.achar(idRegistro);
+    if (!registro) {
+      registro = await dados.checklistRegistros.criar({
+        id: idRegistro,
+        data,
+        setor,
+        turno,
+        marcacoes: {},
+        criadoEm: agora(),
+      });
+    }
+
+    const feito = corpo.feito === true;
+    const marcacoes = { ...(registro.marcacoes || {}) };
+    marcacoes[itemId] = feito
+      ? { feito: true, por: req.usuario.nome, em: agora() }
+      : { feito: false, desmarcadoPor: req.usuario.nome, em: agora() };
+
+    const atualizado = await dados.checklistRegistros.atualizar(idRegistro, { marcacoes });
+    res.json(checklist.situacao(modelo, atualizado));
+  })
+);
+
+module.exports = router;

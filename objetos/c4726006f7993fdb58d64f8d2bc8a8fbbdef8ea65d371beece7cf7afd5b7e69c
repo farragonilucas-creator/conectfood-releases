@@ -1,0 +1,635 @@
+import { api, baixarArquivo } from "../api.js";
+import { estado, ehAdmin } from "../state.js";
+import { recarregar } from "../bus.js";
+import { el, esc, dataHoraBR, toast } from "../util.js";
+
+let subaba = "categorias";
+let editandoCategoria = null;
+let editandoFornecedor = null;
+let mostrarInativos = false;
+let editandoLocal = null;
+let inativos = { categorias: [], fornecedores: [], locais: [] };
+
+export async function render() {
+  const alvo = el("tab-cadastros");
+  alvo.innerHTML = `
+    <h2 class="section">Cadastros</h2>
+    <div class="subabas">
+      <button type="button" data-sub="categorias" class="${subaba === "categorias" ? "active" : ""}">
+        Categorias (${estado.categorias.length})
+      </button>
+      <button type="button" data-sub="locais" class="${subaba === "locais" ? "active" : ""}">
+        Locais (${estado.locais.length})
+      </button>
+      <button type="button" data-sub="fornecedores" class="${subaba === "fornecedores" ? "active" : ""}">
+        Fornecedores (${estado.fornecedores.length})
+      </button>
+      <button type="button" data-sub="planilha" class="${subaba === "planilha" ? "active" : ""}">
+        Planilha
+      </button>
+    </div>
+    <div id="conteudoCadastros"></div>
+  `;
+
+  alvo.querySelectorAll("[data-sub]").forEach((b) =>
+    b.addEventListener("click", () => {
+      subaba = b.dataset.sub;
+      editandoCategoria = null;
+      editandoFornecedor = null;
+      editandoLocal = null;
+      render();
+    })
+  );
+
+  if (subaba === "categorias") desenharCategorias();
+  else if (subaba === "locais") desenharLocais();
+  else if (subaba === "planilha") desenharPlanilha();
+  else desenharFornecedores();
+}
+
+/* ============================ CATEGORIAS ============================ */
+
+function desenharCategorias() {
+  const alvo = el("conteudoCadastros");
+  const editando = estado.categorias.find((c) => c.id === editandoCategoria);
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h3 class="section" style="font-size:13px;color:var(--muted);">
+          ${editando ? "Editar categoria" : "Nova categoria"}
+        </h3>
+        <div class="card">
+          <label class="field"><span>Nome</span>
+            <input id="cat_nome" value="${esc(editando ? editando.nome : "")}" placeholder="Ex: Laticínios" maxlength="60"/></label>
+          <label class="field" style="flex-direction:row;align-items:center;gap:8px;">
+            <input type="checkbox" id="cat_fora" ${editando && editando.foraDoCmv ? "checked" : ""}/>
+            <span>Fora do CMV — não é custo de prato (ex.: limpeza, descartáveis)</span></label>
+          <div id="cat_msg"></div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-primary" id="cat_salvar">
+              ${editando ? "Salvar alterações" : "Cadastrar categoria"}
+            </button>
+            ${editando ? `<button type="button" class="btn btn-ghost" id="cat_cancelar">✕</button>` : ""}
+          </div>
+          <div class="subtle" style="margin-top:12px;">
+            Renomear a categoria atualiza automaticamente todos os produtos que usam ela,
+            então o histórico não fica com dois nomes para a mesma coisa.
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="toolbar">
+          <div class="search">
+            <input id="cat_busca" placeholder="Buscar categoria…"/>
+          </div>
+          <button type="button" class="chip ${mostrarInativos ? "active" : ""}" id="cat_inativos">
+            ${mostrarInativos ? "✓ " : ""}desativadas
+          </button>
+        </div>
+        <div id="cat_lista" style="max-height:600px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  `;
+
+  el("cat_salvar").addEventListener("click", () => salvarCategoria(el("cat_salvar")));
+  const cancelar = el("cat_cancelar");
+  if (cancelar) cancelar.addEventListener("click", () => { editandoCategoria = null; render(); });
+  el("cat_busca").addEventListener("input", (e) => listarCategorias(e.target.value));
+  el("cat_inativos").addEventListener("click", () => alternarInativos("categorias"));
+
+  listarCategorias("");
+}
+
+function listarCategorias(busca) {
+  const alvo = el("cat_lista");
+  const filtro = (c) => c.nome.toLowerCase().includes(busca.toLowerCase());
+  const ativas = estado.categorias.filter(filtro);
+  const desativadas = mostrarInativos ? inativos.categorias.filter(filtro) : [];
+
+  const linha = (c, off) => {
+    const emUso = estado.produtos.filter((p) => p.categoriaId === c.id).length;
+    return `<div class="plain-row ${off ? "off" : ""}">
+      <div>
+        <div class="name">${esc(c.nome)} ${off ? `<span class="badge badge-off">desativada</span>` : ""} ${c.foraDoCmv ? `<span class="badge">fora do CMV</span>` : ""}</div>
+        <div class="meta">${emUso === 0 ? "nenhum produto" : `${emUso} produto${emUso > 1 ? "s" : ""}`}</div>
+      </div>
+      <div style="display:flex;gap:4px;">
+        ${off
+          ? `<button type="button" class="icon-btn" data-reativarcat="${c.id}" style="font-size:11px;">reativar</button>`
+          : `<button type="button" class="icon-btn" data-editcat="${c.id}" style="font-size:11px;">editar</button>
+             ${ehAdmin() ? `<button type="button" class="icon-btn danger" data-delcat="${c.id}" title="Desativar">🗑</button>` : ""}`}
+      </div>
+    </div>`;
+  };
+
+  alvo.innerHTML =
+    (ativas.length === 0 && desativadas.length === 0
+      ? `<div class="empty">Nenhuma categoria encontrada.</div>`
+      : ativas.map((c) => linha(c, false)).join("")) +
+    (desativadas.length
+      ? `<div class="subtle" style="margin:16px 0 8px;">DESATIVADAS (${desativadas.length})</div>` +
+        desativadas.map((c) => linha(c, true)).join("")
+      : "");
+
+  alvo.querySelectorAll("[data-editcat]").forEach((b) =>
+    b.addEventListener("click", () => { editandoCategoria = b.dataset.editcat; render(); })
+  );
+  alvo.querySelectorAll("[data-delcat]").forEach((b) =>
+    b.addEventListener("click", () => desativar("categorias", b, "categoria"))
+  );
+  alvo.querySelectorAll("[data-reativarcat]").forEach((b) =>
+    b.addEventListener("click", () => reativar("categorias", b.dataset.reativarcat))
+  );
+}
+
+async function salvarCategoria(botao) {
+  const nome = el("cat_nome").value.trim();
+  const msg = el("cat_msg");
+  if (!nome) {
+    msg.innerHTML = `<div class="msg error">Informe o nome da categoria.</div>`;
+    return;
+  }
+  const foraDoCmv = el("cat_fora").checked;
+  botao.disabled = true;
+  try {
+    if (editandoCategoria) await api.put(`/api/categorias/${editandoCategoria}`, { nome, foraDoCmv });
+    else await api.post("/api/categorias", { nome, foraDoCmv });
+    editandoCategoria = null;
+    await recarregar();
+    toast("Categoria salva.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/* ============================== LOCAIS ==============================
+ *
+ * Onde a mercadoria fica guardada. A tela é irmã da de categorias, e a
+ * diferença que importa aparece na contagem embaixo de cada local: aqui ela
+ * conta ETIQUETAS ATIVAS, não produtos. É o número que responde "quanta coisa
+ * tem nessa sala agora" — e é ele que impede desativar um local com estoque
+ * dentro, o que deixaria aquela mercadoria sem endereço.
+ */
+
+function desenharLocais() {
+  const alvo = el("conteudoCadastros");
+  const editando = estado.locais.find((l) => l.id === editandoLocal);
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h3 class="section" style="font-size:13px;color:var(--muted);">
+          ${editando ? "Editar local" : "Novo local"}
+        </h3>
+        <div class="card">
+          <label class="field"><span>Nome</span>
+            <input id="loc_nome" value="${esc(editando ? editando.nome : "")}"
+                   placeholder="Ex: Câmara resfriada" maxlength="60"/></label>
+          <div id="loc_msg"></div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-primary" id="loc_salvar">
+              ${editando ? "Salvar alterações" : "Cadastrar local"}
+            </button>
+            ${editando ? `<button type="button" class="btn btn-ghost" id="loc_cancelar">✕</button>` : ""}
+          </div>
+          <div class="subtle" style="margin-top:12px;">
+            O local aparece na etiqueta impressa e organiza a contagem: dá para contar
+            uma sala de cada vez, em vez de procurar cada item pela casa inteira.
+            Renomear atualiza as etiquetas já impressas no sistema — mas não o papel
+            que já saiu da impressora.
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="toolbar">
+          <div class="search">
+            <input id="loc_busca" placeholder="Buscar local…"/>
+          </div>
+          <button type="button" class="chip ${mostrarInativos ? "active" : ""}" id="loc_inativos">
+            ${mostrarInativos ? "✓ " : ""}desativados
+          </button>
+        </div>
+        <div id="loc_lista" style="max-height:600px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  `;
+
+  el("loc_salvar").addEventListener("click", () => salvarLocal(el("loc_salvar")));
+  const cancelar = el("loc_cancelar");
+  if (cancelar) cancelar.addEventListener("click", () => { editandoLocal = null; render(); });
+  el("loc_busca").addEventListener("input", (e) => listarLocais(e.target.value));
+  el("loc_inativos").addEventListener("click", () => alternarInativos("locais"));
+
+  listarLocais("");
+}
+
+function listarLocais(busca) {
+  const alvo = el("loc_lista");
+  const filtro = (l) => l.nome.toLowerCase().includes(busca.toLowerCase());
+  const ativos = estado.locais.filter(filtro);
+  const desativados = mostrarInativos ? inativos.locais.filter(filtro) : [];
+
+  const linha = (l, off) => {
+    /** Etiquetas em circulação naquela sala — o que de fato está guardado ali. */
+    const itens = estado.etiquetas.filter((e) => !e.baixaEm && e.localId === l.id).length;
+    const padrao = estado.produtos.filter((p) => p.localId === l.id).length;
+    const detalhe = [
+      itens === 0 ? "vazio agora" : `${itens} item${itens > 1 ? "ns" : ""} guardado${itens > 1 ? "s" : ""}`,
+      padrao > 0 ? `padrão de ${padrao} produto${padrao > 1 ? "s" : ""}` : "",
+    ].filter(Boolean).join(" · ");
+
+    return `<div class="plain-row ${off ? "off" : ""}">
+      <div>
+        <div class="name">${esc(l.nome)} ${off ? `<span class="badge badge-off">desativado</span>` : ""}</div>
+        <div class="meta">${detalhe}</div>
+      </div>
+      <div style="display:flex;gap:4px;">
+        ${off
+          ? `<button type="button" class="icon-btn" data-reativarloc="${l.id}" style="font-size:11px;">reativar</button>`
+          : `<button type="button" class="icon-btn" data-editloc="${l.id}" style="font-size:11px;">editar</button>
+             ${ehAdmin() ? `<button type="button" class="icon-btn danger" data-delloc="${l.id}" title="Desativar">🗑</button>` : ""}`}
+      </div>
+    </div>`;
+  };
+
+  alvo.innerHTML =
+    (ativos.length === 0 && desativados.length === 0
+      ? `<div class="empty">Nenhum local encontrado.</div>`
+      : ativos.map((l) => linha(l, false)).join("")) +
+    (desativados.length
+      ? `<div class="subtle" style="margin:16px 0 8px;">DESATIVADOS (${desativados.length})</div>` +
+        desativados.map((l) => linha(l, true)).join("")
+      : "");
+
+  alvo.querySelectorAll("[data-editloc]").forEach((b) =>
+    b.addEventListener("click", () => { editandoLocal = b.dataset.editloc; render(); })
+  );
+  alvo.querySelectorAll("[data-delloc]").forEach((b) =>
+    b.addEventListener("click", () => desativar("locais", b, "local"))
+  );
+  alvo.querySelectorAll("[data-reativarloc]").forEach((b) =>
+    b.addEventListener("click", () => reativar("locais", b.dataset.reativarloc))
+  );
+}
+
+async function salvarLocal(botao) {
+  const nome = el("loc_nome").value.trim();
+  const msg = el("loc_msg");
+  if (!nome) {
+    msg.innerHTML = `<div class="msg error">Informe o nome do local.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  try {
+    if (editandoLocal) await api.put(`/api/locais/${editandoLocal}`, { nome });
+    else await api.post("/api/locais", { nome });
+    editandoLocal = null;
+    await recarregar();
+    toast("Local salvo.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/* ============================ FORNECEDORES ============================ */
+
+function desenharFornecedores() {
+  const alvo = el("conteudoCadastros");
+  const editando = estado.fornecedores.find((f) => f.id === editandoFornecedor);
+  const f = editando || { nome: "", contato: "", telefone: "", email: "", observacoes: "" };
+
+  alvo.innerHTML = `
+    <div class="grid2">
+      <div>
+        <h3 class="section" style="font-size:13px;color:var(--muted);">
+          ${editando ? "Editar fornecedor" : "Novo fornecedor"}
+        </h3>
+        <div class="card">
+          <label class="field"><span>Nome / razão social</span>
+            <input id="for_nome" value="${esc(f.nome)}" placeholder="Ex: Distribuidora Bauru"/></label>
+          <div class="row2">
+            <label class="field"><span>Pessoa de contato</span>
+              <input id="for_contato" value="${esc(f.contato)}" placeholder="Quem atende"/></label>
+            <label class="field"><span>Telefone / WhatsApp</span>
+              <input id="for_telefone" value="${esc(f.telefone)}" placeholder="(14) 90000-0000"/></label>
+          </div>
+          <label class="field"><span>E-mail</span>
+            <input id="for_email" type="email" value="${esc(f.email)}" placeholder="pedidos@fornecedor.com.br"/></label>
+          <label class="field"><span>Observações</span>
+            <textarea id="for_obs" placeholder="Dia de pedido, prazo de entrega, condição de pagamento…">${esc(f.observacoes)}</textarea></label>
+          <div id="for_msg"></div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-primary" id="for_salvar">
+              ${editando ? "Salvar alterações" : "Cadastrar fornecedor"}
+            </button>
+            ${editando ? `<button type="button" class="btn btn-ghost" id="for_cancelar">✕</button>` : ""}
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="toolbar">
+          <div class="search">
+            <input id="for_busca" placeholder="Buscar fornecedor…"/>
+          </div>
+          <button type="button" class="chip ${mostrarInativos ? "active" : ""}" id="for_inativos">
+            ${mostrarInativos ? "✓ " : ""}desativados
+          </button>
+        </div>
+        <div id="for_lista" style="max-height:600px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  `;
+
+  el("for_salvar").addEventListener("click", () => salvarFornecedor(el("for_salvar")));
+  const cancelar = el("for_cancelar");
+  if (cancelar) cancelar.addEventListener("click", () => { editandoFornecedor = null; render(); });
+  el("for_busca").addEventListener("input", (e) => listarFornecedores(e.target.value));
+  el("for_inativos").addEventListener("click", () => alternarInativos("fornecedores"));
+
+  listarFornecedores("");
+}
+
+function listarFornecedores(busca) {
+  const alvo = el("for_lista");
+  const filtro = (f) =>
+    f.nome.toLowerCase().includes(busca.toLowerCase()) ||
+    (f.contato || "").toLowerCase().includes(busca.toLowerCase());
+  const ativos = estado.fornecedores.filter(filtro);
+  const desativados = mostrarInativos ? inativos.fornecedores.filter(filtro) : [];
+
+  const linha = (f, off) => {
+    const emUso = estado.produtos.filter((p) => p.fornecedorId === f.id).length;
+    const detalhes = [f.contato, f.telefone, f.email].filter(Boolean).join(" · ");
+    return `<div class="plain-row ${off ? "off" : ""}">
+      <div style="min-width:0;">
+        <div class="name">${esc(f.nome)} ${off ? `<span class="badge badge-off">desativado</span>` : ""}</div>
+        <div class="meta">${detalhes ? esc(detalhes) : "sem contato cadastrado"}</div>
+        <div class="meta">${emUso === 0 ? "nenhum produto" : `${emUso} produto${emUso > 1 ? "s" : ""}`}${f.criadoEm ? ` · desde ${dataHoraBR(f.criadoEm)}` : ""}</div>
+      </div>
+      <div style="display:flex;gap:4px;flex-shrink:0;">
+        ${off
+          ? `<button type="button" class="icon-btn" data-reativarfor="${f.id}" style="font-size:11px;">reativar</button>`
+          : `<button type="button" class="icon-btn" data-editfor="${f.id}" style="font-size:11px;">editar</button>
+             ${ehAdmin() ? `<button type="button" class="icon-btn danger" data-delfor="${f.id}" title="Desativar">🗑</button>` : ""}`}
+      </div>
+    </div>`;
+  };
+
+  alvo.innerHTML =
+    (ativos.length === 0 && desativados.length === 0
+      ? `<div class="empty">Nenhum fornecedor cadastrado ainda.</div>`
+      : ativos.map((f) => linha(f, false)).join("")) +
+    (desativados.length
+      ? `<div class="subtle" style="margin:16px 0 8px;">DESATIVADOS (${desativados.length})</div>` +
+        desativados.map((f) => linha(f, true)).join("")
+      : "");
+
+  alvo.querySelectorAll("[data-editfor]").forEach((b) =>
+    b.addEventListener("click", () => { editandoFornecedor = b.dataset.editfor; render(); window.scrollTo({ top: 0, behavior: "smooth" }); })
+  );
+  alvo.querySelectorAll("[data-delfor]").forEach((b) =>
+    b.addEventListener("click", () => desativar("fornecedores", b, "fornecedor"))
+  );
+  alvo.querySelectorAll("[data-reativarfor]").forEach((b) =>
+    b.addEventListener("click", () => reativar("fornecedores", b.dataset.reativarfor))
+  );
+}
+
+async function salvarFornecedor(botao) {
+  const dados = {
+    nome: el("for_nome").value.trim(),
+    contato: el("for_contato").value.trim(),
+    telefone: el("for_telefone").value.trim(),
+    email: el("for_email").value.trim(),
+    observacoes: el("for_obs").value.trim(),
+  };
+  const msg = el("for_msg");
+  if (!dados.nome) {
+    msg.innerHTML = `<div class="msg error">Informe o nome do fornecedor.</div>`;
+    return;
+  }
+  botao.disabled = true;
+  try {
+    if (editandoFornecedor) await api.put(`/api/fornecedores/${editandoFornecedor}`, dados);
+    else await api.post("/api/fornecedores", dados);
+    editandoFornecedor = null;
+    await recarregar();
+    toast("Fornecedor salvo.");
+  } catch (err) {
+    msg.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    botao.disabled = false;
+  }
+}
+
+/* ============================ COMUM ============================ */
+
+async function alternarInativos(qual) {
+  mostrarInativos = !mostrarInativos;
+  if (mostrarInativos) {
+    try {
+      const todos = await api.get(`/api/${qual}?inativos=1`);
+      inativos[qual] = todos.filter((x) => x.ativo === false);
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+  render();
+}
+
+/**
+ * O servidor recusa desativar algo em uso e devolve 409 com a contagem.
+ * A tela repassa o motivo em vez de só dizer que deu erro.
+ */
+async function desativar(qual, botao, rotulo) {
+  const id = botao.dataset.delcat || botao.dataset.delfor || botao.dataset.delloc;
+  const lista = estado[qual] || [];
+  const item = lista.find((x) => x.id === id);
+  if (!confirm(`Desativar ${rotulo} "${item.nome}"?\n\nEle sai das listas mas o histórico é preservado.`)) return;
+
+  botao.disabled = true;
+  try {
+    await api.del(`/api/${qual}/${id}`);
+    if (mostrarInativos) inativos[qual] = [...inativos[qual], { ...item, ativo: false }];
+    await recarregar();
+    toast(`${rotulo[0].toUpperCase()}${rotulo.slice(1)} desativado.`);
+  } catch (err) {
+    botao.disabled = false;
+    toast(err.message, "error");
+  }
+}
+
+async function reativar(qual, id) {
+  try {
+    const item = inativos[qual].find((x) => x.id === id);
+    await api.put(`/api/${qual}/${id}`, { nome: item.nome, ativo: true });
+    inativos[qual] = inativos[qual].filter((x) => x.id !== id);
+    await recarregar();
+    toast("Reativado.");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+/* ============================ PLANILHA ============================ */
+
+/**
+ * Cadastro em massa: baixar o modelo, preencher, enviar e conferir a prévia.
+ * Só grava com o botão de importar, e o botão só existe se a prévia estiver
+ * limpa e a planilha ainda não tiver entrado antes.
+ */
+let planilhaAtual = null; // { nome, base64 }
+let previaAtual = null;
+let atualizarExistentesMarcado = false;
+
+function desenharPlanilha() {
+  const alvo = el("conteudoCadastros");
+  alvo.innerHTML = `
+    <div class="card">
+      <h3>1. Baixe o modelo</h3>
+      <p class="subtle">Preencha só o que for cadastrar. Nome igual ao que já existe não entra de novo.</p>
+      <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;">
+        <button type="button" class="btn" id="plBaixarModelo">Baixar modelo em branco</button>
+        <button type="button" class="btn btn-ghost" id="plBaixarAtual">Baixar com os cadastros atuais</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>2. Envie a planilha preenchida</h3>
+      <p class="subtle">Excel (.xlsx) ou CSV. Antes de gravar, o sistema mostra o que entraria e os erros.</p>
+      <input type="file" id="plArquivo" accept=".xlsx,.csv" />
+      <label style="display:flex;gap:8px;align-items:center;margin:12px 0;font-size:13px;">
+        <input type="checkbox" id="plAtualizar" ${atualizarExistentesMarcado ? "checked" : ""} />
+        Atualizar itens que já existem (células vazias não apagam nada)
+      </label>
+      <div id="plPrevia"></div>
+    </div>
+  `;
+
+  el("plBaixarModelo").onclick = () => baixarModelo(false);
+  el("plBaixarAtual").onclick = () => baixarModelo(true);
+  el("plArquivo").onchange = (ev) => escolherArquivo(ev.target.files[0]);
+  el("plAtualizar").onchange = (ev) => {
+    atualizarExistentesMarcado = ev.target.checked;
+    if (planilhaAtual) previar();
+  };
+
+  if (previaAtual) mostrarPrevia(previaAtual);
+}
+
+async function baixarModelo(comDados) {
+  try {
+    await baixarArquivo(`/api/importacao/modelo${comDados ? "?comDados=1" : ""}`);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function escolherArquivo(arquivo) {
+  if (!arquivo) return;
+  if (arquivo.size > 6 * 1024 * 1024) {
+    toast("Planilha grande demais (máximo 6 MB).", "error");
+    return;
+  }
+  const leitor = new FileReader();
+  leitor.onload = () => {
+    const texto = String(leitor.result || "");
+    planilhaAtual = { nome: arquivo.name, base64: texto.slice(texto.indexOf(",") + 1) };
+    previar();
+  };
+  leitor.onerror = () => toast("Não consegui ler o arquivo.", "error");
+  leitor.readAsDataURL(arquivo);
+}
+
+async function previar() {
+  const alvo = el("plPrevia");
+  if (alvo) alvo.innerHTML = `<p class="subtle">Conferindo a planilha...</p>`;
+  try {
+    previaAtual = await api.post("/api/importacao/previa", {
+      nome: planilhaAtual.nome,
+      arquivo: planilhaAtual.base64,
+      atualizarExistentes: atualizarExistentesMarcado,
+    });
+    previaAtual.nomeArquivo = planilhaAtual.nome;
+    mostrarPrevia(previaAtual);
+  } catch (err) {
+    previaAtual = null;
+    if (el("plPrevia")) el("plPrevia").innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+  }
+}
+
+function listaDe(nomes) {
+  if (!nomes || !nomes.length) return `<span class="subtle">nenhum</span>`;
+  return nomes.map((n) => esc(n)).join(", ");
+}
+
+function mostrarPrevia(p) {
+  const alvo = el("plPrevia");
+  if (!alvo) return;
+
+  const r = p.resumo || {};
+  const linhaResumo = (rotulo, x) =>
+    `<tr><td>${rotulo}</td><td>${x.novos || 0}</td><td>${x.existentes || 0}</td><td>${x.atualizar || 0}</td></tr>`;
+
+  const erros = p.erros || [];
+  const avisos = p.avisos || [];
+  const jaFoi = p.jaImportada
+    ? `<div class="msg error">Esta planilha já foi importada em ${esc(new Date(p.jaImportada.quando).toLocaleString("pt-BR"))}. Para importar de novo, altere ao menos uma linha.</div>`
+    : "";
+
+  const podeImportar = p.ok && !p.jaImportada;
+
+  alvo.innerHTML = `
+    <h4>Prévia de ${esc(previaAtual.nomeArquivo || "")}</h4>
+    ${jaFoi}
+    <table class="simple">
+      <thead><tr><th>Cadastro</th><th>Novos</th><th>Já existem</th><th>Atualizar</th></tr></thead>
+      <tbody>
+        ${linhaResumo("Categorias", r.categorias || {})}
+        ${linhaResumo("Locais", r.locais || {})}
+        ${linhaResumo("Fornecedores", r.fornecedores || {})}
+        ${linhaResumo("Itens", r.itens || {})}
+      </tbody>
+    </table>
+    <p><b>Novos:</b> ${listaDe([...(p.novos?.categorias || []), ...(p.novos?.locais || []), ...(p.novos?.fornecedores || []), ...(p.novos?.itens || [])])}</p>
+    ${p.atualizar && p.atualizar.length ? `<p><b>Serão atualizados:</b> ${listaDe(p.atualizar)}</p>` : ""}
+    ${avisos.length ? `<div class="msg">${avisos.map((a) => `<div>${esc(a)}</div>`).join("")}</div>` : ""}
+    ${erros.length
+      ? `<div class="msg error"><b>${erros.length} erro(s). Nada será importado até corrigir a planilha:</b>
+           <ul>${erros.map((e) => `<li>${esc(e.aba)}, linha ${e.linha}: ${esc(e.motivo)}</li>`).join("")}</ul></div>`
+      : ""}
+    <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-primary" id="plImportar" ${podeImportar ? "" : "disabled"}>Importar agora</button>
+    </div>
+  `;
+
+  const botao = el("plImportar");
+  if (botao) botao.onclick = importar;
+}
+
+async function importar() {
+  const botao = el("plImportar");
+  if (botao) botao.disabled = true;
+  try {
+    const resposta = await api.post("/api/importacao/importar", {
+      nome: planilhaAtual.nome,
+      arquivo: planilhaAtual.base64,
+      atualizarExistentes: atualizarExistentesMarcado,
+    });
+    const f = resposta.feitos || {};
+    toast(`Importado: ${f.categorias || 0} categoria(s), ${f.locais || 0} local(is), ${f.fornecedores || 0} fornecedor(es), ${f.itens || 0} item(ns)${f.atualizados ? `, ${f.atualizados} atualizado(s)` : ""}.`);
+    previaAtual = null;
+    planilhaAtual = null;
+    await recarregar();
+    render();
+  } catch (err) {
+    toast(err.message, "error");
+    if (botao) botao.disabled = false;
+    if (planilhaAtual) previar();
+  }
+}
