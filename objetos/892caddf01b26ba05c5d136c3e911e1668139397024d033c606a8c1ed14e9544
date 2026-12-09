@@ -1,0 +1,174 @@
+"use strict";
+
+/**
+ * LISTA DE COMPRAS — quando pedir e quanto, por fornecedor.
+ *
+ * A conta, em palavras:
+ *
+ *   consumo/dia   = saídas dos últimos 30 dias ÷ 30
+ *   cobertura     = estoque atual ÷ consumo/dia          (quantos dias o estoque dura)
+ *   alvo          = hoje + cobertura − folga              (até quando o estoque precisa aguentar)
+ *   entrega       = a última entrega do fornecedor que cai até o alvo
+ *   pedir até     = entrega − prazo do fornecedor         (último dia para o pedido chegar a tempo)
+ *   quantidade    = consumo/dia × (ciclo + folga) + mínimo − estoque
+ *
+ * Se não há entrega que caia até o alvo, ou se a data de pedir já passou, o
+ * item é "pedir agora". O ciclo é o intervalo médio entre as entregas do
+ * fornecedor (7 dias dividido pelo número de dias de entrega por semana).
+ *
+ * Este arquivo só calcula. Quem lê a base e mostra o resultado é
+ * src/routes/compras.js, e a folga de segurança é a mesma para todos os produtos.
+ */
+
+const FOLGA_DIAS = 2;
+const JANELA_CONSUMO_DIAS = 30;
+
+const SOMA_DIAS = (data, n) => {
+  const d = new Date(`${data}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+const diaDaSemana = (data) => new Date(`${data}T12:00:00Z`).getUTCDay();
+const diferencaDias = (a, b) => Math.round((new Date(`${a}T12:00:00Z`) - new Date(`${b}T12:00:00Z`)) / 86400000);
+
+/** A última data, até `limite` (inclusive), em que o fornecedor entrega. Null se não houver em 14 dias. */
+function ultimaEntregaAte(limite, diasEntrega) {
+  for (let n = 0; n <= 14; n += 1) {
+    const d = SOMA_DIAS(limite, -n);
+    if (diasEntrega.includes(diaDaSemana(d))) return d;
+  }
+  return null;
+}
+
+/** Primeira entrega do fornecedor que cai a partir de hoje + prazo. Null se não houver dias cadastrados. */
+function proximaEntregaApos(hoje, diasEntrega, prazoDias) {
+  const dias = Array.isArray(diasEntrega) ? diasEntrega : [];
+  if (dias.length === 0) return null;
+  const inicio = SOMA_DIAS(hoje, Number(prazoDias) || 0);
+  for (let n = 0; n <= 14; n += 1) {
+    const d = SOMA_DIAS(inicio, n);
+    if (dias.includes(diaDaSemana(d))) return d;
+  }
+  return null;
+}
+
+function dataDoInstante(instante) {
+  return String(instante || "").slice(0, 10);
+}
+
+/**
+ * Pedido em aberto: foi feito e ainda não chegou recebimento desse produto depois dele.
+ * Pedido sem recebimento há mais de 60 dias é tratado como esquecido e não conta.
+ */
+function pedidoEmAberto(produto, movimentacoes, hoje) {
+  if (!produto.pedidoEm) return false;
+  if (diferencaDias(hoje, dataDoInstante(produto.pedidoEm)) > 60) return false;
+  const chegou = movimentacoes.some(
+    (m) =>
+      m.productId === produto.id &&
+      m.tipo === "entrada" &&
+      m.origemTipo === "recebimento" &&
+      new Date(m.criadoEm) > new Date(produto.pedidoEm)
+  );
+  return !chegou;
+}
+
+function arredondar(v, casas) {
+  const f = 10 ** casas;
+  return Math.ceil(v * f) / f;
+}
+
+/**
+ * Calcula a lista. Recebe a base já lida e a data de hoje (AAAA-MM-DD, dia da casa).
+ * Devolve os itens que precisam de pedido (com consumo), mais os fornecedores
+ * sem dias de entrega cadastrados, que impedem o cálculo daqueles produtos.
+ */
+function calcular({ produtos = [], fornecedores = [], movimentacoes = [], hoje }) {
+  const fornecedorPorId = new Map(fornecedores.map((f) => [f.id, f]));
+  const itens = [];
+  const semDias = new Map();
+
+  const saidasNaJanela = new Map();
+  for (const m of movimentacoes) {
+    if (m.tipo !== "saida") continue;
+    const dia = dataDoInstante(m.criadoEm);
+    const idade = diferencaDias(hoje, dia);
+    if (idade < 0 || idade >= JANELA_CONSUMO_DIAS) continue;
+    saidasNaJanela.set(m.productId, (saidasNaJanela.get(m.productId) || 0) + Math.abs(Number(m.quantidade) || 0));
+  }
+
+  for (const produto of produtos) {
+    if (produto.ativo === false || !produto.fornecedorId) continue;
+    const fornecedor = fornecedorPorId.get(produto.fornecedorId);
+    if (!fornecedor) continue;
+
+    const consumoDia = (saidasNaJanela.get(produto.id) || 0) / JANELA_CONSUMO_DIAS;
+    if (consumoDia <= 0) continue;
+
+    const estoque = Number(produto.estoqueAtual) || 0;
+    const minimo = Number(produto.estoqueMinimo) || 0;
+    const dias = Array.isArray(fornecedor.diasEntrega) ? fornecedor.diasEntrega : [];
+    const prazo = Number(fornecedor.prazoDias) || 0;
+
+    if (dias.length === 0) {
+      semDias.set(fornecedor.id, fornecedor.nome);
+      continue;
+    }
+
+    const cobertura = estoque / consumoDia;
+    const ciclo = 7 / dias.length;
+    const alvo = SOMA_DIAS(hoje, Math.floor(cobertura - FOLGA_DIAS));
+    const entrega = ultimaEntregaAte(alvo, dias);
+    const pedirAte = entrega ? SOMA_DIAS(entrega, -prazo) : hoje;
+    // Nível-alvo: o que precisa haver para cobrir um ciclo de entregas mais a folga.
+    // Nunca menos que um ciclo de consumo: quando chega a hora de pedir, pede-se algo.
+    const nivelAlvo = consumoDia * (ciclo + FOLGA_DIAS) + minimo;
+    const quantidade = Math.max(nivelAlvo - estoque, consumoDia * ciclo);
+    const aberto = pedidoEmAberto(produto, movimentacoes, hoje);
+
+    let status;
+    if (aberto) status = "ja-pedido";
+    else if (pedirAte <= hoje) status = "pedir-agora";
+    else status = "pedir-ate";
+
+    // Entra na lista o que vence nos próximos 7 dias (ou já venceu) e o que já foi pedido.
+    if (status === "pedir-ate" && diferencaDias(pedirAte, hoje) > 7) continue;
+
+    itens.push({
+      productId: produto.id,
+      produto: produto.nome,
+      unidade: produto.unidade || "",
+      fornecedorId: fornecedor.id,
+      fornecedor: fornecedor.nome,
+      fornecedorWhatsapp: fornecedor.whatsapp || "",
+      fornecedorEmail: fornecedor.email || "",
+      estoqueAtual: estoque,
+      consumoDia: arredondar(consumoDia, 3),
+      coberturaDias: Math.floor(cobertura),
+      prazoDias: prazo,
+      proximaEntrega: entrega,
+      pedirAte,
+      quantidadeSugerida: arredondar(quantidade, produto.unidade === "un" ? 0 : 2),
+      status,
+      pedidoEm: aberto ? produto.pedidoEm : null,
+      pedidoQtd: aberto ? produto.pedidoQtd || null : null,
+      riscoDeFalta: cobertura < prazo + 1,
+    });
+  }
+
+  itens.sort((a, b) => {
+    const ordem = { "pedir-agora": 0, "pedir-ate": 1, "ja-pedido": 2 };
+    if (ordem[a.status] !== ordem[b.status]) return ordem[a.status] - ordem[b.status];
+    return a.pedirAte.localeCompare(b.pedirAte) || a.produto.localeCompare(b.produto, "pt-BR");
+  });
+
+  return {
+    hoje,
+    folgaDias: FOLGA_DIAS,
+    janelaConsumoDias: JANELA_CONSUMO_DIAS,
+    itens,
+    fornecedoresSemDias: [...semDias.entries()].map(([id, nome]) => ({ id, nome })),
+  };
+}
+
+module.exports = { calcular, proximaEntregaApos, FOLGA_DIAS, JANELA_CONSUMO_DIAS, SOMA_DIAS, diaDaSemana };

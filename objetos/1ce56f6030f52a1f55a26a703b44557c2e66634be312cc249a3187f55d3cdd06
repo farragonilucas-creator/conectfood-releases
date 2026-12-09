@@ -1,0 +1,394 @@
+/**
+ * COMPRAS — o preço de cada produto, ao longo do tempo.
+ *
+ * Isto é leitura, não lançamento: quem compra já lança tudo em Recebimento,
+ * e esta tela só reorganiza o mesmo livro por produto — total comprado,
+ * preço médio pago, menor e último preço (com o fornecedor de cada um) e as
+ * marcas que já passaram por aqui. É a pergunta "onde está mais barato,
+ * comprando de quem" respondida pelo que já está lançado, sem planilha à
+ * parte para manter em dia.
+ *
+ * A conta é toda do servidor (ver src/routes/compras.js) — a tela só mostra.
+ */
+import { api, baixarArquivo } from "../api.js";
+import { estado } from "../state.js";
+import { el, esc, brl, qtdBR, formatBR, toast, debounce } from "../util.js";
+
+let linhas = [];
+let carregado = false;
+let carregando = false;
+let versaoCarregada = -1;
+let busca = "";
+let categoriaFiltro = "";
+let mostrarInativos = false;
+/** productId -> histórico detalhado, buscado só quando a linha é aberta. */
+const historico = {};
+let abertoId = null;
+
+export async function render() {
+  const alvo = el("tab-compras");
+
+  const desatualizado = !carregado || versaoCarregada !== estado.versao;
+  if (desatualizado && !carregando) await buscar();
+
+  if (carregando && !carregado) {
+    alvo.innerHTML = `<div class="empty">Carregando compras…</div>`;
+    return;
+  }
+
+  const lista = linhas
+    .filter((r) => (categoriaFiltro ? r.categoriaId === categoriaFiltro : true))
+    .filter((r) => r.productNome.toLowerCase().includes(busca.toLowerCase()));
+
+  alvo.innerHTML = `
+    <h2 class="section">🛒 Compras</h2>
+    <div id="listaDeCompras"></div>
+    <h3 class="section" style="font-size:13px;color:var(--muted);margin-top:24px;">Preço e histórico</h3>
+    <div class="subtle" style="margin:-6px 0 16px;">
+      O preço médio pago, o menor e o último preço de cada produto — a partir do que já foi
+      lançado em Recebimento. Preço médio pago ≠ custo médio em estoque: este é só a média do
+      que entrou, sem descontar o que já saiu.
+    </div>
+
+    <div class="toolbar">
+      <div class="search">🔎 <input id="cp_busca" placeholder="Buscar produto…" value="${esc(busca)}"/></div>
+      <select id="cp_cat" class="chip" style="max-width:200px;">
+        <option value="">Todas as categorias</option>
+        ${estado.categorias.map((c) =>
+          `<option value="${c.id}" ${categoriaFiltro === c.id ? "selected" : ""}>${esc(c.nome)}</option>`
+        ).join("")}
+      </select>
+      <button type="button" class="chip ${mostrarInativos ? "active" : ""}" id="cp_inativos">
+        ${mostrarInativos ? "✓ " : ""}incluir desativados
+      </button>
+    </div>
+
+    <div id="listaCompras">
+      ${lista.length === 0
+        ? `<div class="empty">${
+            linhas.length === 0
+              ? "Nenhuma compra lançada ainda. Lance um recebimento para este relatório começar a preencher."
+              : "Nenhum produto nesse filtro."
+          }</div>`
+        : lista.map(linhaProduto).join("")}
+    </div>
+  `;
+
+  el("cp_busca").addEventListener("input", debounce((e) => {
+    busca = e.target.value;
+    render();
+    const campo = el("cp_busca");
+    if (campo) { campo.focus(); campo.setSelectionRange(campo.value.length, campo.value.length); }
+  }));
+  el("cp_cat").addEventListener("change", (e) => { categoriaFiltro = e.target.value; render(); });
+  el("cp_inativos").addEventListener("click", async () => {
+    mostrarInativos = !mostrarInativos;
+    carregado = false;
+    await render();
+  });
+
+  alvo.querySelectorAll("[data-abrir]").forEach((b) =>
+    b.addEventListener("click", () => abrirHistorico(b.dataset.abrir))
+  );
+
+  await desenharListaDeCompras();
+}
+
+/* --------------------- Lista de compras --------------------- */
+
+const DIA_LABEL = { "pedir-agora": "PEDIR AGORA", "pedir-ate": "Pedir até", "ja-pedido": "Já pedido" };
+
+/** O que está marcado para pedir e a quantidade conferida, por produto. */
+const conferencia = new Map();
+
+function itemConferido(it) {
+  if (!conferencia.has(it.productId)) {
+    conferencia.set(it.productId, { marcado: true, quantidade: it.quantidadeSugerida });
+  }
+  return conferencia.get(it.productId);
+}
+
+function numeroWhatsApp(texto) {
+  let digitos = String(texto || "").replace(/\D/g, "");
+  if (!digitos) return "";
+  if (digitos.length === 10 || digitos.length === 11) digitos = "55" + digitos;
+  return digitos;
+}
+
+function textoDoPedido(fornecedor, itens, entregaPrevista) {
+  const linhas = itens.map((it) => `• ${it.produto}: ${qtdBR(conferencia.get(it.productId).quantidade)} ${it.unidade}`);
+  return [
+    `Olá, ${fornecedor}! Segue nosso pedido (RITO Café, Bauru):`,
+    "",
+    ...linhas,
+    "",
+    entregaPrevista ? `Entrega prevista: ${formatBR(entregaPrevista)}.` : "",
+    "Obrigado!",
+  ].filter((l, n, a) => !(l === "" && a[n - 1] === "")).join("\n");
+}
+
+async function desenharListaDeCompras() {
+  const alvo = el("listaDeCompras");
+  if (!alvo) return;
+  let lista;
+  try {
+    lista = await api.get("/api/relatorios/compras/planejamento");
+  } catch (err) {
+    alvo.innerHTML = `<div class="msg error">${esc(err.message)}</div>`;
+    return;
+  }
+
+  let sistema = { configurado: false };
+  try {
+    sistema = await api.get("/api/relatorios/compras/whatsapp/situacao");
+  } catch {
+    // sem a situação, o botão do sistema simplesmente não aparece
+  }
+
+  const porFornecedor = new Map();
+  for (const it of lista.itens) {
+    if (!porFornecedor.has(it.fornecedor)) porFornecedor.set(it.fornecedor, []);
+    porFornecedor.get(it.fornecedor).push(it);
+  }
+
+  const corpo = [...porFornecedor.entries()]
+    .map(([fornecedor, itens]) => {
+      const primeiro = itens[0];
+      const whats = numeroWhatsApp(primeiro.fornecedorWhatsapp);
+      const email = primeiro.fornecedorEmail || "";
+      const entregas = itens.map((it) => it.proximaEntrega).filter(Boolean).sort();
+      return `
+      <div class="card" style="margin-bottom:12px;" data-forn="${esc(primeiro.fornecedorId)}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <div class="font-display">${esc(fornecedor)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${sistema.configurado && whats ? `<button type="button" class="btn btn-primary btn-sm" data-sistema="${esc(primeiro.fornecedorId)}">Enviar pelo sistema</button>` : ""}
+            <button type="button" class="btn btn-outline btn-sm" data-whats="${esc(primeiro.fornecedorId)}" ${whats ? "" : "disabled"}
+              title="${whats ? "Abre o WhatsApp com o pedido pronto; você confere e aperta enviar" : "Cadastre o WhatsApp do fornecedor"}">Enviar no WhatsApp</button>
+            <button type="button" class="btn btn-outline btn-sm" data-mail="${esc(primeiro.fornecedorId)}" ${email ? "" : "disabled"}
+              title="${email ? "Abre o e-mail com o pedido pronto" : "Cadastre o e-mail do fornecedor"}">Enviar por e-mail</button>
+          </div>
+        </div>
+        ${itens.map((it) => {
+          const c = itemConferido(it);
+          return `
+          <div class="plain-row">
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="checkbox" data-marcar="${esc(it.productId)}" ${c.marcado ? "checked" : ""}/>
+              <div>
+                <div class="name">${esc(it.produto)}
+                  <span class="badge ${it.status === "pedir-agora" ? "badge-off" : ""}">${esc(DIA_LABEL[it.status] || it.status)}${it.status === "pedir-ate" ? " " + esc(formatBR(it.pedirAte)) : ""}</span>
+                  ${it.riscoDeFalta ? `<span class="badge">risco de falta</span>` : ""}
+                </div>
+                <div class="meta">estoque ${qtdBR(it.estoqueAtual)} ${esc(it.unidade)} · consumo ${qtdBR(it.consumoDia)} ${esc(it.unidade)}/dia · próxima entrega ${it.proximaEntrega ? esc(formatBR(it.proximaEntrega)) : "—"} · prazo ${it.prazoDias} dia(s)${it.pedidoEm ? ` · pedido em ${esc(formatBR(it.pedidoEm.slice(0, 10)))}` : ""}</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input type="number" min="0" step="any" data-qtd="${esc(it.productId)}" value="${c.quantidade}" style="width:90px;"/>
+              <span>${esc(it.unidade)}</span>
+              ${it.status === "ja-pedido" ? "" : `<button type="button" class="icon-btn" data-pedido="${esc(it.productId)}" style="font-size:11px;">pedido feito</button>`}
+            </div>
+          </div>`;
+        }).join("")}
+        <div class="subtle" style="margin-top:8px;">
+          ${whats ? "" : "Sem WhatsApp cadastrado. "}${email ? "" : "Sem e-mail cadastrado. "}Confira as quantidades antes de enviar. Só vai o que está marcado.
+        </div>
+        <input type="hidden" data-entrega="${esc(primeiro.fornecedorId)}" value="${esc(entregas[0] || "")}"/>
+      </div>`;
+    })
+    .join("");
+
+  alvo.innerHTML = `
+    <div class="card" style="margin-bottom:12px;">
+      <div class="subtle" style="margin-bottom:8px;">
+        Consumo dos últimos ${lista.janelaConsumoDias} dias. Pede-se até a data indicada para a entrega
+        chegar antes de acabar, com ${lista.folgaDias} dia(s) de folga. Hoje: ${esc(formatBR(lista.hoje))}.
+        O envio abre o WhatsApp ou o e-mail com o pedido pronto. Quem envia é você, com o botão de enviar de lá.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-outline" id="lc_excel">⬇ Baixar lista (Excel)</button>
+      </div>
+    </div>
+    ${porFornecedor.size ? corpo : `<div class="empty">Nada para pedir agora. Cadastre os dias de entrega dos fornecedores e lance recebimentos e saídas para a lista se montar.</div>`}
+    ${lista.fornecedoresSemDias.length ? `<div class="subtle">Sem dias de entrega cadastrados: ${esc(lista.fornecedoresSemDias.map((f) => f.nome).join(", "))}.</div>` : ""}
+  `;
+
+  el("lc_excel").addEventListener("click", () =>
+    baixarArquivo("/api/relatorios/compras/planejamento.xlsx").catch((err) => toast(err.message, "error"))
+  );
+
+  // Conferência: marcar e ajustar a quantidade muda só o que vai no pedido
+  alvo.querySelectorAll("[data-marcar]").forEach((c) =>
+    c.addEventListener("change", () => { conferencia.get(c.dataset.marcar).marcado = c.checked; })
+  );
+  alvo.querySelectorAll("[data-qtd]").forEach((c) =>
+    c.addEventListener("input", () => { conferencia.get(c.dataset.qtd).quantidade = Number(c.value) || 0; })
+  );
+
+  const selecionados = (fornecedorId) =>
+    lista.itens.filter((it) => it.fornecedorId === fornecedorId && conferencia.get(it.productId).marcado);
+
+  const montarPedido = (fornecedorId) => {
+    const itens = selecionados(fornecedorId);
+    if (!itens.length) { toast("Marque ao menos um item para enviar.", "error"); return null; }
+    const entrega = itens.map((it) => it.proximaEntrega).filter(Boolean).sort()[0] || null;
+    return { itens, texto: textoDoPedido(itens[0].fornecedor, itens, entrega) };
+  };
+
+  alvo.querySelectorAll("[data-whats]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const pedido = montarPedido(b.dataset.whats);
+      if (!pedido) return;
+      const primeiro = pedido.itens[0];
+      const url = `https://wa.me/${numeroWhatsApp(primeiro.fornecedorWhatsapp)}?text=${encodeURIComponent(pedido.texto)}`;
+      window.open(url, "_blank", "noopener");
+    })
+  );
+
+  alvo.querySelectorAll("[data-sistema]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const pedido = montarPedido(b.dataset.sistema);
+      if (!pedido) return;
+      const primeiro = pedido.itens[0];
+      const ok = confirm(
+        `Enviar ${pedido.itens.length} item(ns) para ${primeiro.fornecedor} pelo WhatsApp oficial, ` +
+          `para o número cadastrado? A mensagem sai na hora e não dá para desfazer.`
+      );
+      if (!ok) return;
+      b.disabled = true;
+      try {
+        const r = await api.post("/api/relatorios/compras/enviar-whatsapp", {
+          fornecedorId: b.dataset.sistema,
+          itens: pedido.itens.map((it) => ({ productId: it.productId, quantidade: conferencia.get(it.productId).quantidade })),
+        });
+        toast(`Pedido enviado${r.mensagens > 1 ? ` em ${r.mensagens} mensagens` : ""}. Os itens ficam como pedido feito.`);
+        await desenharListaDeCompras();
+      } catch (err) {
+        toast(err.message, "error");
+        b.disabled = false;
+      }
+    })
+  );
+
+  alvo.querySelectorAll("[data-mail]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const pedido = montarPedido(b.dataset.mail);
+      if (!pedido) return;
+      const primeiro = pedido.itens[0];
+      const assunto = `Pedido RITO Café · ${formatBR(lista.hoje)}`;
+      location.href = `mailto:${primeiro.fornecedorEmail}?subject=${encodeURIComponent(assunto)}&body=${encodeURIComponent(pedido.texto)}`;
+    })
+  );
+
+  alvo.querySelectorAll("[data-pedido]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      const it = lista.itens.find((x) => x.productId === b.dataset.pedido);
+      const quantidade = conferencia.get(b.dataset.pedido).quantidade;
+      b.disabled = true;
+      try {
+        await api.post("/api/relatorios/compras/planejamento/pedido", { productId: b.dataset.pedido, quantidade });
+        toast(`Pedido de ${it.produto} marcado. A lista para de cobrar até a entrega chegar.`);
+        await desenharListaDeCompras();
+      } catch (err) {
+        toast(err.message, "error");
+        b.disabled = false;
+      }
+    })
+  );
+}
+
+function linhaProduto(r) {
+  const aberto = abertoId === r.productId;
+  const hist = historico[r.productId];
+
+  return `<div class="card" style="margin-bottom:10px;">
+    <div class="plain-row" style="cursor:pointer;" data-abrir="${r.productId}">
+      <div>
+        <div class="name">${esc(r.productNome)}
+          ${r.ativo === false ? `<span class="badge badge-off">desativado</span>` : ""}
+          ${r.categoria ? `<span class="subtle">· ${esc(r.categoria)}</span>` : ""}
+        </div>
+        <div class="meta">
+          ${qtdBR(r.quantidadeTotal)} ${esc(r.unidade)} comprados · ${brl(r.valorTotal)} ·
+          <span title="Média de tudo que já entrou, sem descontar o que saiu">
+            médio ${brl(r.precoMedioPago)}/${esc(r.unidade)}</span>
+          ${r.custoMedioAtual > 0
+            ? ` · <span class="subtle" title="Custo médio ponderado em estoque agora">em estoque ${brl(r.custoMedioAtual)}/${esc(r.unidade)}</span>`
+            : ""}
+        </div>
+        <div class="meta" style="margin-top:4px;">
+          ${r.menorPreco ? `<span class="badge" style="background:var(--cappuccino-fundo);color:var(--cappuccino-texto);"
+              title="${r.menorPreco.data ? formatBR(r.menorPreco.data) : ""}">
+              menor ${brl(r.menorPreco.preco)} · ${esc(r.menorPreco.fornecedor || "—")}</span>` : ""}
+          ${r.ultimoPreco ? `<span class="badge" style="background:var(--nevoa);color:var(--muted2);"
+              title="${r.ultimoPreco.data ? formatBR(r.ultimoPreco.data) : ""}">
+              último ${brl(r.ultimoPreco.preco)} · ${esc(r.ultimoPreco.fornecedor || "—")}</span>` : ""}
+          ${r.numeroCompras ? `<span class="subtle">${r.numeroCompras} compra${r.numeroCompras > 1 ? "s" : ""}</span>` : ""}
+        </div>
+        ${r.marcas.length ? `<div class="meta" style="margin-top:4px;">marca(s): ${r.marcas.map(esc).join(", ")}</div>` : ""}
+        ${r.fornecedores.length > 1
+          ? `<div class="meta">fornecedores: ${r.fornecedores.map(esc).join(", ")}</div>`
+          : ""}
+      </div>
+      <div class="icon-btn" style="font-size:11px;">${aberto ? "▲ fechar" : "▼ histórico"}</div>
+    </div>
+    ${aberto ? `<div style="margin-top:10px;border-top:1px solid var(--line-suave);padding-top:10px;overflow-x:auto;">
+      ${!hist
+        ? `<div class="subtle">Carregando histórico…</div>`
+        : hist.itens.length === 0
+          ? `<div class="subtle">Sem compras lançadas.</div>`
+          : `<table class="simple">
+              <thead><tr>
+                <th>Data</th><th>Fornecedor</th><th>Marca</th><th>Embalagem</th>
+                <th class="num">Qtd.</th><th class="num">Valor NF</th><th class="num">Unitário</th><th>NF</th>
+              </tr></thead>
+              <tbody>
+                ${hist.itens.map((i) => `<tr>
+                  <td>${i.data ? formatBR(i.data) : "—"}</td>
+                  <td>${esc(i.fornecedor || "—")}</td>
+                  <td>${esc(i.marca || "—")}</td>
+                  <td>${esc(i.embalagem || "—")}</td>
+                  <td class="num">${qtdBR(i.quantidade)} ${esc(i.unidade)}</td>
+                  <td class="num">${brl(i.valorNF)}</td>
+                  <td class="num">${brl(i.custoUnitario)}</td>
+                  <td>${esc(i.numeroNF || "—")}</td>
+                </tr>`).join("")}
+              </tbody>
+            </table>`}
+    </div>` : ""}
+  </div>`;
+}
+
+async function buscar() {
+  carregando = true;
+  try {
+    const query = mostrarInativos ? "?inativos=1" : "";
+    linhas = await api.get(`/api/relatorios/compras${query}`);
+    versaoCarregada = estado.versao;
+    carregado = true;
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    carregando = false;
+  }
+}
+
+async function abrirHistorico(productId) {
+  if (abertoId === productId) {
+    abertoId = null;
+    render();
+    return;
+  }
+  abertoId = productId;
+  render();
+  if (!historico[productId]) {
+    try {
+      historico[productId] = await api.get(`/api/relatorios/compras/${productId}`);
+      render();
+    } catch (err) {
+      toast(err.message, "error");
+      abertoId = null;
+      render();
+    }
+  }
+}

@@ -1,0 +1,58 @@
+"use strict";
+
+/**
+ * A lista de compras em Excel: uma aba só, agrupada por fornecedor, com a data
+ * limite de pedido e a quantidade sugerida. Quem calcula é src/compras-lista.js.
+ */
+
+const xlsx = require("./xlsx");
+const { num } = require("./util");
+
+const E = xlsx.ESTILO;
+const STATUS = {
+  "pedir-agora": "PEDIR AGORA",
+  "pedir-ate": "Pedir até",
+  "ja-pedido": "Já pedido",
+};
+
+function montar(lista) {
+  const linhas = [];
+  let fornecedorAtual = null;
+  for (const it of lista.itens) {
+    if (it.fornecedor !== fornecedorAtual) {
+      fornecedorAtual = it.fornecedor;
+      linhas.push([{ texto: fornecedorAtual, estilo: E.destaque }, "", "", "", "", ""]);
+    }
+    linhas.push([
+      it.produto,
+      { numero: num(it.estoqueAtual), estilo: E.quantidade },
+      { numero: num(it.quantidadeSugerida), estilo: E.quantidade },
+      it.unidade,
+      it.pedirAte,
+      STATUS[it.status] || it.status,
+    ]);
+  }
+  if (lista.fornecedoresSemDias.length) {
+    linhas.push(["", "", "", "", "", ""]);
+    linhas.push([
+      `Sem dias de entrega cadastrados: ${lista.fornecedoresSemDias.map((f) => f.nome).join(", ")}`,
+      "", "", "", "", "",
+    ]);
+  }
+  return xlsx.montar([
+    {
+      nome: "Lista de compras",
+      colunas: [
+        { nome: "Produto", largura: 36 },
+        { nome: "Estoque atual", largura: 14 },
+        { nome: "Sugerido", largura: 14 },
+        { nome: "Unidade", largura: 10 },
+        { nome: "Pedir até", largura: 14 },
+        { nome: "Situação", largura: 16 },
+      ],
+      linhas,
+    },
+  ]);
+}
+
+module.exports = { montar };
