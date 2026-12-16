@@ -1,0 +1,122 @@
+/* ============================================================
+   RELATÓRIO DE CONTAS POR PERÍODO — Fin.go → Relatórios
+   ============================================================
+   "Contas a pagar de tal a tal": a lista vem do servidor
+   (/api/relatorios-email/contas), a mesma que vai no e-mail, então o que se vê
+   aqui é exatamente o que chega na caixa de quem recebe. Envia por e-mail com
+   a planilha anexada, baixa o CSV ou imprime. */
+
+const RC = { tipo: 'despesa', situacao: 'aberto', base: 'vencimento', de: '', ate: '', dados: null, carregando: false, erro: '', chave: '' };
+
+function rcFiltro() {
+  if (!RC.de) { RC.de = S.mes + '-01'; RC.ate = L.ultimoDia(S.mes); }
+  return { tipo: RC.tipo, situacao: RC.situacao, base: RC.base, de: RC.de, ate: RC.ate };
+}
+async function rcCarregar() {
+  const f = rcFiltro(), chave = JSON.stringify(f);
+  RC.carregando = true; RC.erro = ''; RC.chave = chave;
+  try {
+    const r = await api('/api/relatorios-email/contas?' + new URLSearchParams(f).toString());
+    if (RC.chave === chave) RC.dados = r;
+  } catch (e) { RC.erro = e.message; RC.dados = null; }
+  RC.carregando = false;
+  if (S.view === 'relatorios' && S.abaRel === 'contas') render();
+}
+
+function relContas() {
+  const f = rcFiltro();
+  if (!RC.carregando && (!RC.dados || RC.chave !== JSON.stringify(f)) && !RC.erro) setTimeout(rcCarregar, 0);
+  const rec = f.tipo === 'receita';
+  const sel = (k, opcoes) => `<select data-rc="${k}">${opcoes.map(([v, t]) => `<option value="${v}" ${f[k] === v ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
+  const atalhos = [['hoje', 'Hoje'], ['semana', 'Próx. 7 dias'], ['mes', 'Este mês'], ['prox', 'Próximo mês'], ['atras', 'Vencidas']];
+  const d = RC.dados;
+  const corpo = RC.erro ? `<div class="painel vazio">${esc(RC.erro)}</div>`
+    : !d || RC.chave !== JSON.stringify(f) ? `<div class="painel vazio">Carregando…</div>`
+    : !d.linhas.length ? `<div class="painel vazio">Nenhuma conta nesse período.</div>`
+    : `<div class="cards">
+        <div class="card"><h3>Contas</h3><div class="v">${d.linhas.length}</div><div class="s">${d.linhas.filter(l => l.atrasado).length} vencida(s)</div></div>
+        <div class="card"><h3>Total</h3><div class="v">${R(d.totais.valor)}</div></div>
+        <div class="card"><h3>${rec ? 'Recebido' : 'Pago'}</h3><div class="v pos">${R(d.totais.pago)}</div></div>
+        <div class="card"><h3>Em aberto</h3><div class="v ${rec ? 'pos' : 'neg'}">${R(d.totais.aberto)}</div></div>
+      </div>
+      <div class="tabela"><table><thead><tr><th>Vencimento</th><th>Descrição</th><th>${rec ? 'Cliente' : 'Fornecedor'}</th><th>Categoria</th><th>Centro</th><th class="n">Valor</th><th class="n">Em aberto</th></tr></thead><tbody>
+      ${d.linhas.map(l => `<tr><td class="${l.atrasado ? 'neg' : ''}">${dBR(l.vencimento)}</td><td>${esc(l.descricao)}</td><td>${esc(l.pessoa)}</td><td>${esc(l.categoria)}</td><td>${esc(l.centro)}</td><td class="n">${R(l.valor)}</td><td class="n ${l.atrasado ? 'neg' : ''}">${l.aberto > 0 ? R(l.aberto) : '<span class="muted">pago</span>'}</td></tr>`).join('')}
+      </tbody><tfoot><tr class="t"><td colspan="5"><b>Total</b></td><td class="n"><b>${R(d.totais.valor)}</b></td><td class="n"><b>${R(d.totais.aberto)}</b></td></tr></tfoot></table></div>`;
+  return `<div class="filtros" style="align-items:flex-end;gap:10px;flex-wrap:wrap">
+      <label>Contas${sel('tipo', [['despesa', 'A pagar'], ['receita', 'A receber']])}</label>
+      <label>Situação${sel('situacao', [['aberto', 'Em aberto'], ['pago', rec ? 'Recebidas' : 'Pagas'], ['todos', 'Todas']])}</label>
+      <label>Pela data de${sel('base', [['vencimento', 'Vencimento'], ['competencia', 'Competência'], ['pagamento', rec ? 'Recebimento' : 'Pagamento']])}</label>
+      <label>De<input type="date" data-rc="de" value="${f.de}"></label>
+      <label>Até<input type="date" data-rc="ate" value="${f.ate}"></label>
+    </div>
+    <div class="linha" style="justify-content:space-between;margin:10px 0 14px;flex-wrap:wrap;gap:8px">
+      <div class="chips">${atalhos.map(([k, t]) => `<button class="chip" data-a="rcAtalho" data-val="${k}">${t}</button>`).join('')}</div>
+      <div class="linha" style="gap:8px"><button class="btn pri" data-a="rcEmail" ${d && d.linhas.length ? '' : 'disabled'}>Enviar por e-mail</button><button class="btn" data-a="rcCsv" ${d && d.linhas.length ? '' : 'disabled'}>Baixar planilha</button><button class="btn" data-a="rcImprimir" ${d && d.linhas.length ? '' : 'disabled'}>Imprimir / PDF</button></div>
+    </div>${corpo}`;
+}
+
+document.addEventListener('change', ev => {
+  const k = ev.target && ev.target.dataset && ev.target.dataset.rc; if (!k) return;
+  RC[k] = ev.target.value; RC.erro = '';
+  if (k === 'tipo' || k === 'situacao' || k === 'base' || k === 'de' || k === 'ate') { if (RC.de > RC.ate && RC.ate) RC.ate = RC.de; render(); }
+});
+
+function rcCsv() {
+  const d = RC.dados; if (!d) return;
+  const rec = d.filtro.tipo === 'receita';
+  const campo = v => { const t = String(v == null ? '' : v); return /[;"\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  const n2 = v => (Number(v) || 0).toFixed(2).replace('.', ',');
+  const br = iso => iso ? iso.split('-').reverse().join('/') : '';
+  const linhas = [['Vencimento', 'Competência', rec ? 'Recebido em' : 'Pago em', 'Descrição', rec ? 'Cliente' : 'Fornecedor', 'Categoria', 'Centro de custo', 'Conta', 'Forma', 'Valor', rec ? 'Recebido' : 'Pago', 'Em aberto'].join(';'),
+    ...d.linhas.map(l => [br(l.vencimento), br(l.competencia), br(l.pagoEm), l.descricao, l.pessoa, l.categoria, l.centro, l.conta, l.forma, n2(l.valor), n2(l.pago), n2(l.aberto)].map(campo).join(';'))];
+  const blob = new Blob(['﻿' + linhas.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = `${rec ? 'contas-a-receber' : 'contas-a-pagar'}_${d.filtro.de}_a_${d.filtro.ate}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+function rcImprimir() {
+  const d = RC.dados; if (!d) return;
+  const rec = d.filtro.tipo === 'receita';
+  $('#impressao').innerHTML = `<div style="padding:10mm;font:12px Helvetica,Arial,sans-serif"><h2 style="margin:0 0 4px">${rec ? 'Contas a receber' : 'Contas a pagar'} · ${dBR(d.filtro.de)} a ${dBR(d.filtro.ate)}</h2>
+    <p style="margin:0 0 10px">${d.linhas.length} conta(s) · total ${R(d.totais.valor)} · em aberto ${R(d.totais.aberto)}</p>
+    <table style="width:100%;border-collapse:collapse"><thead><tr>${['Venc.', 'Descrição', rec ? 'Cliente' : 'Fornecedor', 'Categoria', 'Valor', 'Em aberto'].map((t, i) => `<th style="text-align:${i > 3 ? 'right' : 'left'};border-bottom:1px solid #000;padding:3px">${t}</th>`).join('')}</tr></thead>
+    <tbody>${d.linhas.map(l => `<tr><td style="padding:3px">${dBR(l.vencimento)}</td><td style="padding:3px">${esc(l.descricao)}</td><td style="padding:3px">${esc(l.pessoa)}</td><td style="padding:3px">${esc(l.categoria)}</td><td style="padding:3px;text-align:right">${R(l.valor)}</td><td style="padding:3px;text-align:right">${l.aberto > 0 ? R(l.aberto) : 'pago'}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td colspan="4" style="padding:3px;border-top:1px solid #000"><b>Total</b></td><td style="padding:3px;text-align:right;border-top:1px solid #000"><b>${R(d.totais.valor)}</b></td><td style="padding:3px;text-align:right;border-top:1px solid #000"><b>${R(d.totais.aberto)}</b></td></tr></tfoot></table></div>`;
+  setTimeout(() => window.print(), 150);
+}
+async function rcModalEmail() {
+  let sug = { destinatarios: [], remetenteConfigurado: false };
+  try { sug = await api('/api/relatorios-email/destinatarios'); } catch (e) { }
+  const d = RC.dados, rec = d.filtro.tipo === 'receita';
+  abrirModal(`<h2>Enviar por e-mail</h2>
+    <p>${rec ? 'Contas a receber' : 'Contas a pagar'} de ${dBR(d.filtro.de)} a ${dBR(d.filtro.ate)} · ${d.linhas.length} conta(s) · em aberto ${R(d.totais.aberto)}. Vai a tabela no corpo do e-mail e a planilha anexada.</p>
+    ${sug.remetenteConfigurado ? '' : `<div class="aviso"><b>Falta o e-mail remetente.</b> O administrador configura em Configurações da casa → E-mail diário de avisos.</div>`}
+    <div class="form"><label class="full">Para (um ou mais e-mails, separados por vírgula)<input id="rc-para" value="${esc((sug.destinatarios || []).join(', '))}" placeholder="voce@gmail.com, contador@escritorio.com"></label></div>
+    <div class="acoes"><span class="muted" style="font-size:12px">Sai pelo e-mail da casa, com o assunto já dizendo o período e o total.</span><div class="linha"><button class="btn" data-a="fechar">Cancelar</button><button class="btn pri" data-a="rcEnviar" ${sug.remetenteConfigurado ? '' : 'disabled'}>Enviar</button></div></div>`);
+}
+async function rcEnviar(ev) {
+  const para = (document.getElementById('rc-para') || {}).value || '';
+  if (!para.trim()) return toast('Informe pelo menos um e-mail.');
+  ev.target.disabled = true; ev.target.textContent = 'Enviando…';
+  try {
+    const r = await api('/api/relatorios-email/contas/enviar', { method: 'POST', body: JSON.stringify({ filtro: RC.dados.filtro, para }) });
+    fecharModal(); toast(`Enviado para ${r.enviadoPara.join(', ')}.`);
+  } catch (e) { ev.target.disabled = false; ev.target.textContent = 'Enviar'; toast(e.message); }
+}
+function rcAtalho(k) {
+  const h = L.hoje(), m = h.slice(0, 7);
+  if (k === 'hoje') { RC.de = h; RC.ate = h; }
+  if (k === 'semana') { RC.de = h; RC.ate = L.addDias(h, 7); }
+  if (k === 'mes') { RC.de = m + '-01'; RC.ate = L.ultimoDia(m); }
+  if (k === 'prox') { const p = L.mesAdd(m, 1); RC.de = p + '-01'; RC.ate = L.ultimoDia(p); }
+  if (k === 'atras') { RC.de = '2000-01-01'; RC.ate = L.addDias(h, -1); RC.situacao = 'aberto'; RC.base = 'vencimento'; }
+  render();
+}
+
+Object.assign(A, {
+  rcAtalho: d => rcAtalho(d.val),
+  rcEmail: () => rcModalEmail(),
+  rcEnviar: (d, ev) => rcEnviar(ev),
+  rcCsv: () => rcCsv(),
+  rcImprimir: () => rcImprimir(),
+});

@@ -1,0 +1,393 @@
+"use strict";
+
+/**
+ * E-MAIL DIÁRIO DE AVISOS — o resumo da casa, todo dia, na caixa de quem precisa.
+ *
+ * Junta o que pede atenção nos módulos (validades e estoque do Tag.go, contas e
+ * boletos do Fin.go, ponto do Time.go) e manda num horário fixo para a lista de
+ * e-mails cadastrada em Configurações da casa.
+ *
+ * POR QUE O PRÓPRIO SERVIDOR MANDA. O e-mail sai mesmo com ninguém logado e
+ * nenhum app aberto: é o que um aviso diário precisa. E, chegando no Gmail, ele
+ * também alimenta o Claude Duet, que lê a caixa e põe o que importa no briefing
+ * da manhã — sem abrir o sistema da loja para fora da rede.
+ *
+ * SMTP SEM DEPENDÊNCIA. O cliente abaixo fala o básico do protocolo (TLS direto
+ * na 465 ou STARTTLS na 587, AUTH LOGIN). Uma biblioteca a mais mudaria o
+ * package-lock, e isso tira a atualização leve do caminho.
+ *
+ * A senha fica só no servidor, em avisos-email.json na pasta de dados; a tela
+ * nunca a recebe de volta.
+ */
+
+const fs = require("fs");
+const path = require("path");
+const net = require("net");
+const tls = require("tls");
+const os = require("os");
+const config = require("./config");
+
+const ARQ = () => path.join(config.dataDir, "avisos-email.json");
+const PADRAO = { ativo: false, hora: "07:00", destinatarios: [], smtp: { host: "smtp.gmail.com", porta: 465, usuario: "", senha: "", remetenteNome: "ConectFOOD" }, ultimoEnvio: null, ultimaTentativa: null, ultimoErro: null };
+
+function ler() {
+  try {
+    const c = JSON.parse(fs.readFileSync(ARQ(), "utf8"));
+    return { ...PADRAO, ...c, smtp: { ...PADRAO.smtp, ...(c.smtp || {}) } };
+  } catch {
+    return JSON.parse(JSON.stringify(PADRAO));
+  }
+}
+function gravar(c) {
+  const tmp = ARQ() + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(c, null, 2));
+  fs.renameSync(tmp, ARQ());
+}
+/** O que a tela pode ver: tudo menos a senha. */
+function paraTela() {
+  const c = ler();
+  return { ...c, smtp: { ...c.smtp, senha: "", senhaDefinida: Boolean(c.smtp.senha) } };
+}
+const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
+function salvar(entrada = {}) {
+  const c = ler();
+  if (entrada.ativo !== undefined) c.ativo = Boolean(entrada.ativo);
+  if (entrada.hora !== undefined) {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(entrada.hora))) throw erro("Horário inválido. Use HH:MM, por exemplo 07:00.");
+    c.hora = entrada.hora;
+  }
+  if (entrada.destinatarios !== undefined) {
+    const lista = (Array.isArray(entrada.destinatarios) ? entrada.destinatarios : String(entrada.destinatarios).split(/[\s,;]+/))
+      .map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+    const ruins = lista.filter((x) => !EMAIL.test(x));
+    if (ruins.length) throw erro("E-mail inválido: " + ruins.join(", "));
+    c.destinatarios = [...new Set(lista)].slice(0, 30);
+  }
+  const s = entrada.smtp || {};
+  if (s.host !== undefined) c.smtp.host = String(s.host).trim();
+  if (s.porta !== undefined) {
+    const p = Number(s.porta);
+    if (![465, 587, 25, 2525].includes(p)) throw erro("Porta do e-mail: use 465 (Gmail) ou 587.");
+    c.smtp.porta = p;
+  }
+  if (s.usuario !== undefined) c.smtp.usuario = String(s.usuario).trim();
+  if (s.remetenteNome !== undefined) c.smtp.remetenteNome = String(s.remetenteNome).trim().slice(0, 60) || "ConectFOOD";
+  // senha em branco = manter a atual (a tela nunca recebe a senha de volta)
+  if (s.senha) c.smtp.senha = String(s.senha).replace(/\s+/g, "");
+  if (c.ativo && (!c.destinatarios.length || !c.smtp.usuario || !c.smtp.senha)) throw erro("Para ligar o envio diário, preencha o e-mail remetente, a senha de app e pelo menos um destinatário.");
+  gravar(c);
+  return paraTela();
+}
+function erro(msg, codigo = 400) { const e = new Error(msg); e.status = codigo; e.codigo = codigo; return e; }
+
+/* ----------------------------- datas no fuso da casa ----------------------------- */
+function agoraLocal() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: config.fusoHorario || "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+    .formatToParts(new Date()).map((x) => [x.type, x.value]));
+  return { dia: `${p.year}-${p.month}-${p.day}`, hora: `${p.hour === "24" ? "00" : p.hour}:${p.minute}` };
+}
+const addDias = (iso, n) => { const d = new Date(iso + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const dBR = (iso) => (iso ? iso.slice(8, 10) + "/" + iso.slice(5, 7) : "");
+const R = (v) => "R$ " + (Number(v) || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/* ----------------------------- os avisos ----------------------------- */
+/**
+ * Cada seção: { modulo, linhas: [{ nivel: 'alto'|'medio'|'info', texto }] }.
+ * Um módulo que falha não derruba o e-mail: vira uma linha dizendo isso.
+ */
+async function montar() {
+  const { dia: hoje } = agoraLocal();
+  const ontem = addDias(hoje, -1), amanha = addDias(hoje, 1);
+  const secoes = [];
+
+  // ---- Tag.go ----
+  try {
+    const { usar } = require("./dados");
+    const informativos = require("./informativos");
+    const d = usar();
+    const bruto = await d.resumo();
+    const L = [];
+    const etq = bruto.etiquetasAtivas || [];
+    const vencidas = etq.filter((e) => e.validade && String(e.validade).slice(0, 10) < hoje);
+    const vencem = etq.filter((e) => e.validade && [hoje, amanha].includes(String(e.validade).slice(0, 10)));
+    const nomes = (a) => { const c = {}; for (const e of a) c[e.productNome || "Item"] = (c[e.productNome || "Item"] || 0) + 1; return Object.entries(c).slice(0, 12).map(([n, q]) => (q > 1 ? `${n} (${q})` : n)).join(", "); };
+    if (vencidas.length) L.push({ nivel: "alto", texto: `${vencidas.length} etiqueta(s) VENCIDA(S) ainda em circulação: ${nomes(vencidas)}. Descarte e dê baixa na Saída.` });
+    if (vencem.length) L.push({ nivel: "medio", texto: `${vencem.length} etiqueta(s) vencem hoje ou amanhã: ${nomes(vencem)}.` });
+    const ativos = bruto.produtos || [];
+    const n = (v) => Number(v) || 0;
+    const sem = ativos.filter((p) => n(p.estoqueAtual) <= 0 && n(p.estoqueMinimo) > 0);
+    const minimo = ativos.filter((p) => n(p.estoqueAtual) > 0 && n(p.estoqueAtual) <= n(p.estoqueMinimo));
+    if (sem.length) L.push({ nivel: "medio", texto: `${sem.length} produto(s) sem estoque: ${sem.slice(0, 12).map((p) => p.nome).join(", ")}${sem.length > 12 ? "…" : ""}.` });
+    if (minimo.length) L.push({ nivel: "info", texto: `${minimo.length} produto(s) no estoque mínimo: ${minimo.slice(0, 12).map((p) => p.nome).join(", ")}${minimo.length > 12 ? "…" : ""}.` });
+    try {
+      const [produtos, recebimentos, contagens] = await Promise.all([
+        d.produtos.listar({ incluirInativos: true }), d.recebimentos.listar({ limite: 5000 }), d.contagens.listar({ limite: 100 }),
+      ]);
+      const inf = informativos.montar({ produtos, recebimentos, contagens });
+      for (const a of inf.alertas.filter((x) => x.nivel === "atencao" && x.tipo !== "divergencia-contagem").slice(0, 6)) L.push({ nivel: "medio", texto: `${a.titulo}. ${a.detalhe}` });
+    } catch {}
+    secoes.push({ modulo: "Tag.go · estoque", linhas: L });
+  } catch (e) {
+    secoes.push({ modulo: "Tag.go · estoque", linhas: [{ nivel: "info", texto: "Não consegui ler o estoque: " + e.message }] });
+  }
+
+  // ---- Fin.go ----
+  try {
+    const fin = require("./fin/motor").avisosFin(hoje);
+    const L = [];
+    if (fin) {
+      const itens = (bloco, max = 8) => bloco.itens.slice(0, max).map((i) => `${i.texto} (${R(i.valor)}${i.vencimento ? `, venc. ${dBR(i.vencimento)}` : ""})`).join("; ") + (bloco.itens.length > max ? "; …" : "");
+      if (fin.pagarAtrasado.itens.length) L.push({ nivel: "alto", texto: `${fin.pagarAtrasado.itens.length} conta(s) a pagar ATRASADA(S), ${R(fin.pagarAtrasado.total)}: ${itens(fin.pagarAtrasado)}.` });
+      if (fin.boletosAlerta.length) L.push({ nivel: "alto", texto: `${fin.boletosAlerta.length} boleto(s) sem nota fiscal batendo — NÃO pague antes de conferir: ${fin.boletosAlerta.slice(0, 6).map((b) => `${b.texto} (${R(b.valor)}${b.vencimento ? `, venc. ${dBR(b.vencimento)}` : ""})`).join("; ")}.` });
+      if (fin.pagarHoje.itens.length) L.push({ nivel: "medio", texto: `Vence HOJE, ${R(fin.pagarHoje.total)}: ${itens(fin.pagarHoje)}.` });
+      if (fin.pagarProximos.itens.length) L.push({ nivel: "info", texto: `Próximos 3 dias, ${R(fin.pagarProximos.total)}: ${itens(fin.pagarProximos)}.` });
+      if (fin.receberAtrasado.itens.length) L.push({ nivel: "medio", texto: `${fin.receberAtrasado.itens.length} recebimento(s) atrasado(s), ${R(fin.receberAtrasado.total)}: ${itens(fin.receberAtrasado, 5)}.` });
+      if (fin.nfALancar.qtd) L.push({ nivel: "info", texto: `${fin.nfALancar.qtd} nota(s) fiscal(is) dos últimos 60 dias ainda não lançada(s) em Contas a pagar (${R(fin.nfALancar.total)}). Lance ou arquive em Notas fiscais de entrada.` });
+      if (fin.extratoPendente) L.push({ nivel: "info", texto: `${fin.extratoPendente} movimento(s) do extrato esperando conciliação.` });
+      if (fin.saldo !== null) L.push({ nivel: "info", texto: `Saldo nas contas hoje: ${R(fin.saldo)}.` });
+    }
+    secoes.push({ modulo: "Fin.go · financeiro", linhas: L });
+  } catch (e) {
+    secoes.push({ modulo: "Fin.go · financeiro", linhas: [{ nivel: "info", texto: "Não consegui ler o financeiro: " + e.message }] });
+  }
+
+  // ---- Time.go ----
+  try {
+    const { usar } = require("./dados");
+    const motor = require("./ponto/motor");
+    const gestao = require("./ponto/gestao");
+    const pessoas = (await usar().funcionarios.listar()).map(motor.comFicha);
+    const r = gestao.avisos(pessoas, { dias: 2 });
+    const L = (r.avisos || []).filter((a) => a.data === ontem && a.tipo !== "gestao" && a.nivel !== "info")
+      .map((a) => ({ nivel: a.nivel === "alto" ? "alto" : "medio", texto: a.texto }));
+    secoes.push({ modulo: `Time.go · ponto de ontem (${dBR(ontem)})`, linhas: L });
+  } catch (e) {
+    secoes.push({ modulo: "Time.go · ponto", linhas: [{ nivel: "info", texto: "Não consegui ler o ponto: " + e.message }] });
+  }
+
+  const altos = secoes.reduce((s, x) => s + x.linhas.filter((l) => l.nivel === "alto").length, 0);
+  const assunto = `ConectFOOD · avisos de ${dBR(hoje)}/${hoje.slice(0, 4)}${altos ? ` · ${altos} urgente(s)` : " · em dia"}`;
+  return { dia: hoje, assunto, secoes, html: html(assunto, secoes), texto: texto(assunto, secoes) };
+}
+
+const escH = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const COR = { alto: "#661d29", medio: "#8a5a1c", info: "#3d3d3d" };
+const MARCA = { alto: "URGENTE", medio: "ATENÇÃO", info: "" };
+function html(assunto, secoes) {
+  const corpo = secoes.map((s) => `
+    <h2 style="font:600 15px Helvetica,Arial,sans-serif;margin:22px 0 8px;border-bottom:1px solid #e2e6e2;padding-bottom:4px">${escH(s.modulo)}</h2>
+    ${s.linhas.length ? `<ul style="margin:0;padding-left:18px">${s.linhas.map((l) => `<li style="margin:0 0 8px;color:${COR[l.nivel]};font:14px/1.45 Helvetica,Arial,sans-serif">${MARCA[l.nivel] ? `<b>${MARCA[l.nivel]}:</b> ` : ""}${escH(l.texto)}</li>`).join("")}</ul>`
+      : `<p style="margin:0;color:#6b8149;font:14px Helvetica,Arial,sans-serif">Nada pedindo atenção.</p>`}`).join("");
+  return `<!DOCTYPE html><html><body style="margin:0;background:#f9f0e0"><div style="max-width:680px;margin:0 auto;padding:22px;background:#fff">
+    <h1 style="font:700 18px Helvetica,Arial,sans-serif;margin:0 0 4px">${escH(assunto)}</h1>
+    <p style="margin:0;color:#777;font:12px Helvetica,Arial,sans-serif">Resumo automático do ConectFOOD. Para mudar quem recebe ou o horário: Configurações da casa → E-mail diário de avisos.</p>
+    ${corpo}</div></body></html>`;
+}
+function texto(assunto, secoes) {
+  return assunto + "\n\n" + secoes.map((s) => `== ${s.modulo} ==\n` + (s.linhas.length ? s.linhas.map((l) => `- ${MARCA[l.nivel] ? MARCA[l.nivel] + ": " : ""}${l.texto}`).join("\n") : "- Nada pedindo atenção.")).join("\n\n") + "\n";
+}
+
+/* ----------------------------- SMTP ----------------------------- */
+const b64 = (s) => Buffer.from(String(s), "utf8").toString("base64");
+const linhas76 = (s) => s.replace(/.{1,76}/g, (m) => m + "\r\n");
+const cab = (s) => (/^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${b64(s)}?=`);
+
+function montarMensagem({ de, deNome, para, assunto, html: h, texto: t, anexos = [] }) {
+  const fronteira = "cf_" + Date.now().toString(36) + Math.random().toString(36).slice(2);
+  if (anexos.length) {
+    // misto = corpo (texto + HTML) + arquivos anexos
+    const externa = "cfx_" + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    const corpo = montarMensagem({ de, deNome, para, assunto, html: h, texto: t }).split("\r\n");
+    const i = corpo.indexOf("MIME-Version: 1.0");
+    const cabecalhos = corpo.slice(0, i + 1), interno = corpo.slice(i + 1);
+    return [
+      ...cabecalhos,
+      `Content-Type: multipart/mixed; boundary="${externa}"`,
+      "",
+      `--${externa}`,
+      ...interno,
+      ...anexos.flatMap((a) => [
+        `--${externa}`,
+        `Content-Type: ${a.tipo || "application/octet-stream"}; name="${cab(a.nome)}"`,
+        "Content-Transfer-Encoding: base64",
+        `Content-Disposition: attachment; filename="${cab(a.nome)}"`,
+        "",
+        linhas76(Buffer.from(a.conteudo).toString("base64")),
+      ]),
+      `--${externa}--`,
+      "",
+    ].join("\r\n");
+  }
+  return [
+    `From: ${cab(deNome)} <${de}>`,
+    `To: ${para.join(", ")}`,
+    `Subject: ${cab(assunto)}`,
+    `Date: ${new Date().toUTCString().replace("GMT", "+0000")}`,
+    `Message-ID: <${Date.now()}.${Math.random().toString(36).slice(2)}@${(de.split("@")[1] || "conectfood.local")}>`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${fronteira}"`,
+    "",
+    `--${fronteira}`,
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    linhas76(b64(t)),
+    `--${fronteira}`,
+    "Content-Type: text/html; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    linhas76(b64(h)),
+    `--${fronteira}--`,
+    "",
+  ].join("\r\n");
+}
+
+function smtpEnviar(smtp, para, mensagem) {
+  return new Promise((resolve, reject) => {
+    const host = smtp.host, porta = Number(smtp.porta) || 465;
+    let sock, buf = "", terminou = false;
+    const respostas = [], esperando = [];
+    const fim = (e) => {
+      if (terminou) return; terminou = true; clearTimeout(relogio);
+      try { sock.end(); } catch {}
+      e ? reject(e) : resolve();
+    };
+    const relogio = setTimeout(() => fim(erro("O servidor de e-mail não respondeu a tempo (" + host + ":" + porta + ").", 502)), 40000);
+    function ligar(s) {
+      s.setEncoding("utf8");
+      s.on("data", (d) => {
+        buf += d;
+        for (;;) {
+          const ls = buf.split("\r\n");
+          const i = ls.slice(0, -1).findIndex((l) => /^\d{3} /.test(l));
+          if (i < 0) break;
+          const resp = ls.slice(0, i + 1).join("\n");
+          buf = ls.slice(i + 1).join("\r\n");
+          const w = esperando.shift();
+          w ? w(resp) : respostas.push(resp);
+        }
+      });
+      s.on("error", (e) => fim(erro("Falha na conexão com o servidor de e-mail: " + e.message, 502)));
+    }
+    const ler = () => (respostas.length ? Promise.resolve(respostas.shift()) : new Promise((r) => esperando.push(r)));
+    async function cmd(c, ok) {
+      if (c !== null) sock.write(c + "\r\n");
+      const r = await ler();
+      const codigo = Number(r.split("\n").pop().slice(0, 3));
+      if (!ok.includes(codigo)) {
+        if (codigo === 535 || codigo === 534) throw erro("O servidor recusou usuário/senha. No Gmail, use uma SENHA DE APP (16 letras, criada em myaccount.google.com/apppasswords), não a senha normal da conta.", 502);
+        throw erro("Servidor de e-mail respondeu: " + r.replace(/\n/g, " ").slice(0, 200), 502);
+      }
+      return r;
+    }
+    (async () => {
+      sock = porta === 465 ? tls.connect({ host, port: porta, servername: host }) : net.connect({ host, port: porta });
+      ligar(sock);
+      await cmd(null, [220]);
+      const nome = os.hostname().replace(/[^A-Za-z0-9.-]/g, "") || "conectfood";
+      let ehlo = await cmd("EHLO " + nome, [250]);
+      if (porta !== 465 && /STARTTLS/i.test(ehlo)) {
+        await cmd("STARTTLS", [220]);
+        sock.removeAllListeners("data"); sock.removeAllListeners("error");
+        const seguro = tls.connect({ socket: sock, servername: host });
+        await new Promise((ok, falha) => { seguro.once("secureConnect", ok); seguro.once("error", falha); });
+        sock = seguro; ligar(sock);
+        ehlo = await cmd("EHLO " + nome, [250]);
+      }
+      await cmd("AUTH LOGIN", [334]);
+      await cmd(b64(smtp.usuario), [334]);
+      await cmd(b64(smtp.senha), [235]);
+      await cmd(`MAIL FROM:<${smtp.usuario}>`, [250]);
+      for (const p of para) await cmd(`RCPT TO:<${p}>`, [250, 251]);
+      await cmd("DATA", [354]);
+      // ponto no início de linha precisa ser dobrado (o base64 não tem, os cabeçalhos podem ter)
+      await cmd(mensagem.replace(/\r\n\./g, "\r\n..") + "\r\n.", [250]);
+      try { await cmd("QUIT", [221]); } catch {}
+      fim();
+    })().catch(fim);
+  });
+}
+
+/* ----------------------------- enviar e agendar ----------------------------- */
+async function enviar({ para, motivo = "manual" } = {}) {
+  const c = ler();
+  const destino = para && para.length ? para : c.destinatarios;
+  if (!c.smtp.usuario || !c.smtp.senha) throw erro("Falta configurar o e-mail remetente e a senha de app.");
+  if (!destino.length) throw erro("Nenhum destinatário cadastrado.");
+  const m = await montar();
+  const msg = montarMensagem({ de: c.smtp.usuario, deNome: c.smtp.remetenteNome || "ConectFOOD", para: destino, assunto: m.assunto, html: m.html, texto: m.texto });
+  await smtpEnviar(c.smtp, destino, msg);
+  console.log(`[avisos] e-mail (${motivo}) enviado para ${destino.length} destinatário(s): ${m.assunto}`);
+  return { enviadoPara: destino, assunto: m.assunto };
+}
+
+/* ----------------------------- relatório de contas por e-mail ----------------------------- */
+const csvCampo = (v) => { const t = String(v ?? ""); return /[;"\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+const num2 = (v) => (Number(v) || 0).toFixed(2).replace(".", ",");
+function relatorioContasMensagem(r) {
+  const f = r.filtro, nome = f.tipo === "receita" ? "Contas a receber" : "Contas a pagar";
+  const sit = { aberto: "em aberto", pago: f.tipo === "receita" ? "recebidas" : "pagas", todos: "todas" }[f.situacao];
+  const baseTxt = { vencimento: "vencimento", competencia: "competência", pagamento: f.tipo === "receita" ? "recebimento" : "pagamento" }[f.base];
+  const periodo = `${dBR(f.de)}/${f.de.slice(0, 4)} a ${dBR(f.ate)}/${f.ate.slice(0, 4)}`;
+  const assunto = `${nome} (${sit}) · ${periodo} · ${R(f.situacao === "pago" ? r.totais.pago : f.situacao === "aberto" ? r.totais.aberto : r.totais.valor)}`;
+  const th = (t, dir) => `<th style="text-align:${dir ? "right" : "left"};padding:6px 8px;border-bottom:2px solid #341e14;font:600 12px Helvetica,Arial,sans-serif">${t}</th>`;
+  const td = (t, dir, cor) => `<td style="text-align:${dir ? "right" : "left"};${dir ? "white-space:nowrap;" : ""}padding:5px 8px;border-bottom:1px solid #e2e6e2;font:13px Helvetica,Arial,sans-serif;${cor ? "color:" + cor : ""}">${t}</td>`;
+  const linhasHtml = r.linhas.map((l) => `<tr>${td('<span style="white-space:nowrap">' + dBR(l.vencimento) + "/" + l.vencimento.slice(2, 4) + "</span>", false, l.atrasado ? "#661d29" : "")}${td(escH(l.descricao))}${td(escH(l.pessoa))}${td(escH(l.categoria))}${td(escH(l.centro))}${td(R(l.valor), true)}${td(l.aberto > 0 ? R(l.aberto) : "pago", true, l.atrasado ? "#661d29" : "")}</tr>`).join("");
+  const html = `<!DOCTYPE html><html><body style="margin:0;background:#f9f0e0"><div style="max-width:900px;margin:0 auto;padding:22px;background:#fff">
+    <h1 style="font:700 18px Helvetica,Arial,sans-serif;margin:0 0 4px">${escH(nome)} · ${escH(periodo)}</h1>
+    <p style="margin:0 0 14px;color:#555;font:13px Helvetica,Arial,sans-serif">${r.linhas.length} conta(s) ${escH(sit)}, por data de ${escH(baseTxt)}. Total ${R(r.totais.valor)} · ${f.tipo === "receita" ? "recebido" : "pago"} ${R(r.totais.pago)} · em aberto <b>${R(r.totais.aberto)}</b>. Em vermelho: vencidas. A planilha completa vai anexada (abre no Excel).</p>
+    ${r.linhas.length ? `<table style="border-collapse:collapse;width:100%"><thead><tr>${th("Venc.")}${th("Descrição")}${th(f.tipo === "receita" ? "Cliente" : "Fornecedor")}${th("Categoria")}${th("Centro")}${th("Valor", 1)}${th("Em aberto", 1)}</tr></thead><tbody>${linhasHtml}</tbody>
+      <tfoot><tr><td colspan="5" style="padding:8px;font:700 13px Helvetica,Arial,sans-serif">Total</td><td style="padding:8px;text-align:right;white-space:nowrap;font:700 13px Helvetica,Arial,sans-serif">${R(r.totais.valor)}</td><td style="padding:8px;text-align:right;white-space:nowrap;font:700 13px Helvetica,Arial,sans-serif">${R(r.totais.aberto)}</td></tr></tfoot></table>`
+      : `<p style="font:14px Helvetica,Arial,sans-serif">Nenhuma conta nesse período.</p>`}
+    <p style="margin:16px 0 0;color:#777;font:12px Helvetica,Arial,sans-serif">Enviado pelo Fin.go (ConectFOOD).</p></div></body></html>`;
+  const texto = `${nome} · ${periodo} (${sit}, por ${baseTxt})\n\n` + r.linhas.map((l) => `${dBR(l.vencimento)}  ${R(l.valor).padStart(14)}  ${l.aberto > 0 ? "aberto " + R(l.aberto) : "pago"}  ${l.descricao}${l.pessoa ? " · " + l.pessoa : ""}`).join("\n") + `\n\nTotal ${R(r.totais.valor)} · em aberto ${R(r.totais.aberto)}\n`;
+  // CSV com ; e vírgula decimal: abre direto no Excel em português. BOM para os acentos.
+  const cabecalho = ["Vencimento", "Competência", f.tipo === "receita" ? "Recebido em" : "Pago em", "Descrição", f.tipo === "receita" ? "Cliente" : "Fornecedor", "Categoria", "Centro de custo", "Conta", "Forma", "Valor", f.tipo === "receita" ? "Recebido" : "Pago", "Em aberto"];
+  const isoBR = (iso) => (iso ? iso.split("-").reverse().join("/") : "");
+  const csv = "\ufeff" + [cabecalho.join(";"), ...r.linhas.map((l) => [isoBR(l.vencimento), isoBR(l.competencia), isoBR(l.pagoEm), l.descricao, l.pessoa, l.categoria, l.centro, l.conta, l.forma, num2(l.valor), num2(l.pago), num2(l.aberto)].map(csvCampo).join(";"))].join("\r\n");
+  const arquivo = `${f.tipo === "receita" ? "contas-a-receber" : "contas-a-pagar"}_${f.de}_a_${f.ate}.csv`;
+  return { assunto, html, texto, anexos: [{ nome: arquivo, tipo: "text/csv; charset=UTF-8", conteudo: csv }] };
+}
+async function enviarRelatorioContas(filtro, para, quem) {
+  const c = ler();
+  if (!c.smtp.usuario || !c.smtp.senha) throw erro("Falta configurar o e-mail remetente (Configurações da casa → E-mail diário de avisos).");
+  const lista = (Array.isArray(para) ? para : String(para || "").split(/[\s,;]+/)).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  if (!lista.length) throw erro("Informe pelo menos um e-mail.");
+  const ruins = lista.filter((x) => !EMAIL.test(x));
+  if (ruins.length) throw erro("E-mail inválido: " + ruins.join(", "));
+  if (lista.length > 20) throw erro("No máximo 20 destinatários.");
+  const r = require("./fin/motor").relatorioContas(filtro);
+  if (!r) throw erro("O financeiro não está disponível agora.", 503);
+  const m = relatorioContasMensagem(r);
+  const msg = montarMensagem({ de: c.smtp.usuario, deNome: c.smtp.remetenteNome || "ConectFOOD", para: lista, ...m });
+  await smtpEnviar(c.smtp, lista, msg);
+  console.log(`[relatórios] ${m.assunto} enviado por ${quem || "?"} para ${lista.join(", ")}`);
+  return { enviadoPara: lista, assunto: m.assunto, linhas: r.linhas.length };
+}
+
+let cronometro = null, ocupado = false;
+async function verificar() {
+  if (ocupado) return;
+  const c = ler();
+  if (!c.ativo || !c.destinatarios.length || !c.smtp.senha) return;
+  const { dia, hora } = agoraLocal();
+  if (hora < c.hora || c.ultimoEnvio === dia) return;
+  // depois de uma falha, tenta de novo a cada 30 min (não insiste a cada minuto)
+  if (c.ultimaTentativa && Date.now() - Date.parse(c.ultimaTentativa) < 30 * 60000) return;
+  ocupado = true;
+  try {
+    await enviar({ motivo: "diário" });
+    const d = ler(); d.ultimoEnvio = dia; d.ultimaTentativa = null; d.ultimoErro = null; gravar(d);
+  } catch (e) {
+    const d = ler(); d.ultimaTentativa = new Date().toISOString(); d.ultimoErro = e.message; gravar(d);
+    console.error("[avisos] falha no envio diário:", e.message);
+  } finally { ocupado = false; }
+}
+function iniciar() {
+  if (cronometro) return;
+  cronometro = setInterval(() => verificar().catch(() => {}), 60000);
+  if (cronometro.unref) cronometro.unref();
+  setTimeout(() => verificar().catch(() => {}), 15000);
+}
+
+module.exports = { enviarRelatorioContas, relatorioContasMensagem, ler, salvar, paraTela, montar, enviar, iniciar, verificar, montarMensagem, smtpEnviar, agoraLocal };
