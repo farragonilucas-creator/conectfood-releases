@@ -1,0 +1,361 @@
+"use strict";
+
+/**
+ * Rotas da importação em massa de cadastros.
+ *
+ *   GET  /api/importacao/modelo            baixa o modelo (?comDados=1 traz o que já existe)
+ *   POST /api/importacao/previa            lê a planilha e mostra o que entraria — não grava
+ *   POST /api/importacao/importar          refaz a análise e grava, se estiver tudo limpo
+ *
+ * A planilha vai no corpo como base64 (JSON), para não depender de um
+ * multipart que o projeto não tem. O limite de tamanho está no app.js, antes do
+ * JSON global de 1 MB.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const backup = require("../backup");
+const importacao = require("../importacao");
+const planilhaLer = require("../planilhaLer");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const { agora, uid, chave } = require("../util");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+const podeGerenciar = auth.exigir("cadastros.gerenciar");
+
+const TAMANHO_MAXIMO = 6 * 1024 * 1024;
+const MAXIMO_DE_IMPORTACOES = 100;
+
+/** Estado atual que a análise compara. Inclui inativos, para não duplicar nada. */
+async function estadoDaCasa(dados) {
+  const [categorias, locais, fornecedores, produtos, etiquetas, movimentacoes] = await Promise.all([
+    dados.categorias.listar({ incluirInativos: true }),
+    dados.locais.listar({ incluirInativos: true }),
+    dados.fornecedores.listar({ incluirInativos: true }),
+    dados.produtos.listar({ incluirInativos: true }),
+    dados.etiquetas.listar({ limite: 100000 }),
+    dados.movimentacoes.consultar({ limite: 100000 }),
+  ]);
+  return { categorias, locais, fornecedores, produtos, etiquetas, movimentacoes, comHistorico: comHistoricoDe(etiquetas, movimentacoes) };
+}
+
+/** Produtos que já tiveram etiqueta ou movimentação: a unidade deles fica travada. */
+function comHistoricoDe(etiquetas, movimentacoes) {
+  const ids = new Set();
+  for (const e of etiquetas) if (e.productId) ids.add(e.productId);
+  for (const m of movimentacoes.movimentacoes || movimentacoes) if (m.productId) ids.add(m.productId);
+  return ids;
+}
+
+function decodificarArquivo(corpo) {
+  if (typeof corpo.arquivo !== "string" || !corpo.arquivo) {
+    return { erro: "Envie a planilha." };
+  }
+  const buffer = Buffer.from(corpo.arquivo, "base64");
+  if (buffer.length === 0) return { erro: "A planilha veio vazia." };
+  if (buffer.length > TAMANHO_MAXIMO) return { erro: "Planilha grande demais (máximo 6 MB)." };
+  return { buffer };
+}
+
+/** Lê e analisa; devolve a análise ou um erro de leitura do arquivo. */
+async function analisarArquivo(buffer, atualizarExistentes, dados) {
+  let abas;
+  try {
+    abas = planilhaLer.lerPlanilha(buffer);
+  } catch (err) {
+    return { erroDeLeitura: `Não consegui ler a planilha: ${err.message}. Salve como .xlsx ou .csv e tente de novo.` };
+  }
+  const estado = await estadoDaCasa(dados);
+  const analise = importacao.analisar({ abas, dados: estado, atualizarExistentes });
+  return { analise, hash: importacao.impressaoDoArquivo(buffer) };
+}
+
+function resumoParaTela(analise) {
+  return {
+    ok: analise.ok,
+    resumo: analise.resumo,
+    erros: analise.erros,
+    avisos: analise.avisos,
+    novos: {
+      categorias: analise.plano.categorias.map((c) => c.nome),
+      locais: analise.plano.locais.map((l) => l.nome),
+      fornecedores: analise.plano.fornecedores.map((f) => f.nome),
+      itens: analise.plano.itens.map((i) => i.nome),
+    },
+    atualizar: analise.plano.atualizarItens.map((a) => a.nome),
+  };
+}
+
+router.get(
+  "/modelo",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const estado = await estadoDaCasa(dados);
+    const comContagem = req.query.contagem === "1";
+    const buffer = importacao.montarModelo({
+      comDados: req.query.comDados === "1" || comContagem,
+      comContagem,
+      dados: estado,
+    });
+    const nome = comContagem
+      ? "tagGo-contagem.xlsx"
+      : req.query.comDados === "1" ? "tagGo-cadastros-atuais.xlsx" : "tagGo-modelo-cadastros.xlsx";
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${nome}"`);
+    res.send(buffer);
+  })
+);
+
+router.post(
+  "/previa",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const lido = decodificarArquivo(corpo);
+    if (lido.erro) return res.status(400).json({ error: lido.erro });
+
+    const resultado = await analisarArquivo(lido.buffer, corpo.atualizarExistentes === true, usar());
+    if (resultado.erroDeLeitura) return res.status(400).json({ error: resultado.erroDeLeitura });
+
+    const config = await usar().config.ler();
+    const jaImportada = (config.importacoes || []).find((i) => i.hash === resultado.hash) || null;
+
+    res.json({
+      ...resumoParaTela(resultado.analise),
+      jaImportada: jaImportada ? { quando: jaImportada.quando, nome: jaImportada.nome } : null,
+    });
+  })
+);
+
+router.post(
+  "/importar",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const lido = decodificarArquivo(corpo);
+    if (lido.erro) return res.status(400).json({ error: lido.erro });
+
+    const dados = usar();
+
+    // TRAVA 1: o mesmo arquivo não entra duas vezes
+    const config = await dados.config.ler();
+    const importacoes = Array.isArray(config.importacoes) ? config.importacoes : [];
+    const hash = importacao.impressaoDoArquivo(lido.buffer);
+    const jaFoi = importacoes.find((i) => i.hash === hash);
+    if (jaFoi) {
+      return res.status(409).json({
+        error: `Esta planilha já foi importada em ${new Date(jaFoi.quando).toLocaleString("pt-BR")}. Para importar de novo, altere ao menos uma linha.`,
+      });
+    }
+
+    // A análise é refeita aqui, do zero: a prévia de antes não vale para gravar
+    const resultado = await analisarArquivo(lido.buffer, corpo.atualizarExistentes === true, dados);
+    if (resultado.erroDeLeitura) return res.status(400).json({ error: resultado.erroDeLeitura });
+    const { analise } = resultado;
+
+    // TRAVA 2: tudo ou nada
+    if (!analise.ok) {
+      return res.status(422).json({
+        error: `Encontrei ${analise.erros.length} erro(s). Nada foi importado: corrija a planilha e envie de novo.`,
+        erros: analise.erros,
+      });
+    }
+
+    const totalNovo = Object.values(analise.resumo).reduce((s, r) => s + r.novos + (r.atualizar || 0), 0);
+    if (totalNovo === 0) {
+      return res.status(400).json({ error: "Não há nada novo para importar nesta planilha." });
+    }
+
+    // TRAVA 3: backup antes de gravar. Sem backup, não grava.
+    const backupFeito = await backup.executar({ motivo: "antes-importacao", dados });
+    if (!backupFeito || backupFeito.ok === false) {
+      return res.status(500).json({
+        error: `Não consegui fazer o backup antes de importar (${backupFeito?.erro || "sem destino de backup configurado"}). Nada foi importado.`,
+      });
+    }
+
+    const feitos = await importacao.gravar({ plano: analise.plano, dados });
+
+    const registro = {
+      hash,
+      nome: String(corpo.nome || "planilha").slice(0, 120),
+      quando: agora(),
+      resumo: feitos,
+    };
+    await dados.config.salvar({
+      importacoes: [...importacoes, registro].slice(-MAXIMO_DE_IMPORTACOES),
+    });
+
+    res.json({ ok: true, feitos, avisos: analise.avisos });
+  })
+);
+
+/** Prévia da padronização: mostra o que mudaria, sem gravar. */
+router.get(
+  "/padronizar-unidades",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const estado = await estadoDaCasa(usar());
+    const plano = importacao.planoDePadronizacao({ produtos: estado.produtos, etiquetas: estado.etiquetas });
+    res.json({
+      total: plano.itens.length,
+      itens: plano.itens.map(({ id, nome, de, para, estoqueAntes, estoqueDepois }) => ({ id, nome, de, para, estoqueAntes, estoqueDepois })),
+      etiquetas: plano.etiquetas.length,
+    });
+  })
+);
+
+/** Aplica a padronização. Backup antes; sem backup, não converte. */
+router.post(
+  "/padronizar-unidades",
+  podeGerenciar,
+  rota(async (req, res) => {
+    const dados = usar();
+    const estado = await estadoDaCasa(dados);
+    const plano = importacao.planoDePadronizacao({ produtos: estado.produtos, etiquetas: estado.etiquetas });
+    if (plano.itens.length === 0) {
+      return res.status(400).json({ error: "Nenhum item em g ou ml para padronizar." });
+    }
+    const backupFeito = await backup.executar({ motivo: "antes-padronizar-unidades", dados });
+    if (!backupFeito || backupFeito.ok === false) {
+      return res.status(500).json({
+        error: `Não consegui fazer o backup antes de padronizar (${backupFeito?.erro || "sem destino de backup configurado"}). Nada foi alterado.`,
+      });
+    }
+    const feitos = await importacao.aplicarPadronizacao({ plano, dados });
+    res.json({ ok: true, feitos });
+  })
+);
+
+/* ----------------------- Planilha de contagem ----------------------- */
+
+const podeContar = auth.exigir("contagem.fazer");
+
+/** Quem pode gravar cadastro (itens novos ou alterados) — a contagem em si, qualquer um com contagem.fazer. */
+function podeGravarCadastro(req) {
+  const perms = (req.usuario && req.usuario.permissoes) || [];
+  return (req.usuario && req.usuario.id === "admin") || perms.includes("cadastros.gerenciar");
+}
+
+/** Lê a planilha de contagem: cadastros (aba Itens) e contagem (aba Contagem), sem gravar. */
+async function analisarContagem(buffer, atualizarExistentes, dados) {
+  let abas;
+  try {
+    abas = planilhaLer.lerPlanilha(buffer);
+  } catch (err) {
+    return { erroDeLeitura: `Não consegui ler a planilha: ${err.message}. Salve como .xlsx e tente de novo.` };
+  }
+  const estado = await estadoDaCasa(dados);
+  const analise = importacao.analisar({ abas, dados: estado, atualizarExistentes });
+  const porNome = new Map(estado.produtos.map((p) => [chave(p.nome), p]));
+  for (const novo of analise.plano.itens) porNome.set(chave(novo.nome), novo);
+  const contagem = importacao.lerContagem(abas, porNome);
+  // Local informado na contagem: precisa existir no cadastro de locais
+  const porLocal = new Map(estado.locais.map((l) => [chave(l.nome), l]));
+  const mudancasLocal = [];
+  for (const it of contagem.itens) {
+    if (!it.local) continue;
+    const alvo = porLocal.get(chave(it.local));
+    if (!alvo) {
+      contagem.erros.push({ aba: "Contagem", linha: "-", motivo: `local "${it.local}" não existe: cadastre na aba Locais` });
+      continue;
+    }
+    const atual = porNome.get(chave(it.produtoNome));
+    if (atual && atual.localId === alvo.id) continue;
+    mudancasLocal.push({ productId: it.productId, localId: alvo.id, localNome: alvo.nome, produtoNome: it.produtoNome });
+  }
+  return { analise, contagem, mudancasLocal, hash: importacao.impressaoDoArquivo(buffer), estado };
+}
+
+router.post(
+  "/contagem/previa",
+  podeContar,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const lido = decodificarArquivo(corpo);
+    if (lido.erro) return res.status(400).json({ error: lido.erro });
+    const r = await analisarContagem(lido.buffer, corpo.atualizarExistentes === true, usar());
+    if (r.erroDeLeitura) return res.status(400).json({ error: r.erroDeLeitura });
+    res.json({
+      ...resumoParaTela(r.analise),
+      podeGravarCadastro: podeGravarCadastro(req),
+      mudancasLocal: mudancasLocal.map((m) => ({ nome: m.produtoNome, para: m.localNome })),
+      contagem: {
+        itens: r.contagem.itens.map((i) => ({ nome: i.produtoNome, unidade: i.unidade, quantidadeContada: i.quantidadeContada })),
+        erros: r.contagem.erros,
+      },
+    });
+  })
+);
+
+router.post(
+  "/contagem/importar",
+  podeContar,
+  rota(async (req, res) => {
+    const corpo = req.body || {};
+    const lido = decodificarArquivo(corpo);
+    if (lido.erro) return res.status(400).json({ error: lido.erro });
+    const dados = usar();
+    const r = await analisarContagem(lido.buffer, corpo.atualizarExistentes === true, dados);
+    if (r.erroDeLeitura) return res.status(400).json({ error: r.erroDeLeitura });
+    const { analise, contagem, mudancasLocal } = r;
+
+    if (!analise.ok || contagem.erros.length) {
+      return res.status(422).json({
+        error: `Encontrei ${analise.erros.length + contagem.erros.length} erro(s). Nada foi enviado: corrija a planilha e tente de novo.`,
+        erros: [...analise.erros, ...contagem.erros],
+      });
+    }
+
+    const mudaCadastro = analise.plano.itens.length + analise.plano.categorias.length + analise.plano.locais.length + analise.plano.fornecedores.length + analise.plano.atualizarItens.length + mudancasLocal.length > 0;
+    if (mudaCadastro && !podeGravarCadastro(req)) {
+      return res.status(403).json({ error: "A planilha traz itens novos ou alterações de cadastro. Só quem gerencia cadastros pode gravar isso. Tire essas linhas e envie só a contagem." });
+    }
+
+    if (mudaCadastro) {
+      const backupFeito = await backup.executar({ motivo: "antes-importacao-contagem", dados });
+      if (!backupFeito || backupFeito.ok === false) {
+        return res.status(500).json({ error: `Não consegui fazer o backup antes de importar (${backupFeito?.erro || "sem destino de backup configurado"}). Nada foi importado.` });
+      }
+      await importacao.gravar({ plano: analise.plano, dados });
+      for (const m of mudancasLocal) {
+        await dados.produtos.atualizar(m.productId, { localId: m.localId, localNome: m.localNome });
+      }
+    }
+
+    let enviada = null;
+    if (contagem.itens.length) {
+      const etiquetas = await dados.etiquetas.listar({ limite: 100000 });
+      const pedido = {
+        id: uid(),
+        status: "pendente",
+        criadoEm: agora(),
+        criadoPor: req.usuario.nome,
+        observacao: `Planilha de contagem: ${String(corpo.nome || "planilha").slice(0, 80)}`,
+        itens: contagem.itens,
+        previa: {
+          etiquetasParaBaixar: etiquetas.filter((e) => !e.baixaEm).length,
+          produtosContados: contagem.itens.length,
+          etiquetasNovas: contagem.itens.filter((i) => i.quantidadeContada > 0).length,
+        },
+      };
+      const cfg = await dados.config.ler();
+      const pendentes = Array.isArray(cfg.inicioPendentes) ? cfg.inicioPendentes : [];
+      await dados.config.salvar({ inicioPendentes: [...pendentes, pedido].slice(-50) });
+      enviada = { id: pedido.id, produtos: contagem.itens.length };
+    }
+
+    res.json({
+      ok: true,
+      cadastroGravado: mudaCadastro,
+      feitos: mudaCadastro ? analise.resumo : null,
+      contagemEnviada: enviada,
+    });
+  })
+);
+
+module.exports = router;
