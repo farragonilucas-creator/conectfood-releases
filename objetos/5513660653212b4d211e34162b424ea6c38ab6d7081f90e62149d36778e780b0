@@ -1,0 +1,148 @@
+"use strict";
+/**
+ * GESTÃO DO TIME.GO — o quadro de cada funcionário e o quadro de avisos.
+ *
+ * Nada aqui é dado novo: tudo sai da apuração do mês (a mesma do espelho de
+ * ponto), da escala, das advertências, dos bloqueios e da auditoria. O quadro
+ * só junta e mostra de um jeito que dá para bater o olho:
+ *
+ *   - quantos dias a pessoa DEVERIA trabalhar no mês (dias "T" da escala,
+ *     dentro do contrato), quantos já deveria ter ido até hoje e quantos foi;
+ *   - faltas, atrasos, saídas antes da hora e os dias em que ESQUECEU de bater
+ *     (marcação incompleta), cada um com a data;
+ *   - o banco de horas e se a assiduidade do mês ainda está de pé.
+ *
+ * Os avisos são o "o que aconteceu" dos últimos dias, do mais novo para o mais
+ * antigo: atrasou, faltou, esqueceu a saída, ainda não chegou, foi advertido,
+ * foi bloqueado. O dia de HOJE não está fechado na apuração (o expediente ainda
+ * corre), então ele é olhado à parte, pela hora atual e pelas marcações.
+ */
+const U = require("./util");
+const motor = require("./motor");
+const { turnoDoFunc } = require("./apuracao");
+
+const INCOMPLETA = "Marcação incompleta";
+const NIVEL = { alto: 0, medio: 1, info: 2 };
+
+function contrato(p) {
+  return { ini: p.admissao || String(p.criadoEm || "").slice(0, 10) || "0000-00-00", fim: p.desligamento || "9999-99-99" };
+}
+
+function quadroDaPessoa(p, mes, escMes, cfg) {
+  const a = motor.apurar(p, mes);
+  const hoje = U.dataStr();
+  const k = contrato(p);
+  const dias = U.diasDoMes(mes);
+  const escalado = dias.filter((d) => escMes[d] === "T" && d >= k.ini && d <= k.fim);
+  const semEscala = !Object.keys(escMes).length;
+  const esqueceu = a.dias.filter((d) => d.alertas.some((x) => x.startsWith(INCOMPLETA))).map((d) => d.data);
+  const atrasos = a.dias.filter((d) => d.atraso > 0).map((d) => ({ data: d.data, min: d.atraso }));
+  const saidas = a.dias.filter((d) => d.saidaAntecipada > 0).map((d) => ({ data: d.data, min: d.saidaAntecipada }));
+  const limite = Number(cfg.limiteAtrasosAssiduidade || 3);
+  const advs = motor.listarAdvertencias({ funcId: p.id, mes }).filter((x) => !x.anulada);
+  const st = mes === hoje.slice(0, 7) ? motor.estadoDe(p.id) : null;
+  return {
+    id: p.id, nome: p.nome, matricula: p.matricula, setor: p.setor || "", cargo: p.cargo || "", ativo: p.ativo !== false,
+    participa: p.participa !== false, temFicha: !!p.temFicha, turno: p.turno, modeloEscala: p.modeloEscala || "",
+    semEscala,
+    diasPrevistosMes: semEscala ? null : escalado.length,
+    diasPrevistosAteHoje: a.diasPrevistos,
+    diasTrabalhados: a.diasTrabalhados,
+    faltas: a.faltas, suspensoes: a.suspensoes, atestados: a.atestados,
+    esqueceu, atrasos, saidasAntecipadas: saidas,
+    minutosAtraso: a.minutosAtraso,
+    assiduidade: { perdeu: a.faltas.length > 0 || a.suspensoes.length > 0 || a.ocorrenciasAtraso >= limite, ocorrencias: a.ocorrenciasAtraso, limite },
+    banco: { mes: a.banco.saldoMes, final: a.banco.final },
+    alertasLegais: a.alertas.length,
+    advertencias: advs.length,
+    bloqueio: motor.bloqueioDe(p.id),
+    estadoHoje: st ? st.estado : null,
+    escalaHoje: escMes[hoje] || "",
+    calendario: a.dias.map((d) => ({
+      data: d.data, escala: d.escala, status: d.status, atraso: d.atraso || 0, saida: d.saidaAntecipada || 0,
+      esqueceu: d.alertas.some((x) => x.startsWith(INCOMPLETA)), feriado: d.feriado || "",
+    })),
+  };
+}
+
+/** O quadro de gestão do mês: um cartão por funcionário. */
+function quadroDoMes(pessoas, mes, { inativos = false } = {}) {
+  const cfg = motor.config();
+  const lista = pessoas.filter((p) => inativos || (p.ativo !== false));
+  const esc = motor.verEscala(mes, []).escala;
+  return lista.map((p) => quadroDaPessoa(p, mes, esc[p.id] || {}, cfg));
+}
+
+/** Quadro de avisos: o que aconteceu nos últimos `dias` dias (hoje incluído). */
+function avisos(pessoas, { dias = 7 } = {}) {
+  const cfg = motor.config();
+  const hoje = U.dataStr();
+  const agora = U.hm2min(U.horaStr().slice(0, 5));
+  const datas = Array.from({ length: Math.max(1, Math.min(31, dias)) }, (_, i) => U.addDias(hoje, -i));
+  const desde = datas[datas.length - 1];
+  const meses = [...new Set(datas.map((d) => d.slice(0, 7)))];
+  const ativos = pessoas.filter((p) => p.ativo !== false && p.participa !== false);
+  const nomes = Object.fromEntries(pessoas.map((p) => [p.id, p.nome]));
+  const out = [];
+  const add = (data, p, nivel, tipo, texto) => out.push({ data, funcId: p ? p.id : null, nome: p ? p.nome : "", nivel, tipo, texto });
+  const hm = (m) => U.min2hm(m);
+
+  const escalas = Object.fromEntries(meses.map((m) => [m, motor.verEscala(m, [])]));
+  for (const p of ativos) {
+    for (const m of meses) {
+      let a;
+      try { a = motor.apurar(p, m); } catch { continue; }
+      for (const d of a.dias) {
+        if (d.data < desde || d.data >= hoje) continue; // hoje é olhado abaixo
+        if (d.status === "FALTA") add(d.data, p, "alto", "falta", `${p.nome} faltou — estava na escala e não registrou nada.`);
+        if (d.status === "Suspensão disciplinar") add(d.data, p, "info", "suspensao", `${p.nome} cumpriu suspensão disciplinar.`);
+        if (d.atraso > 0) add(d.data, p, "medio", "atraso", `${p.nome} chegou ${hm(d.atraso)} atrasado(a).`);
+        if (d.saidaAntecipada > 0) add(d.data, p, "medio", "saida", `${p.nome} saiu ${hm(d.saidaAntecipada)} antes do horário.`);
+        if (d.status === "Trabalho em folga") add(d.data, p, "info", "folga", `${p.nome} trabalhou no dia de folga (${hm(d.trabalhado)}).`);
+        for (const x of d.alertas) {
+          if (x.startsWith(INCOMPLETA)) add(d.data, p, "alto", "esqueceu", `${p.nome} esqueceu de bater o ponto — marcação incompleta. Faça o ajuste em Marcações.`);
+          else add(d.data, p, "medio", "legal", `${p.nome}: ${x}.`);
+        }
+      }
+    }
+    // ----- hoje -----
+    const escHoje = ((escalas[hoje.slice(0, 7)] || {}).escala || {})[p.id] || {};
+    const fer = ((escalas[hoje.slice(0, 7)] || {}).feriados || {})[hoje];
+    const oc = motor.ocorrenciasDe(p.id).find((o) => hoje >= o.dataIni && hoje <= (o.dataFim || o.dataIni));
+    const st = motor.estadoDe(p.id);
+    const t = turnoDoFunc(p);
+    const tol = Number(cfg.toleranciaMarcacao || 10);
+    const entrada = st.hoje.find((r) => r.tipo === "entrada");
+    if (escHoje[hoje] === "T" && !oc && !fer && p.temFicha) {
+      if (!entrada && agora > t.ent + tol) add(hoje, p, "alto", "nao_chegou", `${p.nome} ainda não bateu a entrada — o turno começa às ${p.turno.entrada}.`);
+      if (entrada) {
+        const atraso = U.hm2min(entrada.hora.slice(0, 5)) - t.ent;
+        if (atraso > tol) add(hoje, p, "medio", "atraso", `${p.nome} chegou ${hm(atraso)} atrasado(a) hoje (entrada ${entrada.hora.slice(0, 5)}, turno ${p.turno.entrada}).`);
+      }
+      if (st.estado !== "fora" && t.sai < 1440 && agora > t.sai + 60) add(hoje, p, "alto", "sem_saida", `${p.nome} ainda não bateu a saída — o turno acabou às ${p.turno.saida}. Pode ter esquecido.`);
+    }
+    if (st.estado === "pausa" && st.ultimo && U.hm2min(U.horaStr().slice(0, 5)) - U.hm2min(st.ultimo.hora.slice(0, 5)) > 120) {
+      add(hoje, p, "medio", "pausa_longa", `${p.nome} está em pausa desde ${st.ultimo.hora.slice(0, 5)} — mais de 2h. Pode ter esquecido de voltar.`);
+    }
+    const b = motor.bloqueioDe(p.id);
+    if (b && entrada) add(hoje, p, "alto", "bloqueado", `${p.nome} está bloqueado(a) (${b.motivo}).`);
+  }
+
+  // ----- o que a gestão fez (auditoria) -----
+  const INTERESSA = /advert|suspens|bloqueou|desbloqueou|aceitou ajuste|incluiu marca|desconsiderou|lançou ocorrência|cadastrou rosto|apagou rosto/i;
+  for (const m of meses) {
+    for (const ev of motor.auditoria(m)) {
+      const data = String(ev.em || "").slice(0, 10);
+      // a auditoria grava em UTC; converte para a data de Brasília
+      const local = ev.em ? U.dataStr(new Date(ev.em)) : data;
+      if (local < desde || local > hoje || !INTERESSA.test(ev.acao)) continue;
+      let det = String(ev.detalhe || "");
+      for (const [id, nome] of Object.entries(nomes)) if (id && det.includes(id)) det = det.split(id).join(nome);
+      out.push({ data: local, funcId: null, nome: "", nivel: "info", tipo: "gestao", texto: `${ev.usuario}: ${ev.acao} — ${det}`, hora: ev.em ? U.horaStr(new Date(ev.em)).slice(0, 5) : "" });
+    }
+  }
+  out.sort((x, y) => y.data.localeCompare(x.data) || NIVEL[x.nivel] - NIVEL[y.nivel] || x.nome.localeCompare(y.nome));
+  return { hoje, desde, avisos: out };
+}
+
+module.exports = { quadroDoMes, avisos };

@@ -1,0 +1,106 @@
+"use strict";
+
+/**
+ * Quadro de informativos: o que merece olhar, sem ninguém precisar procurar.
+ *
+ * Não grava nada: é calculado na hora a partir de produtos, recebimentos e
+ * contagens. Cada alerta diz o quê, em qual produto e por quê, para a pessoa
+ * decidir. Limites ficam aqui, num lugar só, para ajustar sem caçar código.
+ */
+
+const LIMITE_DIVERGENCIA_RS = 50;
+const LIMITE_CUSTO_ACIMA = 0.2; // 20% acima da média das compras anteriores
+const JANELA_MEDIA_COMPRAS = 5;
+
+const num = (v) => Number(v) || 0;
+
+function custosDoProduto(recebimentos, productId) {
+  return recebimentos
+    .filter((r) => r.productId === productId && num(r.custoUnitario) > 0)
+    .sort((a, b) => String(b.dataRecebimento || b.createdAt || "").localeCompare(String(a.dataRecebimento || a.createdAt || "")));
+}
+
+function montar({ produtos = [], recebimentos = [], contagens = [] }) {
+  const alertas = [];
+  const nomePorId = new Map(produtos.map((p) => [p.id, p.nome]));
+
+  // 1. Divergência de contagem acima do limite (últimas contagens)
+  for (const c of contagens.slice(0, 50)) {
+    for (const it of c.itens || []) {
+      if (!it.diferenca || Math.abs(num(it.valorDiferenca)) < LIMITE_DIVERGENCIA_RS) continue;
+      alertas.push({
+        nivel: "atencao",
+        tipo: "divergencia-contagem",
+        produtoId: it.productId,
+        titulo: `${it.produtoNome || nomePorId.get(it.productId) || "Item"}: diferença de contagem`,
+        detalhe: `Esperado ${it.quantidadeAnterior}, contado ${it.quantidadeContada} (${it.diferenca > 0 ? "+" : ""}${it.diferenca}). Impacto R$ ${num(it.valorDiferenca).toFixed(2)}.`,
+        em: c.createdAt,
+      });
+    }
+  }
+
+  // 2. Estoque negativo: sinal de entrada ou saída lançada errada
+  for (const p of produtos) {
+    if (p.ativo === false || num(p.estoqueAtual) >= 0) continue;
+    alertas.push({
+      nivel: "atencao",
+      tipo: "estoque-negativo",
+      produtoId: p.id,
+      titulo: `${p.nome}: estoque negativo`,
+      detalhe: `Está em ${p.estoqueAtual} ${p.unidade || ""}. Confira recebimentos e unidades, ou faça uma contagem.`,
+    });
+  }
+
+  // 3. Último custo pago bem acima da média das compras anteriores
+  for (const p of produtos) {
+    if (p.ativo === false) continue;
+    const compras = custosDoProduto(recebimentos, p.id);
+    if (compras.length < 2) continue;
+    const ultimo = num(compras[0].custoUnitario);
+    const anteriores = compras.slice(1, 1 + JANELA_MEDIA_COMPRAS).map((r) => num(r.custoUnitario));
+    const media = anteriores.reduce((s, v) => s + v, 0) / anteriores.length;
+    if (media > 0 && ultimo > media * (1 + LIMITE_CUSTO_ACIMA)) {
+      const pct = Math.round(((ultimo - media) / media) * 100);
+      alertas.push({
+        nivel: "atencao",
+        tipo: "custo-acima-media",
+        produtoId: p.id,
+        titulo: `${p.nome}: compra ${pct}% acima da média`,
+        detalhe: `Último custo R$ ${ultimo.toFixed(2)} por ${p.unidade || "unidade"}; média das compras anteriores R$ ${media.toFixed(2)}.`,
+      });
+    }
+  }
+
+  // 4. Sem custo pago: o custo aparece zerado ou estimado até a primeira compra
+  for (const p of produtos) {
+    if (p.ativo === false || num(p.estoqueAtual) <= 0) continue;
+    if (num(p.ultimoCustoPago) > 0) continue;
+    if (num(p.custoEstimado) > 0) {
+      alertas.push({
+        nivel: "info",
+        tipo: "custo-estimado",
+        produtoId: p.id,
+        titulo: `${p.nome}: usando custo estimado`,
+        detalhe: `R$ ${num(p.custoEstimado).toFixed(2)} por ${p.unidade || "unidade"}, até a primeira compra registrada.`,
+      });
+    } else {
+      alertas.push({
+        nivel: "info",
+        tipo: "sem-custo",
+        produtoId: p.id,
+        titulo: `${p.nome}: sem custo pago`,
+        detalhe: "Tem estoque, mas nenhuma compra registrada nem custo estimado. Cadastre um custo estimado no produto.",
+      });
+    }
+  }
+
+  const ordem = { atencao: 0, info: 1 };
+  alertas.sort((a, b) => ordem[a.nivel] - ordem[b.nivel]);
+  return {
+    total: alertas.length,
+    atencao: alertas.filter((a) => a.nivel === "atencao").length,
+    alertas,
+  };
+}
+
+module.exports = { montar, LIMITE_DIVERGENCIA_RS, LIMITE_CUSTO_ACIMA };

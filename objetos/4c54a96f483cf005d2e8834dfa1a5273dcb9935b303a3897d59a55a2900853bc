@@ -1,0 +1,31 @@
+"use strict";
+
+/**
+ * GET /api/informativos — alertas do dia: divergências de contagem, estoque
+ * negativo, compra acima da média e produtos sem custo pago. Só leitura.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { usar } = require("../dados");
+const { rota } = require("../rota");
+const informativos = require("../informativos");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+
+router.get(
+  "/",
+  auth.exigir("relatorios.ver"),
+  rota(async (req, res) => {
+    const dados = usar();
+    const [produtos, recebimentos, contagens] = await Promise.all([
+      dados.produtos.listar({ incluirInativos: true }),
+      dados.recebimentos.listar({ limite: 5000 }),
+      dados.contagens.listar({ limite: 100 }),
+    ]);
+    res.json(informativos.montar({ produtos, recebimentos, contagens }));
+  })
+);
+
+module.exports = router;

@@ -1,0 +1,28 @@
+"use strict";
+
+/**
+ * /api/avisos-email — o e-mail diário de avisos (ver src/avisos-email.js).
+ * Só quem pode mudar as configurações da casa mexe aqui: a tela tem a lista de
+ * destinatários e guarda a senha do e-mail remetente.
+ */
+
+const express = require("express");
+const auth = require("../auth");
+const { rota } = require("../rota");
+const avisos = require("../avisos-email");
+
+const router = express.Router();
+router.use(auth.exigirLogin);
+router.use(auth.exigir("config.gerenciar"));
+
+const responder = (fn) => rota(async (req, res) => {
+  try { res.json(await fn(req)); }
+  catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+router.get("/", responder(() => avisos.paraTela()));
+router.put("/", responder((req) => avisos.salvar(req.body || {})));
+router.get("/previa", responder(async () => { const m = await avisos.montar(); return { assunto: m.assunto, html: m.html, secoes: m.secoes }; }));
+router.post("/enviar-agora", responder((req) => avisos.enviar({ motivo: "teste", para: (req.body || {}).para })));
+
+module.exports = router;

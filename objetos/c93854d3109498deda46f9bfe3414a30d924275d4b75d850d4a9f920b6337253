@@ -1,0 +1,29 @@
+"use strict";
+
+/**
+ * Consumo previsto de insumos a partir das fichas técnicas do Spec.go.
+ *
+ * Cada ficha declara `producaoSemanal` (porções por semana) e `rendimento.porcoes`
+ * (quantas porções a receita rende). Cada ingrediente de produto entra com
+ * quantidadeBruta × (produção ÷ porções). Sub-receitas não entram aqui: o insumo
+ * que as compõe é que é comprado.
+ *
+ * Devolve Map(productId → consumo por dia).
+ */
+function consumoDasFichas(fichas) {
+  const porDia = new Map();
+  for (const ficha of fichas || []) {
+    const semana = Number(ficha.producaoSemanal) || 0;
+    const porcoes = Number(ficha.rendimento && ficha.rendimento.porcoes) || 0;
+    if (semana <= 0 || porcoes <= 0) continue;
+    for (const ing of ficha.ingredientes || []) {
+      if (!ing.produtoId) continue;
+      const porDiaDoIngrediente = ((semana / porcoes) * (Number(ing.quantidadeBruta) || 0)) / 7;
+      if (porDiaDoIngrediente <= 0) continue;
+      porDia.set(ing.produtoId, (porDia.get(ing.produtoId) || 0) + porDiaDoIngrediente);
+    }
+  }
+  return porDia;
+}
+
+module.exports = { consumoDasFichas };
